@@ -32,7 +32,8 @@ confirmation. Keep the original store, even if the host's default has changed.
 - Antigravity setup can populate an empty global slot. Automatic live replacement
   on Unix requires a slot matching the previous managed pin and `"agy_live_swap": 2`
   in the verified **destination** package. An unmodified managed v0.6.1 can
-  upgrade in place; restart only its DTW MCP in the App, not the entire host.
+  upgrade in place; disable and re-enable Desktop World once in the App rather
+  than restarting the entire host.
   For ineligible occupied slots, [replace the slot offline](install-agy.md#replace-offline)
   with both App and CLI stopped and the old tree backed up outside discovery
   through live verification and confirmation. Never run `agy plugin install`

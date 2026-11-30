@@ -39,22 +39,23 @@ DTW release package. Do not add a second DTW server under Installed MCP Servers.
 
 After a [successful automatic live swap](#upgrade-an-occupied-slot), enable
 Desktop World if needed. If it was already enabled, open
-[Desktop World](customization://desktop-world) and restart **only `dtw`**
-(**MCP → More actions (⋮) → Restart**). If the installer Agent has an
-independently authorized way to operate that UI, use it. Otherwise ask the
-user for this one click; the old `dtw` connection cannot be relied on to
-restart itself. Do not reinstall or restart the App. If the per-server action
-is unavailable, toggle Desktop World off and back on once.
+[Desktop World](customization://desktop-world) in **Customizations → Installed**
+and reload the plugin by clicking **Disable** and then **Enable** once
+(Antigravity App has no standalone plugin/MCP Restart action). If the installer
+Agent has an independently authorized way to operate that UI, use it. Otherwise
+ask the user for this quick Disable → Enable toggle; the old `dtw` connection
+cannot be relied on to reload itself. Do not reinstall or restart the App.
 
-After enabling or restarting the MCP server,
+After enabling or toggling Desktop World (**Disable → Enable**),
 [resume using the setup receipt](../install.md#use-the-setup-receipt). Check
 that the Language Server launched the expected executable from the slot after
 installation or replacement, then use the fresh verifier below. Confirm the
 receipt after live verification.
 
-Only if an old Antigravity `dtw mcp` process still remains active after the MCP
-restart or plugin toggle, ask the user to save active work and fully quit and
-reopen Antigravity App, then start a new conversation and repeat the live check.
+Only if an old Antigravity `dtw mcp` process still remains active after the
+**Disable → Enable** toggle, ask the user to save active work and fully quit
+and reopen Antigravity App, then start a new conversation and repeat the live
+check.
 
 **Host enablement state (read-only):** Antigravity stores the global enabled flag
 in `~/.gemini/config/config.json` (`%USERPROFILE%\.gemini\config\config.json`):
@@ -63,9 +64,10 @@ in `~/.gemini/config/config.json` (`%USERPROFILE%\.gemini\config\config.json`):
 {"plugins":{"desktop-world":{"enabled":true}}}
 ```
 
-Inspect `config.json` read-only if needed. Use the supported UI for reload:
-`agy` 1.5.15 has no `mcp restart` command. Do not hand-edit `config.json`,
-kill the server or call private Language Server RPCs to simulate a restart.
+Inspect `config.json` read-only if needed. Use the supported **Disable → Enable**
+UI for reload: `agy` 1.5.15 has no `mcp restart` command. Do not hand-edit
+`config.json`, kill the server or call private Language Server RPCs to simulate
+a reload.
 
 For subsequent desktop work, start a **new conversation** in the intended
 workspace because an already running conversation keeps its earlier tool/Skill
@@ -75,7 +77,7 @@ and refreshed tool/Skill identity, not only a green plugin card.
 ### Fresh verifier for the installing conversation
 
 Antigravity App exposes `invoke_subagent`. A fresh `self` context loads the
-newly enabled or restarted plugin's Skill and MCP tools even while the
+newly enabled or reloaded plugin's Skill and MCP tools even while the
 installing conversation retains its earlier snapshot. Invoke it once with this
 read-only task:
 
@@ -132,8 +134,9 @@ operation while the host is running. This works **from the published v0.6.1**
 when the slot exactly matches the previous managed pin and the verified
 **destination** declares `"agy_live_swap": 2` in `BUILD.json`. The new binary
 rejects worker launches from the old MCP. Finish any active DTW operation
-before updating; after the exchange, restart only `dtw` MCP in the App to load
-the new binary. Do not quit the App or move any files for this upgrade.
+before updating; after the exchange, **Disable** and **Enable** Desktop World
+once in the App (**Customizations → Installed**) to load the new binary. Do not
+quit the App or move any files for this upgrade.
 
 Use the offline procedure below only if setup cannot safely replace the slot
 (for example, a locally modified or unrecognized slot, an occupied Windows
