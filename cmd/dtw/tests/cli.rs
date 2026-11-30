@@ -57,7 +57,17 @@ fn worker_rechecks_its_mapped_image_after_exec() {
     fs::create_dir(&root).unwrap();
     let path = root.join("dtw");
     let binary = env!("CARGO_BIN_EXE_dtw");
-    fs::copy(binary, &path).unwrap();
+    let copy_worker = || {
+        // Keep the writable descriptor in the copy process. A parallel CLI
+        // test could otherwise inherit it and make the next exec fail with ETXTBSY.
+        let output = Command::new("/bin/cp")
+            .args(["-p", binary])
+            .arg(&path)
+            .output()
+            .expect("launch worker fixture copy");
+        assert!(output.status.success(), "copy worker fixture: {output:?}");
+    };
+    copy_worker();
     let expected = fs::metadata(&path).unwrap();
     let args = [
         format!("--dtw-native-worker@{}:{}", expected.dev(), expected.ino()),
@@ -76,7 +86,7 @@ fn worker_rechecks_its_mapped_image_after_exec() {
     // Force the exact interleaving: resolve the old image, publish a different
     // inode at its path, then exec with the previously issued worker command.
     fs::rename(&path, root.join("displaced")).unwrap();
-    fs::copy(binary, &path).unwrap();
+    copy_worker();
     let rejected = start();
     fs::remove_dir_all(root).unwrap();
     assert_eq!(rejected.status.code(), Some(2));
