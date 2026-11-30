@@ -344,6 +344,27 @@ fn binding_failure_keeps_original_reference_and_new_package_pending() {
 }
 
 #[test]
+fn bind_preserves_an_earlier_confirmed_backup_receipt() {
+    let t = Temp::new();
+    let store = Store::open(&t.0.join("store")).unwrap();
+    let first = store.import(&fixture(&t.0, "0.5.4")).unwrap();
+    let next = store.import(&fixture(&t.0, "0.5.5")).unwrap();
+    let first_id = first["package_id"].as_str().unwrap();
+    let next_id = next["package_id"].as_str().unwrap();
+    store.bind("dsh-desktop", first_id).unwrap();
+    let mut row = store.activate("dsh-desktop").unwrap()["binding"].clone();
+    let items = json!([{"path":"fixture","sha256":"f".repeat(64)}]);
+    // Earlier managers kept blocked cleanup in the receipt for the current package.
+    row["setup_backups"] = json!({"package_id":first_id,"items":items});
+    store.update_host("dsh-desktop", &row).unwrap();
+    let bound = store.bind("dsh-desktop", next_id).unwrap();
+    assert_eq!(bound["binding"]["current"], first_id);
+    assert_eq!(bound["binding"]["pending"], next_id);
+    assert_eq!(bound["binding"]["setup_cleanup"], items);
+    assert!(bound["binding"].get("setup_backups").is_none());
+}
+
+#[test]
 fn malformed_host_references_stop_collection_without_removing_packages() {
     let t = Temp::new();
     let source = fixture(&t.0, "0.3.1");
@@ -577,6 +598,10 @@ fn setup_serializes_registration_and_confirms_only_the_expected_verified_pin() {
         &json!({"kind":"dtw-owned-stage","id":b_id,"created_at":now()}),
     )
     .unwrap();
+    let interrupted_stage = root.join("staging").join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&interrupted_stage).unwrap();
+    let partial_marker = interrupted_stage.join("STAGE.json");
+    fs::write(&partial_marker, "{").unwrap();
     let old_wrapper = root.join("trash").join("f".repeat(64));
     fs::create_dir(&old_wrapper).unwrap();
     write(
@@ -597,6 +622,17 @@ fn setup_serializes_registration_and_confirms_only_the_expected_verified_pin() {
     assert!(confirmed["binding"].get("rollback").is_none());
     assert!(!root.join("packages").join(a_id).exists());
     assert!(!stage.exists() && !old_wrapper.exists());
+    assert_eq!(fs::read_to_string(partial_marker).unwrap(), "{");
+    assert!(confirmed["collection"]["temporary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| {
+            entry["action"] == "blocked"
+                && Path::new(entry["path"].as_str().unwrap())
+                    .ends_with(interrupted_stage.file_name().unwrap())
+                && entry["error"].is_string()
+        }));
     assert_eq!(fs::read_to_string(unknown).unwrap(), "preserve me");
     assert_eq!(confirmed["binding"]["setup_host"], "dsh-desktop");
     assert!(confirmed["binding"]["pending"].is_null());

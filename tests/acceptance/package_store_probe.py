@@ -184,10 +184,13 @@ def setup_transition(root, out, binaries, packages, versions):
         assert receipt.get('package_id') == package_id, receipt
         return receipt
 
+    def package(binary, *arguments):
+        result = run(binary, 'package', *arguments, '--store', store)
+        assert result.returncode == 0, (arguments, result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
     def binding(binary, *, current, pending):
-        result = run(binary, 'package', 'status', '--store', store)
-        assert result.returncode == 0, result.stderr
-        binding, = json.loads(result.stdout)['bindings']
+        binding, = package(binary, 'status')['bindings']
         assert (binding['host'], binding['setup_host']) == (profile_id, host), binding
         assert (binding['current'], binding['pending']) == (current, pending), binding
         assert binding.get('rollback') is None, binding
@@ -242,9 +245,19 @@ def setup_transition(root, out, binaries, packages, versions):
     url_a = cold['install']['cordis_url'].encode('ascii')
     patch_a = initial_patch + b"- insert:\n    - id: desktop-world-plugin\n      name: '" + url_a + b"'\n"
     check_patch(cold, initial_patch, patch_a)
-    setup(managed_a, version_a, 'confirm', id_a, state='completed', package_id=id_a)
+    if writes_profile:
+        import fcntl
+        directory_fd = os.open(profile, os.O_RDONLY)
+        try:
+            fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            blocked = setup(managed_a, version_a, 'confirm', id_a, state='completed', package_id=id_a)
+            assert blocked['collection']['registration_error'], blocked
+            assert all(backup.exists() for backup in backups), backups
+        finally:
+            os.close(directory_fd)
+    else:
+        setup(managed_a, version_a, 'confirm', id_a, state='completed', package_id=id_a)
     binding(managed_a, current=id_a, pending=None)
-    check_backups_collected()
 
     # Run B from outside the extraction. Prepare verifies its binary hash against
     # the source; Windows need not release a recently executed image for this test.
@@ -276,15 +289,22 @@ def setup_transition(root, out, binaries, packages, versions):
     binding(managed_b, current=id_a, pending=id_b)
     assert host_files(home) == host_before and file_state(pin) == pin_before
 
+    unbound = package(managed_b, 'import', out / 'source C')
+    id_c = unbound['package_id']
     with running_package_mcp(managed_a, out / 'setup-leased-old-mcp', version_a, env=env, cwd=root):
         confirmed = setup(managed_b, version_b, 'confirm', id_b, state='completed', package_id=id_b)
         assert confirmed['binding']['current'] == id_b and 'rollback' not in confirmed['binding'], confirmed
         old, = (row for row in confirmed['collection']['packages'] if row['package_id'] == id_a)
         assert old['action'] == 'keep' and old['retained_by'] == 'running' and managed_a.exists(), old
+        handoff, = (row for row in confirmed['collection']['packages'] if row['package_id'] == id_c)
+        assert handoff['action'] == 'keep' and handoff['retained_by'] == 'unbound_import', handoff
     binding(managed_b, current=id_b, pending=None)
     check_backups_collected()
+    assert package(managed_b, 'bind', 'manual-probe', id_c)['binding']['pending'] == id_c
+    package(managed_b, 'unbind', 'manual-probe')
     setup(managed_b, version_b, 'confirm', id_b, state='completed', package_id=id_b)
     assert not managed_a.exists(), managed_a
+    assert not Path(unbound['executable']).exists(), unbound
     host_confirmed = host_files(home)
     pin_before = file_state(pin)
     setup(managed_b, version_b, 'prepare', id_b, state=ready_state, package_id=id_b)
@@ -306,7 +326,9 @@ def setup_transition(root, out, binaries, packages, versions):
         'versions': [version_a, version_b],
         'version_changed': version_a != version_b,
         'cases': ['cold prepare', 'source-free resume with no writes', 'exact confirm mismatch',
+                  *(['retry blocked backup cleanup across an upgrade'] if writes_profile else []),
                   'immediate backup cleanup', 'collect after the old runtime lease ends',
+                  'standalone import survives another profile confirmation until bind',
                   'downgrade from a verified source',
                   'same package with no host writes'],
     }

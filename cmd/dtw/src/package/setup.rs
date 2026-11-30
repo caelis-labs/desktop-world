@@ -1,7 +1,7 @@
 //! Native setup transaction. The store owns pins; the host adapter owns registration.
 use super::{
-    default_store, digest, empty_binding, identifier, io_error, now, package_id, regular,
-    setup_host, store_option, verify, Result, Store, SCHEMA,
+    default_store, digest, empty_binding, identifier, io_error, now, package_id,
+    queue_current_backups, regular, setup_host, store_option, verify, Result, Store, SCHEMA,
 };
 use serde_json::{json, Value};
 use std::{fs, io::ErrorKind, path::Path, path::PathBuf, process::Command};
@@ -122,8 +122,11 @@ pub(super) fn run_with(
             if pending.is_some() {
                 row["setup_host"] = json!(host);
                 row = store.promote_pending(profile, row)?;
-            } else if row.as_object_mut().unwrap().remove("rollback").is_some() {
-                store.update_host(profile, &row)?;
+            } else {
+                let queued = queue_current_backups(&mut row)?;
+                if row.as_object_mut().unwrap().remove("rollback").is_some() || queued {
+                    store.update_host(profile, &row)?;
+                }
             }
             // Commit first so an unsuccessful promotion never consumes a backup.
             // The committed row retains the backup receipt if cleanup must be retried.
@@ -201,6 +204,7 @@ pub(super) fn run_with(
             // A legacy bind can stage a pre-setup release. Only this exact
             // native pending selection is guaranteed to support delegation.
             row["setup_pending"] = json!(id);
+            queue_current_backups(&mut row)?;
             row.as_object_mut().unwrap().remove("setup_backups");
         }
         if mode == "new" || (mode == "resume" && row.get("setup_host").is_none()) {
@@ -208,6 +212,7 @@ pub(super) fn run_with(
             row["pending"] = json!(id);
             row["updated_at"] = json!(now());
             store.update_host(profile, &row)?;
+            store.release_import(&id);
         }
         // A host can start DTW and acquire the store lock during registration.
         drop(store);
@@ -264,26 +269,34 @@ fn record_backup(row: &mut Value, id: &str, path: &Value, sha256: &str) {
 }
 
 fn finish_backups(store: &Store, host: &str, profile: &str, row: &mut Value) -> Result<()> {
-    let Some(saved) = row.get("setup_backups") else {
+    let Some(saved) = row.get("setup_cleanup") else {
         return Ok(());
     };
-    if profile != default_profile(host) || saved["package_id"] != row["current"] {
+    if profile != default_profile(host) {
         return Ok(());
     }
-    let Some(items) = saved["items"].as_array() else {
+    let Some(items) = saved.as_array() else {
         return Err("Invalid setup backup record".into());
     };
-    let mut blocked = false;
-    for backup in items {
-        blocked |= !setup_host::backup::remove(host, backup);
+    let remaining: Vec<_> = items
+        .iter()
+        .filter(|backup| !setup_host::backup::remove(host, backup))
+        .cloned()
+        .collect();
+    let blocked = !remaining.is_empty();
+    if !blocked || remaining.len() < items.len() {
+        let mut cleaned = row.clone();
+        if blocked {
+            cleaned["setup_cleanup"] = json!(remaining);
+        } else {
+            cleaned.as_object_mut().unwrap().remove("setup_cleanup");
+        }
+        store.update_host(profile, &cleaned)?;
+        *row = cleaned;
     }
     if blocked {
         return Err("Could not safely remove a recorded setup backup".into());
     }
-    let mut cleaned = row.clone();
-    cleaned.as_object_mut().unwrap().remove("setup_backups");
-    store.update_host(profile, &cleaned)?;
-    *row = cleaned;
     Ok(())
 }
 

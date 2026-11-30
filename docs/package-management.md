@@ -99,9 +99,14 @@ Collection retains `current` and `pending` references for every
 host and uses cross-process locks (`leases/`) to retain live managed runtimes and
 their native workers, including a worker that outlives its supervisor. It never
 kills a consumer; locked removals (such as active Windows executables) are
-reported as `blocked` and preserved. Explicit `package gc` and low-level
+reported as `blocked` and preserved. A later collection can remove a package
+whose lease has ended. A standalone `package import` reserves the package
+against automatic confirmation GC until it is bound or seven days have elapsed.
+Explicit `package gc` and low-level
 activation use a seven-day retention window for owned staging and trash
-entries. Unknown entries and unverified host backups are preserved.
+entries. A damaged temporary ownership marker blocks collection of its own
+entry. A later setup confirmation can retry blocked cleanup of verified
+registration backups.
 
 ## Remove a host installation
 
