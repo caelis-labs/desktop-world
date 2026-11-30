@@ -280,6 +280,9 @@ impl Store {
         let _profile = self.lock_profile(name)?;
         let recipe = self.recipe(id)?;
         let mut row = self.read_host(name)?.unwrap_or_else(|| empty_binding(name));
+        if row["setup_backups"]["package_id"] != id {
+            row.as_object_mut().unwrap().remove("setup_backups");
+        }
         row["pending"] = json!(id);
         row.as_object_mut().unwrap().remove("setup_pending");
         row["updated_at"] = json!(now());
@@ -293,27 +296,30 @@ impl Store {
         let row = self.read_host(name)?.ok_or("No pending host binding")?;
         let id = row["pending"].as_str().ok_or("No pending host binding")?;
         self.recipe(id)?;
-        self.promote_pending(name, row)
+        let binding = self.promote_pending(name, row)?;
+        Ok(json!({"binding":binding,"collection":self.collect(7)}))
     }
     fn promote_pending(&self, name: &str, mut row: Value) -> Result<Value> {
         let id = row["pending"].take();
-        row.as_object_mut().unwrap().remove("setup_pending");
-        if row["current"] != id {
-            row["rollback"] = row["current"].clone();
-        }
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("setup_pending");
+        fields.remove("rollback");
         row["current"] = id;
         row["updated_at"] = json!(now());
         self.update_host(name, &row)?;
-        Ok(
-            json!({"binding":row,"collection":self.gc(true,7).unwrap_or_else(|error|json!({"error":error.message}))}),
-        )
+        Ok(row)
+    }
+    fn collect(&self, days: u64) -> Value {
+        self.gc(true, days)
+            .unwrap_or_else(|error| json!({"error":error.message}))
     }
     fn gc(&self, apply: bool, days: u64) -> Result<Value> {
+        let retention = days.saturating_mul(86400);
         let bindings = self.bindings()?;
         let pins: HashSet<String> = bindings
             .iter()
             .flat_map(|r| {
-                ["current", "pending", "rollback"]
+                ["current", "pending"]
                     .into_iter()
                     .filter_map(move |k| r[k].as_str().map(str::to_owned))
             })
@@ -335,7 +341,7 @@ impl Store {
                         .map_err(|e| e.to_string())?
                         .as_secs(),
                 );
-                if age < days.max(7).saturating_mul(86400) {
+                if age < retention {
                     continue;
                 }
                 let recognized = if metadata.is_file() {
@@ -408,7 +414,7 @@ impl Store {
             let lease = open_lock_file(&lease_path)?;
             let reason = if pins.contains(&id) {
                 Some("host_pin")
-            } else if age < days.saturating_mul(86400) {
+            } else if age < retention {
                 Some("retention")
             } else {
                 match lease.try_lock() {
@@ -440,7 +446,7 @@ impl Store {
 }
 
 fn empty_binding(profile: &str) -> Value {
-    json!({"host":profile,"current":null,"rollback":null})
+    json!({"host":profile,"current":null})
 }
 
 fn read_binding(path: &Path, profile: &str) -> Result<Value> {
@@ -448,7 +454,7 @@ fn read_binding(path: &Path, profile: &str) -> Result<Value> {
     if row["host"] != profile {
         return Err("Host binding identity mismatch".into());
     }
-    for key in ["current", "pending", "rollback"] {
+    for key in ["current", "pending"] {
         if !row[key].is_null() {
             package_id(row[key].as_str().ok_or("Invalid host package pin")?)?;
         }

@@ -193,8 +193,7 @@ pub(super) fn verify(root: &Path) -> Result<Verified> {
 }
 
 pub(super) fn exact_copy(root: &Path, expected: &Verified) -> bool {
-    let Ok(copy) = inventory_tree(root, true).and_then(|files| verify_inventory(root, files))
-    else {
+    let Ok(copy) = verify_exact(root) else {
         return false;
     };
     copy.id == expected.id
@@ -203,6 +202,10 @@ pub(super) fn exact_copy(root: &Path, expected: &Verified) -> bool {
                 .get(name)
                 .is_some_and(|path| same_file_permissions(source, path))
         })
+}
+
+pub(super) fn verify_exact(root: &Path) -> Result<Verified> {
+    verify_inventory(root, inventory_tree(root, true)?)
 }
 
 fn same_file_permissions(source: &Path, copy: &Path) -> bool {

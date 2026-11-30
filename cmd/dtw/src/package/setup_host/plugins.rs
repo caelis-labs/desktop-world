@@ -21,7 +21,7 @@ const AGY_WARNING: &str =
     "never loaded: this is Claude Code's file name. Move the servers to mcp_config.json";
 const AGY_STOP: &str = "Quit Antigravity App and exit all agy CLI sessions sharing this slot. Wait for their Desktop World MCP servers to stop.";
 const APP_ENABLE: &str = "In Antigravity App, open [Desktop World](customization://desktop-world) (Customizations → Installed) and enable Desktop World with its bundled Skill and MCP.";
-const APP_RELOAD_MCP: &str = "Desktop World was updated in place. In Antigravity App, open [Desktop World](customization://desktop-world) once and restart its dtw MCP server (MCP → More actions (⋮) → Restart, or toggle Desktop World off and back on once), then rerun setup to verify.";
+const APP_RELOAD_MCP: &str = "Desktop World was updated in place. In Antigravity App, open [Desktop World](customization://desktop-world) (Customizations → Installed), select Disable and then Enable to reload its dtw MCP server, then rerun setup to verify.";
 
 pub(super) fn register_agy_cli(
     package: &Path,
@@ -81,7 +81,8 @@ fn agy_manual_slot(package: &Path, slot: &Path) -> String {
     )
 }
 
-fn agy_backup(mut receipt: Value, backup: &Path) -> Value {
+#[cfg(unix)]
+fn agy_preserved_backup(mut receipt: Value, backup: &Path) -> Value {
     receipt["backup"] = Value::String(backup.to_string_lossy().into_owned());
     receipt
 }
@@ -141,7 +142,7 @@ fn agy(
     let Ok(missing) = absent(&slot) else {
         return slot_action();
     };
-    let backup: Option<PathBuf> = if missing {
+    let backup: Option<(PathBuf, String)> = if missing {
         if mode == Mode::Current || !matches!(single_plugin(&rows), Some(None)) {
             return slot_action();
         }
@@ -188,14 +189,14 @@ fn agy(
                 return agy_scope_action(package, app);
             }
             match replace_copy_with(package, &source, &prior, &config, &slot, swap_directory) {
-                Ok(backup) => Some(backup),
+                Ok(backup) => Some((backup, prior.id)),
                 Err(ReplaceError::Aborted) => return slot_action(),
                 Err(ReplaceError::Busy) => {
                     return action("Another setup is updating the shared Antigravity slot. Rerun setup after it finishes.");
                 }
                 Err(ReplaceError::Preserved(preserved)) => {
-                    return agy_backup(action(&format!(
-                        "The Desktop World slot {} changed concurrently during update. The displaced entry is at {}. {AGY_STOP} Inspect both paths and rerun setup. Keep the backup until live verification succeeds. Restore it only to an empty slot after rechecking the intended registration.",
+                    return agy_preserved_backup(action(&format!(
+                        "The Desktop World slot {} changed concurrently during update. The displaced entry is at {}. {AGY_STOP} Keep the backup, inspect both paths and rerun setup. Restore it only to an empty slot after rechecking the intended registration.",
                         slot.display(),
                         preserved.display(),
                     )), &preserved);
@@ -254,15 +255,12 @@ fn agy(
             &binary,
         ))
     };
-    let mut receipt = check_registration();
-    if let Some(path) = &backup {
-        receipt["next"] = Value::String(format!(
-            "{} Keep the displaced copy at {} until setup and live verification succeed.",
-            receipt["next"].as_str().expect("registration next step"),
-            path.display(),
-        ));
-        receipt = agy_backup(receipt, path);
-    }
+    let receipt = check_registration();
+    #[cfg(unix)]
+    let receipt = match backup {
+        Some((path, sha256)) => super::backup::with_proof(receipt, &path, &sha256),
+        None => receipt,
+    };
     receipt
 }
 
@@ -996,6 +994,16 @@ mod tests {
             None,
         );
         assert_eq!(resumed["state"], "verify");
+        assert!(resumed["backup_sha256"].is_null());
+        let recorded = json!({"path":backup,"sha256":result["backup_sha256"]});
+        let edit = backup.join("local-notes");
+        fs::write(&edit, "preserve me").unwrap();
+        assert!(super::super::backup::remove_at(&f.home, "agy-app", &recorded).is_none());
+        assert_eq!(fs::read_to_string(&edit).unwrap(), "preserve me");
+        fs::remove_file(edit).unwrap();
+        assert!(super::super::backup::remove_at(&f.home, "agy-app", &recorded).is_some());
+        assert!(!backup.parent().unwrap().exists());
+        assert!(same_copy(&f.slot(), &new_install));
     }
 
     #[cfg(windows)]

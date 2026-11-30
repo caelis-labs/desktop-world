@@ -22,7 +22,7 @@ DTW works with **any Agent supporting MCP and Agent Skills**. For hosts with bui
 
 The [installer guide](install.md) handles the full `prepare → verify → confirm` transaction automatically:
 - Selects the official latest stable package for your OS and verifies SHA-256 checksums before use.
-- Binds one immutable package containing both MCP server **`dtw`** and bundled Skill **`dtw`** (`skills/dtw`, Caelis identity `desktop-world:dtw`) under plugin/install ID **`desktop-world`**, keeping rollback history intact.
+- Binds one immutable package containing both MCP server **`dtw`** and bundled Skill **`dtw`** (`skills/dtw`, Caelis identity `desktop-world:dtw`) under plugin/install ID **`desktop-world`**. After live verification, setup collects unused packages and its verified backups.
 - Requires no development toolchain, manual version selection, or second MCP registration. If a host cannot hot-reload plugins, save your work, restart that host once, and resume verification without reinstalling. System permissions and host approvals still apply.
 
 Host-specific setup details:

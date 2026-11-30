@@ -55,9 +55,8 @@ Finish active DTW operations, replace or remove only Grok's old `desktop-world`
 plugin slot, and install the new verified package from `install.package_path`
 with user trust approval. Start a new session, verify the installed copy, live
 tools, Skill, and GUI check, then confirm the setup receipt. Grok owns cleanup
-of its `~/.grok/installed-plugins/` copies; see
-[the package lifecycle](package-management.md) for managed rollback and store
-cleanup.
+of its `~/.grok/installed-plugins/` copies. See
+[the package lifecycle](package-management.md) for managed store cleanup.
 
 For removal, uninstall the plugin through Grok's plugin manager. After the
 connections stop,

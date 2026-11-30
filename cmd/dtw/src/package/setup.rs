@@ -115,24 +115,27 @@ pub(super) fn run_with(
         let id = id.to_owned();
         let current = row["current"].as_str();
         if command == "confirm" {
-            let binding = match pending {
-                Some(_) => {
-                    store.recipe(&id)?;
-                    row["setup_host"] = json!(host);
-                    store.promote_pending(profile, row)?
-                }
-                None if current == Some(id.as_str()) => {
-                    store.recipe(&id)?;
-                    json!({"binding":row})
-                }
-                None => return Err(format!("No pending package to confirm for profile {profile}").into()),
-            };
-            let mut result = binding;
-            result["state"] = json!("completed");
-            result["host"] = json!(host);
-            result["profile"] = json!(profile);
-            result["package_id"] = json!(id);
-            return Ok(metadata(result));
+            if pending.is_none() && current != Some(id.as_str()) {
+                return Err(format!("No pending package to confirm for profile {profile}").into());
+            }
+            store.recipe(&id)?;
+            if pending.is_some() {
+                row["setup_host"] = json!(host);
+                row = store.promote_pending(profile, row)?;
+            } else if row.as_object_mut().unwrap().remove("rollback").is_some() {
+                store.update_host(profile, &row)?;
+            }
+            // Commit first so an unsuccessful promotion never consumes a backup.
+            // The committed row retains the backup receipt if cleanup must be retried.
+            let cleanup_error = finish_backups(&store, host, profile, &mut row).err();
+            let mut collection = store.collect(0);
+            if let Some(error) = cleanup_error {
+                collection["registration_error"] = json!(error.message);
+            }
+            return Ok(metadata(json!({
+                "state":"completed","host":host,"profile":profile,"package_id":id,
+                "binding":row,"collection":collection,
+            })));
         }
 
         let mode = if pending.is_some() {
@@ -198,6 +201,7 @@ pub(super) fn run_with(
             // A legacy bind can stage a pre-setup release. Only this exact
             // native pending selection is guaranteed to support delegation.
             row["setup_pending"] = json!(id);
+            row.as_object_mut().unwrap().remove("setup_backups");
         }
         if mode == "new" || (mode == "resume" && row.get("setup_host").is_none()) {
             row["setup_host"] = json!(host);
@@ -217,7 +221,8 @@ pub(super) fn run_with(
             })
         };
         prepared_state(&outcome)?;
-        if Store::open(&root)?.read_host(profile)?.as_ref() != Some(&row) {
+        let store = Store::open(&root)?;
+        if store.read_host(profile)?.as_ref() != Some(&row) {
             return Err("Host binding changed during registration; retry setup for this profile".into());
         }
         let mut result = json!({"state":outcome["state"],"host":host,"profile":profile,"package_id":id,"install":install});
@@ -233,10 +238,53 @@ pub(super) fn run_with(
                 return Err("Invalid setup host result: backup".into());
             }
             result["registration"] = json!({"backup":backup});
+            if let Some(sha256) = outcome["backup_sha256"].as_str() {
+                package_id(sha256)?;
+                if mode != "current" {
+                    record_backup(&mut row, &id, backup, sha256);
+                    store.update_host(profile, &row)?;
+                }
+            }
         }
         Ok(metadata(result))
     })()
     .map_err(|e| e.context("run_command", command, &root, source))
+}
+
+fn record_backup(row: &mut Value, id: &str, path: &Value, sha256: &str) {
+    let saved = &mut row["setup_backups"];
+    if saved["package_id"] != id || !saved["items"].is_array() {
+        *saved = json!({"package_id":id,"items":[]});
+    }
+    let items = saved["items"].as_array_mut().unwrap();
+    let backup = json!({"path":path,"sha256":sha256});
+    if !items.contains(&backup) {
+        items.push(backup);
+    }
+}
+
+fn finish_backups(store: &Store, host: &str, profile: &str, row: &mut Value) -> Result<()> {
+    let Some(saved) = row.get("setup_backups") else {
+        return Ok(());
+    };
+    if profile != default_profile(host) || saved["package_id"] != row["current"] {
+        return Ok(());
+    }
+    let Some(items) = saved["items"].as_array() else {
+        return Err("Invalid setup backup record".into());
+    };
+    let mut blocked = false;
+    for backup in items {
+        blocked |= !setup_host::backup::remove(host, backup);
+    }
+    if blocked {
+        return Err("Could not safely remove a recorded setup backup".into());
+    }
+    let mut cleaned = row.clone();
+    cleaned.as_object_mut().unwrap().remove("setup_backups");
+    store.update_host(profile, &cleaned)?;
+    *row = cleaned;
+    Ok(())
 }
 
 fn metadata(mut value: Value) -> Value {
