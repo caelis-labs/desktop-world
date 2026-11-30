@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.5](https://github.com/caelis-labs/desktop-world/compare/v0.6.4...v0.6.5) (2026-11-30)
+
+
+### Bug Fixes
+
+* **setup:** collect obsolete packages after live confirmation ([#147](https://github.com/caelis-labs/desktop-world/issues/147)) ([1790cd5](https://github.com/caelis-labs/desktop-world/commit/1790cd5304dfe12b3898f4d394f8fac121d9f3ed))
+
 ## [0.6.4](https://github.com/caelis-labs/desktop-world/compare/v0.6.3...v0.6.4) (2026-11-28)
 
 
