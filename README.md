@@ -10,7 +10,7 @@
 
 Desktop World (**DTW**) is a single-binary native runtime that gives **any AI Agent supporting MCP and Agent Skills** direct, dependable control over the desktop applications already on your machine — across native, web-based, and custom-drawn interfaces.
 
-Instead of flooding the model with 20+ brittle screen-coordinate tools or forcing a full screenshot on every click, DTW exposes **`apps`** and app-scoped **`exec({ app, source })`** — pairing native accessibility semantics and Playwright-style strict locators with cropped visual fallback, compact scene deltas, and honest execution receipts.
+With just **`apps`** and app-scoped **`exec({ app, source })`**, DTW combines native accessibility semantics, Playwright-style strict locators, cropped visual fallback, compact scene deltas, and honest execution receipts.
 
 ---
 
@@ -50,45 +50,19 @@ Never mix a runtime binary and Skill from different packages, and do not registe
 
 ---
 
-## Why Desktop World?
-
-- **Two MCP tools, batched multi-step execution.** `apps` discovers running and installed applications; `exec({ app, source })` runs an async JavaScript body inside an embedded QuickJS sandbox (no arbitrary filesystem, network, or subprocess escape). Agents batch known steps (`setValue` → `waitFor` → `click`) in one tool call instead of burning a model turn per click.
-- **Native semantics first, seamless visual fallback.** Use Playwright-style strict locators (`app.getByRole('button', { name: 'Save', exact: true })`), filtered native queries (`look({ role, text, scope: 'menu' })`), UTF-16 paginated `readText()`, and macOS native actions (`invokeMenu`, `showMenu`, `selectOption`, element-anchored `scroll`). When an app is canvas-drawn or low-AX, drop straight into app-composed PNGs (`capture()`) and fractional cropped zoom (`capture({ region })`) with automatic crop, scale, and DPI mapping.
-- **Token-efficient scene deltas.** Tool responses publish compact `delta` and `unchanged` views against the app's last baseline (bounded to 80 semantic elements / 24 KiB and ≤1600 px PNGs) instead of dumping full trees or full-screen screenshots every turn.
-- **Explicit app-scoped authorization.** Every `exec` carries the exact target `app` identity returned by `apps`, letting Harnesses apply clear allow/deny policies and approval prompts without exposing raw PIDs, window handles, or whole-desktop input.
-- **Honest receipts, zero silent retries.** DTW separates input dispatch (`dispatched`, `not_dispatched`, `unknown`) from verified UI effects. Ambiguous selectors fail loudly instead of clicking the first match; uncertain or interrupted actions are never silently replayed; user window switches stop remaining input and release held keys and buttons cleanly.
-- **Less desktop disruption.** On macOS, DTW prefers working background accessibility and window-targeted delivery (including non-activating launch) and only uses foreground or the real pointer when necessary. Subtle session-colored visual cues (virtual cursor / hollow target rings on macOS and Windows) show where the Agent is acting and hide automatically when idle.
-- **Single native binary.** Built in Rust with native OS providers (Swift/AppKit/AX/ScreenCaptureKit on macOS, Win32/UIA/DWM on Windows, X11/XRes/XTest/AT-SPI on Linux). No VM, Docker container, Python, or Node runtime is required to run `dtw mcp`.
-
-### How DTW Compares
-
-| Dimension | Screenshot-Only Computer Use | Flat Multi-Tool Desktop MCPs | **Desktop World (DTW)** |
-| --- | --- | --- | --- |
-| **MCP tool surface** | Screen-wide click/type/screenshot tools | 15–30+ atomic tool schemas loaded every turn | **2 tools** (`apps`, `exec`) + bundled Skill |
-| **Multi-step workflows** | 1 LLM round-trip per click or keystroke | 1 LLM round-trip per atomic call | **Batched async JS** + native condition waits |
-| **Targeting accuracy** | Full-screen pixel guessing | Raw coordinates or fragile handles | **Strict native locators** + **cropped app-scoped PNG fallback** |
-| **Context / token overhead** | Full-screen image every turn | Repeated tree dumps or full captures | **Compact view deltas**, filtered `look()`, paginated `readText()` |
-| **Authorization boundary** | Whole desktop | Often global or raw PID/window refs | **Explicit per-call `app` identity** for Harness policy |
-| **Failure & safety contract** | Blind retry or silent misclick | Dispatch often conflated with UI effect | **Honest receipts**, no silent replay, user-switch stop & key release |
-| **Runtime footprint** | VM / container / heavy scripting stack | External helper daemons & runtimes | **Single native binary** with SHA-256 verified store |
-
----
-
 ## See It in Action
 
-### Ask your Agent in plain language
+Open any application you want to work with (or let DTW launch it on supported platforms), and describe the task in plain language:
 
-Open any application you want to work with (or let DTW launch it on supported platforms), then ask:
-
-> Use Desktop World to inspect my open windows and show me a screenshot of the active browser window.
-
-> Use Desktop World to update this document, save it under a new name, then reopen it and check the changes.
-
-> Read the action items from my notes app, fill out the form in the browser, and stop before submitting.
+| Scenario | Ask your Agent | How DTW handles it |
+| --- | --- | --- |
+| **Edit & save a document** | *"Use Desktop World to update this document, save it under a new name, then reopen it and check the changes."* | Resolves unique native controls (`getByRole`), batches `setValue` → `waitFor` → `click` or `invokeMenu`, waits for dialogs (`waitForNewWindow`), and verifies the saved result separately from the click receipt. |
+| **Cross-app form filling** | *"Read the action items from my notes app, fill out the form in the browser, and stop before submitting."* | Narrows large trees with filtered `look()` and paginated `readText()`, keeps per-app state across `App A → App B` on one MCP connection, and passes an explicit `app` ID per call for Harness approval. |
+| **Click a small control inside a canvas** | *"Zoom into the toolbar inside the canvas and toggle the snap-to-grid icon."* | Falls back cleanly when accessibility semantics are absent: zooms into the target area with `capture({ region })` and clicks with crop-relative `unit: 'fraction'` coordinates mapped across crop, scale, and DPI. |
 
 ### What DTW runs inside `exec({ app, source })`
 
-**1. Strict native locators & state waits** — resolve unique controls, replace values, wait for native state transitions, and verify results without blind sleeps:
+**1. Edit & save a document** — strict native locators, state waits, and exact macOS menu paths without blind sleeps:
 
 ```javascript
 const note = app.getByRole('text_field', { name: 'Note', exact: true });
@@ -98,28 +72,49 @@ await note.waitFor({ value: 'Q4 release checklist verified', timeout: 2000 });
 const save = app.getByRole('button', { name: 'Save', exact: true });
 await save.waitFor({ state: 'enabled', timeout: 2000 });
 await save.click();
-// Verify the saved state from the returned outer `view` or app confirmation,
+// On macOS, invoke nested menu commands directly when needed:
+// await app.invokeMenu({ path: ['File', 'Export', 'PDF'] });
+// await app.waitForNewWindow({ timeout_ms: 3000 });
+// Verify the saved state from the returned outer `view` or reopened content,
 // not from the click dispatch receipt alone.
 ```
 
-**2. Native menus & paginated text** — invoke exact menu paths on macOS or read long native documents in UTF-16 pages without bloating the context:
+**2. Cross-app form filling** — filtered native reading in one app, then targeted input in another:
 
 ```javascript
-await app.invokeMenu({ path: ['File', 'Export', 'PDF'] });
-await app.waitForNewWindow({ timeout_ms: 3000 });
+// In the source app (e.g., notes): filter the native tree and read paginated UTF-16 text
+const found = await app.look({ role: 'static_text', text: 'Action items' });
+return found.elements[0] ? await app.readText({ target: found.elements[0].id }) : null;
+
+// In the destination app (separate exec with the target app's ID):
+// click the editable control and type so web/app input handlers run normally
+await app.getByRole('text_field', { name: 'Summary', exact: true }).click();
+await app.typeText({ text: 'Ship release checklist' });
 ```
 
-**3. Cropped visual fallback** — zoom into a small or self-drawn area and click with crop-relative fractions (DTW handles crop, scaling, and desktop coordinate mapping):
+**3. Click a small control inside a canvas** — zoom into a dense or custom-drawn region and click with crop-relative fractions:
 
 ```javascript
 // Inspect the bottom-right quadrant of the app canvas
 await app.capture({ region: { x: 0.6, y: 0.75, width: 0.4, height: 0.25 } });
 
-// Next exec: click the center of the returned crop
+// Next exec: click the center of the returned crop (DTW maps crop, scale, and DPI)
 await app.click({ x: 0.5, y: 0.5, unit: 'fraction' });
 ```
 
 See the full [App API Reference](skills/dtw/API.md#methods) and [Interaction Patterns](skills/dtw/PATTERNS.md) for editing, dialogs, drag/scroll, and error recovery.
+
+---
+
+## Why Desktop World?
+
+- **Two MCP tools, batched multi-step execution.** `apps` discovers running and installed applications; `exec({ app, source })` runs an async JavaScript body inside an embedded QuickJS sandbox (no arbitrary filesystem, network, or subprocess escape). Agents batch known steps (`setValue` → `waitFor` → `click`) and wait for native state transitions inside one tool call.
+- **Native semantics first, seamless visual fallback.** Use Playwright-style strict locators (`app.getByRole('button', { name: 'Save', exact: true })`), filtered native queries (`look({ role, text, scope: 'menu' })`), UTF-16 paginated `readText()`, and macOS native actions (`invokeMenu`, `showMenu`, `selectOption`, element-anchored `scroll`). When an interface is canvas-drawn or low-AX, drop straight into app-composed PNGs (`capture()`) and fractional cropped zoom (`capture({ region })`) with automatic crop, scale, and DPI mapping.
+- **Token-efficient scene deltas.** Tool responses publish compact `delta` and `unchanged` views against each app's last baseline (bounded to 80 semantic elements / 24 KiB and ≤1600 px app-scoped PNGs) to keep context lean across multi-step tasks.
+- **Explicit app-scoped authorization.** Every `exec` carries the exact target `app` identity returned by `apps`, letting Harnesses apply clear allow/deny policies and approval prompts without exposing raw PIDs, window handles, or whole-desktop input.
+- **Honest receipts, zero silent retries.** DTW separates input dispatch (`dispatched`, `not_dispatched`, `unknown`) from verified UI effects. Ambiguous selectors fail loudly instead of clicking the first match; uncertain or interrupted actions are never silently replayed; user window switches stop remaining input and release held keys and buttons cleanly.
+- **Less desktop disruption.** On macOS, DTW prefers working background accessibility and window-targeted delivery (including non-activating launch) and only uses foreground or the real pointer when necessary. Subtle session-colored visual cues (virtual cursor / hollow target rings on macOS and Windows) show where the Agent is acting and hide automatically when idle.
+- **Single native binary.** Built in Rust with native OS providers (Swift/AppKit/AX/ScreenCaptureKit on macOS, Win32/UIA/DWM on Windows, X11/XRes/XTest/AT-SPI on Linux). Runs directly on your local desktop with no Python, Node, or container runtime required.
 
 ---
 
