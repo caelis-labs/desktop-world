@@ -1,4 +1,5 @@
 //! Native host registration for an already verified immutable setup package.
+pub(super) mod backup;
 mod cli;
 mod dsh;
 mod opencode;

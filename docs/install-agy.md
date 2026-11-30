@@ -142,9 +142,9 @@ Use the offline procedure below only if setup cannot safely replace the slot
 (for example, a locally modified or unrecognized slot, an occupied Windows
 slot, or a downgrade to v0.6.1, which lacks the destination guard).
 
-A successful swap reports the displaced tree in `registration.backup`. Keep it
-outside discovery through live verification and confirmation. Afterward, you
-can remove it if an inspection finds no local data you need to keep.
+A successful swap reports the displaced tree outside plugin discovery in
+`registration.backup`. After live verification, `setup confirm` checks and
+removes that tree automatically.
 
 If setup reports an uncertain exchange, keep the displaced tree at
 `registration.backup` outside discovery and leave the transaction pending.

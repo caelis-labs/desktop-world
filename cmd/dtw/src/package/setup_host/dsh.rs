@@ -288,11 +288,15 @@ fn edit_profile(
         let _ = fs::remove_file(&temporary);
         return None;
     }
-    Some(serde_json::json!({
+    let receipt = serde_json::json!({
         "state":"restart_required",
         "next":"Save your work, quit and reopen DSH Desktop normally, then rerun setup to continue with live verification.",
-        "backup":backup,
-    }))
+    });
+    Some(super::backup::with_proof(
+        receipt,
+        &backup,
+        &super::backup::config_hash(&original),
+    ))
 }
 
 #[cfg(test)]

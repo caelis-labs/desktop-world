@@ -19,7 +19,7 @@ pub(super) fn register(
 
 #[cfg(unix)]
 mod supported {
-    use super::super::{cli::HostCli, home, package_path, variable_set, verify};
+    use super::super::{backup, cli::HostCli, home, package_path, variable_set, verify};
     use super::{action, Mode, Path, Value};
     use serde_json::json;
     use std::{
@@ -130,7 +130,7 @@ mod supported {
         match update_config(home, cwd, &dir, desired, previous, mode) {
             Ok(Change::Exact) => verify(VERIFY),
             Ok(Change::Written(backup)) => {
-                let mut result = if !default_scope(home, cwd) {
+                let result = if !default_scope(home, cwd) {
                     action(REVIEW_SCOPE)
                 } else if run(&["reload"]).as_deref().and_then(output_line)
                     != Some("Configuration reloaded")
@@ -143,10 +143,10 @@ mod supported {
                 } else {
                     action(REVIEW_PAIR)
                 };
-                if let Some(backup) = backup {
-                    result["backup"] = json!(backup);
+                match backup {
+                    Some((path, sha256)) => backup::with_proof(result, &path, &sha256),
+                    None => result,
                 }
-                result
             }
             Err(next) => action(next),
         }
@@ -237,7 +237,7 @@ mod supported {
 
     enum Change {
         Exact,
-        Written(Option<PathBuf>),
+        Written(Option<(PathBuf, String)>),
     }
 
     fn update_config(
@@ -318,7 +318,7 @@ mod supported {
                 return Err(WRITE_FAILED);
             }
             fs::rename(&temporary, &path).map_err(|_| WRITE_FAILED)?;
-            Ok(Change::Written(Some(backup)))
+            Ok(Change::Written(Some((backup, backup::config_hash(&text)))))
         })();
         let _ = fs::remove_file(&temporary);
         result
@@ -854,6 +854,19 @@ mod supported {
                     .replace(&old.executable, &new.executable)
                     .replace(&old.skill, &new.skill)
             );
+            let recorded = json!({"path":backup,"sha256":result["backup_sha256"]});
+            let remove = || backup::remove_at(&home.0, "opencode", &recorded);
+            let moved = backup.with_extension("saved");
+            fs::rename(backup, &moved).unwrap();
+            symlink(&moved, backup).unwrap();
+            assert!(remove().is_none());
+            assert!(backup.is_symlink());
+            assert_eq!(fs::read_to_string(&moved).unwrap(), original);
+            fs::remove_file(backup).unwrap();
+            fs::rename(moved, backup).unwrap();
+            assert!(remove().is_some());
+            assert!(!backup.exists());
+            assert_eq!(fs::read_to_string(path).unwrap(), updated);
         }
 
         #[test]

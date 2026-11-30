@@ -50,6 +50,8 @@ impl PackageError {
 }
 
 const SCHEMA: u64 = 1;
+const PACKAGE_RETENTION_DAYS: u64 = 7;
+const SECONDS_PER_DAY: u64 = 86400;
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -248,7 +250,12 @@ impl Store {
     fn import(&self, source: &Path) -> Result<Value> {
         let source = fs::canonicalize(source).map_err(io_error)?;
         let verified = verify(&source)?;
-        self.import_verified(&source, &verified)
+        let install = self.import_verified(&source, &verified)?;
+        // Standalone import and bind run under separate store locks.
+        open_lock_file(&self.import_hold(&verified.id))?
+            .set_modified(SystemTime::now())
+            .map_err(io_error)?;
+        Ok(install)
     }
     fn import_verified(&self, source: &Path, verified: &Verified) -> Result<Value> {
         let id = &verified.id;
@@ -280,10 +287,15 @@ impl Store {
         let _profile = self.lock_profile(name)?;
         let recipe = self.recipe(id)?;
         let mut row = self.read_host(name)?.unwrap_or_else(|| empty_binding(name));
+        queue_current_backups(&mut row)?;
+        if row["setup_backups"]["package_id"] != id {
+            row.as_object_mut().unwrap().remove("setup_backups");
+        }
         row["pending"] = json!(id);
         row.as_object_mut().unwrap().remove("setup_pending");
         row["updated_at"] = json!(now());
         self.update_host(name, &row)?;
+        self.release_import(id);
         Ok(
             json!({"binding":row,"install":recipe,"next":"Drain this host's old connections/contexts, configure this complete package, reconnect and verify actual tools/Skill; then activate this host pin. Other hosts stay pinned."}),
         )
@@ -293,27 +305,53 @@ impl Store {
         let row = self.read_host(name)?.ok_or("No pending host binding")?;
         let id = row["pending"].as_str().ok_or("No pending host binding")?;
         self.recipe(id)?;
-        self.promote_pending(name, row)
+        let binding = self.promote_pending(name, row)?;
+        Ok(json!({"binding":binding,"collection":self.collect(PACKAGE_RETENTION_DAYS)}))
     }
     fn promote_pending(&self, name: &str, mut row: Value) -> Result<Value> {
+        queue_current_backups(&mut row)?;
         let id = row["pending"].take();
-        row.as_object_mut().unwrap().remove("setup_pending");
-        if row["current"] != id {
-            row["rollback"] = row["current"].clone();
-        }
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("setup_pending");
+        fields.remove("rollback");
         row["current"] = id;
+        queue_current_backups(&mut row)?;
         row["updated_at"] = json!(now());
         self.update_host(name, &row)?;
-        Ok(
-            json!({"binding":row,"collection":self.gc(true,7).unwrap_or_else(|error|json!({"error":error.message}))}),
-        )
+        Ok(row)
+    }
+    fn import_hold(&self, id: &str) -> PathBuf {
+        self.root.join("leases").join(format!("{id}.import"))
+    }
+    fn release_import(&self, id: &str) {
+        let _ = fs::remove_file(self.import_hold(id));
+    }
+    fn import_is_held(&self, id: &str) -> Result<bool> {
+        match fs::symlink_metadata(self.import_hold(id)) {
+            Ok(metadata) if metadata.is_file() && !linked(&metadata) => {
+                let elapsed = metadata
+                    .modified()
+                    .map_err(io_error)?
+                    .elapsed()
+                    .unwrap_or_default();
+                Ok(elapsed.as_secs() < PACKAGE_RETENTION_DAYS * SECONDS_PER_DAY)
+            }
+            Ok(_) => Err("Invalid package import hold".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(io_error(error)),
+        }
+    }
+    fn collect(&self, days: u64) -> Value {
+        self.gc(true, days)
+            .unwrap_or_else(|error| json!({"error":error.message}))
     }
     fn gc(&self, apply: bool, days: u64) -> Result<Value> {
+        let retention = days.saturating_mul(SECONDS_PER_DAY);
         let bindings = self.bindings()?;
         let pins: HashSet<String> = bindings
             .iter()
             .flat_map(|r| {
-                ["current", "pending", "rollback"]
+                ["current", "pending"]
                     .into_iter()
                     .filter_map(move |k| r[k].as_str().map(str::to_owned))
             })
@@ -323,72 +361,13 @@ impl Store {
         for area in ["staging", "trash"] {
             for item in fs::read_dir(self.root.join(area)).map_err(io_error)? {
                 let path = item.map_err(io_error)?.path();
-                let metadata = fs::symlink_metadata(&path).map_err(io_error)?;
-                if linked(&metadata) {
-                    return Err("Managed temporary entry became a link".into());
+                match collect_temporary_entry(area, &path, apply, retention) {
+                    Ok(Some(entry)) => temporary.push(entry),
+                    Ok(None) => {}
+                    Err(error) => temporary.push(json!({
+                        "path":path.to_string_lossy(),"action":"blocked","error":error.message,
+                    })),
                 }
-                let age = now().saturating_sub(
-                    metadata
-                        .modified()
-                        .map_err(io_error)?
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|e| e.to_string())?
-                        .as_secs(),
-                );
-                if age < days.max(7).saturating_mul(86400) {
-                    continue;
-                }
-                let recognized = if metadata.is_file() {
-                    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                        n.starts_with("binding-")
-                            && n.ends_with(".json")
-                            && uuid::Uuid::parse_str(&n[8..n.len() - 5]).is_ok()
-                    })
-                } else if metadata.is_dir() {
-                    let marker = path.join(if area == "staging" {
-                        "STAGE.json"
-                    } else {
-                        "PACKAGE.json"
-                    });
-                    if marker.exists() {
-                        regular(&marker, false)?;
-                        let record = json(&marker)?;
-                        if area == "staging" {
-                            record["kind"] == "dtw-owned-stage"
-                                && uuid::Uuid::parse_str(
-                                    path.file_name().and_then(|v| v.to_str()).unwrap_or(""),
-                                )
-                                .is_ok()
-                                && record["id"]
-                                    .as_str()
-                                    .is_some_and(|id| package_id(id).is_ok())
-                        } else {
-                            record["schema"] == SCHEMA
-                                && record["id"].as_str()
-                                    == path.file_name().and_then(|v| v.to_str())
-                                && record["id"]
-                                    .as_str()
-                                    .is_some_and(|id| package_id(id).is_ok())
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if !recognized {
-                    continue;
-                }
-                let error = if apply {
-                    if metadata.is_dir() {
-                        remove_owned_tree(&path).err()
-                    } else {
-                        fs::remove_file(&path).err().map(io_error)
-                    }
-                } else {
-                    None
-                };
-                temporary.push(json!({"path":text(&path)?,"action":if error.is_some(){"blocked"}else if apply{"removed"}else{"would_remove"},"error":error.map(|e|e.message)}));
             }
         }
         for entry in fs::read_dir(self.root.join("packages")).map_err(io_error)? {
@@ -406,19 +385,27 @@ impl Store {
             );
             let lease_path = self.root.join("leases").join(format!("{id}.lock"));
             let lease = open_lock_file(&lease_path)?;
+            let mut removal_error = None;
             let reason = if pins.contains(&id) {
                 Some("host_pin")
-            } else if age < days.saturating_mul(86400) {
+            } else if age < retention {
                 Some("retention")
             } else {
                 match lease.try_lock() {
+                    Ok(()) if days == 0 => match self.import_is_held(&id) {
+                        Ok(true) => Some("unbound_import"),
+                        Ok(false) => None,
+                        Err(error) => {
+                            removal_error = Some(error);
+                            None
+                        }
+                    },
                     Ok(()) => None,
                     Err(std::fs::TryLockError::WouldBlock) => Some("running"),
                     Err(std::fs::TryLockError::Error(e)) => return Err(io_error(e)),
                 }
             };
-            let mut removal_error = None;
-            if reason.is_none() && apply {
+            if reason.is_none() && removal_error.is_none() && apply {
                 let trash = self.root.join("trash").join(&id);
                 // A rename failure (including a Windows executable still in use)
                 // preserves the package and reports it; never kill a consumer.
@@ -430,6 +417,7 @@ impl Store {
             drop(lease);
             if reason.is_none() && apply && removal_error.is_none() {
                 let _ = fs::remove_file(&lease_path);
+                self.release_import(&id);
             }
             rows.push(json!({"package_id":id,"retained_by":reason,"action":if removal_error.is_some(){"blocked"}else if reason.is_some(){"keep"}else if apply{"removed"}else{"would_remove"},"error":removal_error.map(|error| error.message)}));
         }
@@ -439,8 +427,105 @@ impl Store {
     }
 }
 
+fn collect_temporary_entry(
+    area: &str,
+    path: &Path,
+    apply: bool,
+    retention: u64,
+) -> Result<Option<Value>> {
+    use std::io::ErrorKind;
+
+    let metadata = fs::symlink_metadata(path).map_err(io_error)?;
+    if linked(&metadata) {
+        return Err("Managed temporary entry became a link".into());
+    }
+    let elapsed = metadata
+        .modified()
+        .map_err(io_error)?
+        .elapsed()
+        .unwrap_or_default();
+    if elapsed.as_secs() < retention {
+        return Ok(None);
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    if metadata.is_file() {
+        let binding_stage = name
+            .strip_prefix("binding-")
+            .and_then(|name| name.strip_suffix(".json"))
+            .is_some_and(|name| uuid::Uuid::parse_str(name).is_ok());
+        if area != "staging" || !binding_stage {
+            return Ok(None);
+        }
+        if apply {
+            fs::remove_file(path).map_err(io_error)?;
+        }
+    } else if metadata.is_dir() {
+        let staging = area == "staging";
+        let marker = if staging && uuid::Uuid::parse_str(name).is_ok() {
+            path.join("STAGE.json")
+        } else if !staging && package_id(name).is_ok() {
+            path.join("PACKAGE.json")
+        } else {
+            return Ok(None);
+        };
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(error)),
+        }
+        let record = json(&marker)?;
+        let owned = if staging {
+            record["kind"] == "dtw-owned-stage"
+                && record["id"]
+                    .as_str()
+                    .is_some_and(|id| package_id(id).is_ok())
+        } else {
+            record["schema"] == SCHEMA && record["id"] == name
+        };
+        if !owned {
+            return Err("Invalid temporary package ownership marker".into());
+        }
+        if apply {
+            remove_owned_tree(path)?;
+        }
+    } else {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "path":text(path)?,"action":if apply {"removed"} else {"would_remove"},"error":null,
+    })))
+}
+
+// Move receipts for a committed package out of the pending selection before
+// another upgrade can replace it. The binding write commits both together.
+fn queue_current_backups(row: &mut Value) -> Result<bool> {
+    let backups = &row["setup_backups"];
+    if backups["package_id"].as_str().is_none()
+        || backups["package_id"] != row["current"]
+        || backups["package_id"] == row["pending"]
+    {
+        return Ok(false);
+    }
+    let items = backups["items"]
+        .as_array()
+        .ok_or("Invalid setup backup record")?
+        .clone();
+    let queue = &mut row["setup_cleanup"];
+    if queue.is_null() {
+        *queue = json!([]);
+    }
+    queue
+        .as_array_mut()
+        .ok_or("Invalid setup cleanup record")?
+        .extend(items);
+    row.as_object_mut().unwrap().remove("setup_backups");
+    Ok(true)
+}
+
 fn empty_binding(profile: &str) -> Value {
-    json!({"host":profile,"current":null,"rollback":null})
+    json!({"host":profile,"current":null})
 }
 
 fn read_binding(path: &Path, profile: &str) -> Result<Value> {
@@ -448,7 +533,7 @@ fn read_binding(path: &Path, profile: &str) -> Result<Value> {
     if row["host"] != profile {
         return Err("Host binding identity mismatch".into());
     }
-    for key in ["current", "pending", "rollback"] {
+    for key in ["current", "pending"] {
         if !row[key].is_null() {
             package_id(row[key].as_str().ok_or("Invalid host package pin")?)?;
         }
@@ -567,8 +652,8 @@ pub fn run(args: &[String]) -> Result<Value> {
             }
             Ok(json!({"store":text(&store.root)?,"bindings":store.bindings()?,"packages":packages}))
         }
-        ["gc"] => store.gc(false, 7),
-        ["gc", "--apply"] => store.gc(true, 7),
+        ["gc"] => store.gc(false, PACKAGE_RETENTION_DAYS),
+        ["gc", "--apply"] => store.gc(true, PACKAGE_RETENTION_DAYS),
         _ => unreachable!("package arguments validated before opening the store"),
     })();
     result

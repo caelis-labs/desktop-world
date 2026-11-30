@@ -19,16 +19,19 @@ coordinates the immutable store and **one** host/profile:
 - `setup resume HOST PROFILE` settles an active pending registration (for
   example after a required host restart or Antigravity reload) without network
   access.
-- `setup confirm HOST PROFILE PACKAGE_ID` promotes `pending → current`,
-  retains `rollback`, and runs owned store GC after live verification passes.
+- After live verification passes, `setup confirm HOST PROFILE PACKAGE_ID`
+  promotes `pending → current`. It removes verified backups from this
+  transaction, including automatic DSH Desktop and OpenCode config backups, and
+  immediately collects eligible packages and temporary entries from the store.
+  A downgrade uses the verified package from the corresponding GitHub Release.
 
 [Use the setup receipt](../install.md#use-the-setup-receipt) for resume and
 confirmation. Keep the original store, even if the host's default has changed.
 
 - Wait for the host's supported reload or restart before confirming. External
   configuration edits, inventory refreshes, and new conversations leave a
-  running parent plugin loaded. Use the supported MCP restart or reload where
-  available. Otherwise keep `pending` and request a normal host restart.
+  running parent plugin loaded. Use the supported reload where available.
+  Otherwise keep `pending` and request a normal host restart.
 - Antigravity setup can populate an empty global slot. Automatic live replacement
   on Unix requires a slot matching the previous managed pin and `"agy_live_swap": 2`
   in the verified **destination** package. An unmodified managed v0.6.1 can
@@ -37,10 +40,9 @@ confirmation. Keep the original store, even if the host's default has changed.
   For ineligible occupied slots, [replace the slot offline](install-agy.md#replace-offline)
   with both App and CLI stopped and the old tree backed up outside discovery
   through live verification and confirmation. Never run `agy plugin install`
-  on an occupied slot. A successful swap reports `registration.backup`. Keep
-  it outside discovery through live verification and confirmation. Afterward,
-  you can remove it if an inspection finds no local data you need to keep. If
-  the exchange is uncertain, keep the backup and avoid a second swap.
+  on an occupied slot. A successful swap reports `registration.backup`, which
+  confirmation checks and removes automatically. If the exchange is uncertain,
+  keep the backup and avoid a second swap.
 - After host reload, a running installation conversation with a stale tool
   snapshot can invoke one fresh verifier context (e.g., `self` subagent in
   Antigravity App) to verify live `apps`, `exec`, `look()`, `capture()`, and the
@@ -52,9 +54,14 @@ The low-level `package` subcommands below document the store internals; installe
 use `dtw setup` instead.
 
 A distribution package is immutable and addressed by SHA-256 of its complete
-`SHA256SUMS`. Import verifies every member, `BUILD.json` binary/Skill identity,
-and all plugin versions before publishing a staged copy. Links/reparse points,
-unsafe paths, case collisions, unlisted files, and unsupported store formats are
+`SHA256SUMS`. The package lives at `<store>/packages/<package_id>/payload`, and
+`BUILD.json` records the release version and target. Hosts such as DSH Desktop
+and OpenCode switch their configuration to the new package path. Hosts that
+load a plugin from their own directory receive a verified copy.
+
+Import verifies every member, `BUILD.json` binary/Skill identity, and all
+plugin versions before publishing a staged copy. Links/reparse points, unsafe
+paths, case collisions, unlisted files, and unsupported store formats are
 rejected. Import never executes imported content and does not edit host
 configurations.
 
@@ -80,8 +87,7 @@ dtw package activate PROFILE
 
 Host/profile names use lowercase ASCII letters, digits, dot, dash, or
 underscore (Windows reserved device names rejected). Activation promotes
-`pending → current`, retains the previous `current` as one `rollback`
-reference, and collects unpinned packages older than seven days. `package status`
+`pending → current` and collects eligible packages older than seven days. `package status`
 re-verifies every managed package on disk and is for diagnostics only.
 
 ```sh
@@ -89,12 +95,18 @@ dtw package gc             # preview
 dtw package gc --apply     # collect only owned, unreferenced, old packages
 ```
 
-Collection retains `current`, `pending`, and `rollback` references for every
+Collection retains `current` and `pending` references for every
 host and uses cross-process locks (`leases/`) to retain live managed runtimes and
 their native workers, including a worker that outlives its supervisor. It never
 kills a consumer; locked removals (such as active Windows executables) are
-reported as `blocked` and preserved. Owned stale staging/trash entries are
-collected after seven days; unknown entries are left alone.
+reported as `blocked` and preserved. A later collection can remove a package
+whose lease has ended. A standalone `package import` reserves the package
+against automatic confirmation GC until it is bound or seven days have elapsed.
+Explicit `package gc` and low-level
+activation use a seven-day retention window for owned staging and trash
+entries. A damaged temporary ownership marker blocks collection of its own
+entry. A later setup confirmation can retry blocked cleanup of verified
+registration backups.
 
 ## Remove a host installation
 

@@ -56,7 +56,7 @@ Save the receipt and the absolute store root before a host action or restart. Ru
 For a custom store, or if the default now resolves elsewhere, pass `--store` with the original absolute root. Find it in `receipt.install.package_path`, which has the form `<store>/packages/<package_id>/payload`. Setup already manages import and binding.
 
 - Run `setup resume HOST PROFILE` after the required host action. Check that the returned receipt matches the saved host, profile, and package ID before continuing.
-- Run `setup confirm HOST PROFILE PACKAGE_ID` once after successful **live** verification. Inspect the result, including collection errors, and report the version and actual state. Skip routine `package status`, `gc`, standalone MCP handshakes, and additional host verifiers. On failure, keep the transaction pending for diagnosis.
+- Run `setup confirm HOST PROFILE PACKAGE_ID` once after successful **live** verification. Confirmation cleans up the transaction's verified automatic backups and collects unused managed packages. Inspect the result, including collection errors, and report the version and actual state. Skip routine `package status`, `gc`, standalone MCP handshakes, and additional host verifiers. If live verification fails, leave the transaction pending for diagnosis.
 
 ## Host-specific guides
 

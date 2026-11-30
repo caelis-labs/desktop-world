@@ -119,7 +119,7 @@ fn imports_linux_packages_for_both_native_architectures() {
 }
 
 #[test]
-fn renamed_package_layout_preserves_legacy_pins_and_rollback() {
+fn renamed_package_layout_preserves_other_pins_and_allows_rebinding() {
     let t = Temp::new();
     let old = fixture(&t.0, "0.4.2");
     let new = fixture_layout(&t.0, "0.4.3", 2);
@@ -140,10 +140,10 @@ fn renamed_package_layout_preserves_legacy_pins_and_rollback() {
     assert_eq!(pending["current"], old_id);
     assert_eq!(pending["pending"], new_id);
     store.activate("dsh").unwrap();
-    assert_eq!(
-        json(&store.host("dsh").unwrap()).unwrap()["rollback"],
-        old_id
-    );
+    assert!(json(&store.host("dsh").unwrap())
+        .unwrap()
+        .get("rollback")
+        .is_none());
     assert_eq!(
         json(&store.host("claude").unwrap()).unwrap()["current"],
         old_id
@@ -227,7 +227,7 @@ fn complete_import_deduplicates_and_encodes_unicode_file_urls() {
     );
 }
 #[test]
-fn staggered_hosts_pending_rollback_and_live_leases_protect_exact_packages() {
+fn staggered_hosts_current_pending_and_live_leases_protect_exact_packages() {
     let t = Temp::new();
     let s1 = fixture(&t.0, "0.3.0");
     let s2 = fixture(&t.0, "0.3.1");
@@ -257,7 +257,15 @@ fn staggered_hosts_pending_rollback_and_live_leases_protect_exact_packages() {
         .iter()
         .all(|r| r["retained_by"] == "host_pin"));
     store.activate("agy").unwrap();
-    assert_eq!(json(&store.host("agy").unwrap()).unwrap()["rollback"], a);
+    let mut legacy = store.read_host("agy").unwrap().unwrap();
+    assert!(legacy.get("rollback").is_none());
+    legacy["rollback"] = json!(a);
+    store.update_host("agy", &legacy).unwrap();
+    assert!(store.gc(false, 0).unwrap()["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["package_id"] == a && row["action"] == "would_remove"));
     fs::remove_file(store.host("agy").unwrap()).unwrap();
     let lease_path = store.root.join("leases").join(format!("{a}.lock"));
     let lease = OpenOptions::new()
@@ -333,6 +341,27 @@ fn binding_failure_keeps_original_reference_and_new_package_pending() {
     assert!(json(&store.host("dsh").unwrap()).unwrap()["current"].is_null());
     assert_eq!(store.gc(true, 0).unwrap()["packages"][0]["action"], "keep");
     assert!(store.bind("../escape", &id).is_err());
+}
+
+#[test]
+fn bind_preserves_an_earlier_confirmed_backup_receipt() {
+    let t = Temp::new();
+    let store = Store::open(&t.0.join("store")).unwrap();
+    let first = store.import(&fixture(&t.0, "0.5.4")).unwrap();
+    let next = store.import(&fixture(&t.0, "0.5.5")).unwrap();
+    let first_id = first["package_id"].as_str().unwrap();
+    let next_id = next["package_id"].as_str().unwrap();
+    store.bind("dsh-desktop", first_id).unwrap();
+    let mut row = store.activate("dsh-desktop").unwrap()["binding"].clone();
+    let items = json!([{"path":"fixture","sha256":"f".repeat(64)}]);
+    // Earlier managers kept blocked cleanup in the receipt for the current package.
+    row["setup_backups"] = json!({"package_id":first_id,"items":items});
+    store.update_host("dsh-desktop", &row).unwrap();
+    let bound = store.bind("dsh-desktop", next_id).unwrap();
+    assert_eq!(bound["binding"]["current"], first_id);
+    assert_eq!(bound["binding"]["pending"], next_id);
+    assert_eq!(bound["binding"]["setup_cleanup"], items);
+    assert!(bound["binding"].get("setup_backups").is_none());
 }
 
 #[test]
@@ -562,13 +591,49 @@ fn setup_serializes_registration_and_confirms_only_the_expected_verified_pin() {
     let install = Path::new(resume["install"]["package_path"].as_str().unwrap());
     let member = install.join("cordis/index.mjs");
     let original = fs::read(&member).unwrap();
+    let stage = root.join("staging").join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&stage).unwrap();
+    write(
+        &stage.join("STAGE.json"),
+        &json!({"kind":"dtw-owned-stage","id":b_id,"created_at":now()}),
+    )
+    .unwrap();
+    let interrupted_stage = root.join("staging").join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&interrupted_stage).unwrap();
+    let partial_marker = interrupted_stage.join("STAGE.json");
+    fs::write(&partial_marker, "{").unwrap();
+    let old_wrapper = root.join("trash").join("f".repeat(64));
+    fs::create_dir(&old_wrapper).unwrap();
+    write(
+        &old_wrapper.join("PACKAGE.json"),
+        &json!({"schema":SCHEMA,"id":"f".repeat(64)}),
+    )
+    .unwrap();
+    let unknown = root.join("staging/user-notes");
+    fs::write(&unknown, "preserve me").unwrap();
     fs::write(&member, "damaged").unwrap();
     let confirm_b = ["confirm", "dsh-desktop", "dsh-desktop", &b_id];
     assert!(setup_command(&root, &confirm_b, None, no_registration).is_err());
+    assert!(root.join("packages").join(&a_id).exists());
+    assert!(stage.exists() && old_wrapper.exists());
     fs::write(&member, original).unwrap();
     let confirmed = setup_command(&root, &confirm_b, None, no_registration).unwrap();
     assert_eq!(confirmed["binding"]["current"], b_id);
-    assert_eq!(confirmed["binding"]["rollback"], a_id);
+    assert!(confirmed["binding"].get("rollback").is_none());
+    assert!(!root.join("packages").join(a_id).exists());
+    assert!(!stage.exists() && !old_wrapper.exists());
+    assert_eq!(fs::read_to_string(partial_marker).unwrap(), "{");
+    assert!(confirmed["collection"]["temporary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| {
+            entry["action"] == "blocked"
+                && Path::new(entry["path"].as_str().unwrap())
+                    .ends_with(interrupted_stage.file_name().unwrap())
+                && entry["error"].is_string()
+        }));
+    assert_eq!(fs::read_to_string(unknown).unwrap(), "preserve me");
     assert_eq!(confirmed["binding"]["setup_host"], "dsh-desktop");
     assert!(confirmed["binding"]["pending"].is_null());
 }

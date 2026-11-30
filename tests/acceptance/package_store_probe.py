@@ -184,12 +184,16 @@ def setup_transition(root, out, binaries, packages, versions):
         assert receipt.get('package_id') == package_id, receipt
         return receipt
 
-    def binding(binary, *, current, pending, rollback):
-        result = run(binary, 'package', 'status', '--store', store)
-        assert result.returncode == 0, result.stderr
-        binding, = json.loads(result.stdout)['bindings']
+    def package(binary, *arguments):
+        result = run(binary, 'package', *arguments, '--store', store)
+        assert result.returncode == 0, (arguments, result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    def binding(binary, *, current, pending):
+        binding, = package(binary, 'status')['bindings']
         assert (binding['host'], binding['setup_host']) == (profile_id, host), binding
-        assert (binding['current'], binding['pending'], binding['rollback']) == (current, pending, rollback), binding
+        assert (binding['current'], binding['pending']) == (current, pending), binding
+        assert binding.get('rollback') is None, binding
 
     def checked_executable(receipt, package, build_binary):
         install = receipt['install']
@@ -226,24 +230,39 @@ def setup_transition(root, out, binaries, packages, versions):
         assert backup.read_bytes() == prior and (backup.stat().st_mode & 0o777) == 0o600, backup
         assert patch.read_bytes() == expected, patch
 
+    def check_backups_collected():
+        assert all(not backup.exists() for backup in backups), backups
+        backups.clear()
+
     help_result = run(bootstrap_a, 'setup', '--help')
     assert help_result.returncode == 0, (help_result.stdout, help_result.stderr)
     assert json.loads(help_result.stdout)['setup_schema'] == 1
     setup(bootstrap_a, version_a, 'resume', state='no_pending')
     setup(bootstrap_a, version_a, 'prepare', id_a, state='needs_download', package_id=id_a)
     cold = setup(bootstrap_a, version_a, 'prepare', id_a, source_a, state=prepared_state, package_id=id_a)
-    binding(bootstrap_a, current=None, pending=id_a, rollback=None)
+    binding(bootstrap_a, current=None, pending=id_a)
     managed_a = checked_executable(cold, packages[0], binary_a)
     url_a = cold['install']['cordis_url'].encode('ascii')
     patch_a = initial_patch + b"- insert:\n    - id: desktop-world-plugin\n      name: '" + url_a + b"'\n"
     check_patch(cold, initial_patch, patch_a)
-    setup(managed_a, version_a, 'confirm', id_a, state='completed', package_id=id_a)
-    binding(managed_a, current=id_a, pending=None, rollback=None)
+    if writes_profile:
+        import fcntl
+        directory_fd = os.open(profile, os.O_RDONLY)
+        try:
+            fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            blocked = setup(managed_a, version_a, 'confirm', id_a, state='completed', package_id=id_a)
+            assert blocked['collection']['registration_error'], blocked
+            assert all(backup.exists() for backup in backups), backups
+        finally:
+            os.close(directory_fd)
+    else:
+        setup(managed_a, version_a, 'confirm', id_a, state='completed', package_id=id_a)
+    binding(managed_a, current=id_a, pending=None)
 
     # Run B from outside the extraction. Prepare verifies its binary hash against
     # the source; Windows need not release a recently executed image for this test.
     upgrade = setup(binary_b, version_b, 'prepare', id_b, source_b, state=prepared_state, package_id=id_b)
-    binding(binary_b, current=id_a, pending=id_b, rollback=None)
+    binding(binary_b, current=id_a, pending=id_b)
     managed_b = checked_executable(upgrade, packages[1], binary_b)
     patch_b = patch_a.replace(url_a, upgrade['install']['cordis_url'].encode('ascii'))
     check_patch(upgrade, patch_a, patch_b)
@@ -267,22 +286,39 @@ def setup_transition(root, out, binaries, packages, versions):
     error = json.loads(mismatch.stderr)['error']
     assert error['code'] == 'setup_error' and error['details']['command'] == 'confirm', error
     assert error['details']['phase'] == 'run_command' and id_a in error['message'] and id_b in error['message'], error
-    binding(managed_b, current=id_a, pending=id_b, rollback=None)
+    binding(managed_b, current=id_a, pending=id_b)
     assert host_files(home) == host_before and file_state(pin) == pin_before
 
-    confirmed = setup(managed_b, version_b, 'confirm', id_b, state='completed', package_id=id_b)
-    assert confirmed['binding']['current'] == id_b and confirmed['binding']['rollback'] == id_a, confirmed
-    binding(managed_b, current=id_b, pending=None, rollback=id_a)
+    unbound = package(managed_b, 'import', out / 'source C')
+    id_c = unbound['package_id']
+    with running_package_mcp(managed_a, out / 'setup-leased-old-mcp', version_a, env=env, cwd=root):
+        confirmed = setup(managed_b, version_b, 'confirm', id_b, state='completed', package_id=id_b)
+        assert confirmed['binding']['current'] == id_b and 'rollback' not in confirmed['binding'], confirmed
+        old, = (row for row in confirmed['collection']['packages'] if row['package_id'] == id_a)
+        assert old['action'] == 'keep' and old['retained_by'] == 'running' and managed_a.exists(), old
+        handoff, = (row for row in confirmed['collection']['packages'] if row['package_id'] == id_c)
+        assert handoff['action'] == 'keep' and handoff['retained_by'] == 'unbound_import', handoff
+    binding(managed_b, current=id_b, pending=None)
+    check_backups_collected()
+    assert package(managed_b, 'bind', 'manual-probe', id_c)['binding']['pending'] == id_c
+    package(managed_b, 'unbind', 'manual-probe')
+    setup(managed_b, version_b, 'confirm', id_b, state='completed', package_id=id_b)
+    assert not managed_a.exists(), managed_a
+    assert not Path(unbound['executable']).exists(), unbound
+    host_confirmed = host_files(home)
     pin_before = file_state(pin)
     setup(managed_b, version_b, 'prepare', id_b, state=ready_state, package_id=id_b)
-    assert host_files(home) == host_before and file_state(pin) == pin_before
+    assert host_files(home) == host_confirmed and file_state(pin) == pin_before
 
-    rollback = setup(managed_b, version_a, 'prepare', id_a, state=prepared_state, package_id=id_a)
-    binding(managed_a, current=id_b, pending=id_a, rollback=id_a)
-    assert checked_executable(rollback, packages[0], binary_a) == managed_a
-    check_patch(rollback, patch_b, patch_a)
+    setup(managed_b, version_b, 'prepare', id_a, state='needs_download', package_id=id_a)
+    downgrade = setup(bootstrap_a, version_a, 'prepare', id_a, source_a, state=prepared_state, package_id=id_a)
+    binding(managed_a, current=id_b, pending=id_a)
+    assert checked_executable(downgrade, packages[0], binary_a) == managed_a
+    check_patch(downgrade, patch_b, patch_a)
     setup(managed_a, version_a, 'confirm', id_a, state='completed', package_id=id_a)
-    binding(managed_a, current=id_a, pending=None, rollback=id_b)
+    binding(managed_a, current=id_a, pending=None)
+    check_backups_collected()
+    assert not managed_b.exists(), managed_b
     return {
         'scope': 'Disposable DSH profile patch and CLI package checks' if writes_profile else
                  'Disposable DSH profile, host action receipt and CLI package checks',
@@ -290,7 +326,11 @@ def setup_transition(root, out, binaries, packages, versions):
         'versions': [version_a, version_b],
         'version_changed': version_a != version_b,
         'cases': ['cold prepare', 'source-free resume with no writes', 'exact confirm mismatch',
-                  'verified package switch and rollback', 'same package with no host writes'],
+                  *(['retry blocked backup cleanup across an upgrade'] if writes_profile else []),
+                  'immediate backup cleanup', 'collect after the old runtime lease ends',
+                  'standalone import survives another profile confirmation until bind',
+                  'downgrade from a verified source',
+                  'same package with no host writes'],
     }
 
 
@@ -346,7 +386,7 @@ def agy_swap_transition(root, out, binaries, packages, versions):
                 'cases': ['cold slot install', 'enabled verify', 'occupied slot preserved on Windows'],
             }
 
-        assert 'restart its dtw MCP server' in upgrade.get('next', ''), upgrade
+        assert 'select Disable and then Enable' in upgrade.get('next', ''), upgrade
         assert sha(slot_binary) == sha(binary_b)
         backup = Path(upgrade['registration']['backup']).resolve(strict=True)
         assert backup.is_relative_to(config) and not backup.is_relative_to(plugins), upgrade
@@ -369,12 +409,14 @@ def agy_swap_transition(root, out, binaries, packages, versions):
     with running_package_mcp(slot_binary, out / 'agy-new-mcp', version_b, env=env, cwd=work):
         setup(managed_b, version_b, 'resume', state='verify', package_id=id_b)
         confirmed = setup(managed_b, version_b, 'confirm', id_b, state='completed', package_id=id_b)
-        assert confirmed['binding']['current'] == id_b and confirmed['binding']['rollback'] == id_a, confirmed
+        assert confirmed['binding']['current'] == id_b and 'rollback' not in confirmed['binding'], confirmed
+        assert not backup.parent.exists() and not managed_a.exists(), confirmed
     return {
         'scope': 'Disposable agy-app Unix live swap, stale MCP rejection and reload',
         'versions': [version_a, version_b],
         'cases': ['cold slot install', 'enabled verify', 'atomic swap under running old MCP',
-                  'old MCP rejects post-swap worker spawn', 'fresh MCP loads new version', 'confirm after reload'],
+                  'old MCP rejects post-swap worker spawn', 'fresh MCP loads new version',
+                  'confirm collects displaced tree and old package'],
     }
 
 
@@ -432,10 +474,11 @@ def published_agy_transition(root, out, candidate, candidate_version):
         assert (receipt['state'], receipt['host'], receipt['profile'], receipt['package_id']) == (state, 'agy-app', 'agy', package_id), receipt
         return receipt
 
-    def check_binding(binary, current, pending, rollback):
+    def check_binding(binary, current, pending):
         row, = run(binary, 'package', 'status')['bindings']
         assert (row['host'], row['setup_host']) == ('agy', 'agy-app'), row
-        assert (row['current'], row['pending'], row['rollback']) == (current, pending, rollback), row
+        assert (row['current'], row['pending']) == (current, pending), row
+        assert row.get('rollback') is None, row
 
     def package_tree(directory):
         entries = host_files(directory)
@@ -456,11 +499,11 @@ def published_agy_transition(root, out, candidate, candidate_version):
         # The released manager leaves enabled App setup requiring host action.
         # Establish its pin after checking the isolated MCP connection.
         setup(previous_binary, previous_version, 'confirm', previous_id, state='completed', package_id=previous_id)
-        check_binding(previous_binary, previous_id, None, None)
+        check_binding(previous_binary, previous_id, None)
         original_slot = file_state(slot), host_files(slot)
         prepared = setup(candidate_binary, candidate_version, 'prepare', candidate_id, candidate_source,
                          state='host_action_required', package_id=candidate_id)
-        assert 'restart its dtw MCP server' in prepared['next'], prepared
+        assert 'select Disable and then Enable' in prepared['next'], prepared
         backup = Path(prepared['registration']['backup'])
         assert backup.resolve(strict=True) == backup, prepared
         assert backup.is_relative_to(config) and not backup.is_relative_to(plugins), prepared
@@ -475,7 +518,7 @@ def published_agy_transition(root, out, candidate, candidate_version):
         assert install['package_id'] == candidate_id and managed == payload / 'bin/dtw', prepared
         assert sha(managed) == sha(slot_binary) == candidate_digest, prepared
         assert package_tree(slot) == package_tree(payload) == package_tree(candidate_source), prepared
-        check_binding(candidate_binary, previous_id, candidate_id, None)
+        check_binding(candidate_binary, previous_id, candidate_id)
         assert old_mcp.child is old_process and old_process.poll() is None
         assert old_mcp.rpc('tools/list', {}) == old_tools
 
@@ -493,17 +536,19 @@ def published_agy_transition(root, out, candidate, candidate_version):
         resumed = setup(managed, candidate_version, 'resume', state='verify', package_id=candidate_id)
         assert resumed['install'] == install, resumed
         setup(managed, candidate_version, 'confirm', candidate_id, state='completed', package_id=candidate_id)
-    check_binding(managed, candidate_id, None, previous_id)
+    check_binding(managed, candidate_id, None)
     assert file_state(settings) == settings_before
-    assert (file_state(backup), host_files(backup)) == original_slot
+    assert not backup.parent.exists()
+    assert not (store / 'packages' / previous_id).exists()
     return {
         'versions': [previous_version, candidate_version],
         'published_archive_sha256': archive_sha256,
         'executable_sha256': [previous_digest, candidate_digest],
         'package_ids': [previous_id, candidate_id],
         'cases': ['complete slot switch with the published MCP still connected',
-                  'original slot retained and settings preserved', 'new image rejects legacy worker flags',
-                  'verify after MCP-only reload', 'confirm with rollback pin'],
+                  'original slot retained before confirm and settings preserved',
+                  'new image rejects legacy worker flags', 'verify after MCP-only reload',
+                  'confirm collects displaced tree and old package'],
     }
 
 
@@ -588,7 +633,7 @@ def main():
     assert Path(a['package_path']).exists() and Path(b['package_path']).exists() and not Path(c['package_path']).exists()
     (out/'source A/skills/desktop-world/API.md').write_text('corrupt',encoding='utf-8');assert 'checksum' in cli('import',out/'source A',ok=False)
     cli('unbind','agy');cli('unbind','dsh-desktop');collected=cli('gc','--apply');assert not cli('status')['packages']
-    report={'passed':True,'binary_sha256':sha(binary),'manager_sha256':sha(manager),'baseline_version':a['version'],'target_version':b['version'],'scope':'synthetic complete packages, disposable setup profile and standalone MCP process/locks','cases':['Unicode/space paths','complete-package deduplication','two host pins','schema1 baseline and schema2 upgrade','manager version check','standalone MCP runtime version verification','pending failure protection','rollback protection','live MCP shared lease','independent native worker lease','collection after process exit','corruption rejection','owned cleanup'],'collection':collected,'setup':setup_report,'agy_setup':agy_report}
+    report={'passed':True,'binary_sha256':sha(binary),'manager_sha256':sha(manager),'baseline_version':a['version'],'target_version':b['version'],'scope':'synthetic complete packages, disposable setup profile and standalone MCP process/locks','cases':['Unicode/space paths','complete-package deduplication','two host pins','schema1 baseline and schema2 upgrade','manager version check','standalone MCP runtime version verification','pending failure protection','cross-host pin protection','live MCP shared lease','independent native worker lease','collection after process exit','corruption rejection','owned cleanup'],'collection':collected,'setup':setup_report,'agy_setup':agy_report}
     if args.published_v061:
         with tempfile.TemporaryDirectory(prefix='dtw-published-upgrade-') as temporary:
             root = Path(temporary).resolve(strict=True)
