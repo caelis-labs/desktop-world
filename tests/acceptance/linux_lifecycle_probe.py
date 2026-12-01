@@ -109,7 +109,11 @@ def lifecycle_round(binary, root, env, children, log, mode, artifacts):
                     raise RuntimeError("owned windowless process did not start")
                 assert Path(f"/proc/{windowless.pid}/exe").readlink() == executable
                 blocked = execute("await app.look({full:true});", error_code="unsupported_capability")
-                assert blocked["effects"]["dispatch"] == {"not_dispatched": 1}, blocked
+                failure = blocked["failure"]
+                assert failure["operation"] == "scene.look" and "dispatch" not in failure, blocked
+                startup = failure["diagnostics"]["startup"]
+                assert startup["dispatch"] == "not_dispatched" and startup["evidence"] == "unverified", blocked
+                assert "dispatch" not in blocked.get("effects", {}), blocked
                 assert not state.exists(), "a duplicate launch wrote fixture state"
                 x11.emit("windowless_duplicate_refused", pid=windowless.pid)
             finally:
