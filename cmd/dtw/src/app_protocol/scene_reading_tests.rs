@@ -433,6 +433,382 @@ fn controlled_page(index: u32, elements: Vec<Element>, has_more: bool) -> Contro
 }
 
 #[test]
+fn explicit_subtree_keeps_native_continuation_failure_and_does_not_capture() {
+    let (server, catalog) = agent();
+    {
+        let mut model = catalog.backend.0.model.lock().unwrap();
+        model.subtree_scope = true;
+        model.semantic_elements = Some(vec![content(1, "Parent")]);
+    }
+    let root = exec(&server, "root", "await app.look();");
+    let target = &root.data["value"]["view"]["elements"][0]["id"];
+    {
+        let mut model = catalog.backend.0.model.lock().unwrap();
+        model
+            .semantic_pages
+            .push_back(controlled_page(0, vec![content(2, "Partial child")], true));
+        model.semantic_pages.push_back(Err(Error::TargetChanged));
+    }
+    let failed = exec(
+        &server,
+        "subtree",
+        &format!("await app.look({{target:{target}}});"),
+    );
+    assert!(failed.is_error, "{}", failed.data);
+    assert_eq!(failed.data["error"]["code"], "target_changed");
+    assert!(failed.data["value"].get("view").is_none());
+    assert_eq!(catalog.backend.0.observes.load(Ordering::SeqCst), 3);
+    assert_eq!(catalog.backend.0.captures.load(Ordering::SeqCst), 0);
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn oversized_role_and_actions_cannot_stall_a_look_page_or_advertise_partial_selectors() {
+    let (server, catalog) = agent();
+    let mut large = content(1, "Unusual widget");
+    large.role = "r".repeat(26_000);
+    large.actions = vec!["a".repeat(25_000), "press".into()];
+    large.can_press = true;
+    catalog.backend.0.model.lock().unwrap().semantic_elements =
+        Some(vec![large, content(2, "Next widget")]);
+    let checked = exec(&server, "large_metadata", "await app.look();");
+    assert!(!checked.is_error, "{}", checked.data);
+    let view = &checked.data["value"]["view"];
+    assert_eq!(view["semantics"]["complete"], false);
+    assert_eq!(view["semantics"]["reason"], "metadata_incomplete");
+    assert_eq!(view["semantics"]["has_more"], false);
+    assert!(view["semantics"].get("next").is_none());
+    assert_eq!(view["elements"].as_array().unwrap().len(), 2);
+    let large = &view["elements"][0];
+    assert!(large["role"].is_null());
+    assert_eq!(large["role_preview"], "r".repeat(64));
+    assert_eq!(large["actions"], json!(["press"]));
+    assert_eq!(large["actions_incomplete"], true);
+    assert_eq!(view["elements"][1]["value"], "Next widget");
+    assert!(view.to_string().len() < 2048);
+    assert_eq!(catalog.backend.0.observes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn native_text_gaps_and_distinguishing_context_reach_look_and_locator() {
+    let (server, catalog) = agent();
+    let mut field = content(1, &"x".repeat(512));
+    field.role = "text_field".into();
+    field.name = Some("Document".into());
+    field.name_incomplete = true;
+    field.value_truncated = true;
+    field.label = format!("Document | {} | Draft A", field.value.as_ref().unwrap());
+    {
+        let mut model = catalog.backend.0.model.lock().unwrap();
+        model.filtered_observation = true;
+        model.semantic_elements = Some(vec![field]);
+    }
+    let seen = exec(&server, "native_prefix", "await app.look();");
+    let view = &seen.data["value"]["view"];
+    let row = &view["elements"][0];
+    assert_eq!(view["semantics"]["window_id"], view["windows"][0]["id"]);
+    assert_eq!(view["semantics"]["text_incomplete"], true);
+    assert_eq!(view["semantics"]["text_truncated"], true);
+    assert_eq!(row["name_incomplete"], true);
+    assert_eq!(row["value_incomplete"], true);
+    assert_eq!(row["value_observed_length"], 512);
+    assert!(row["value_observed_revision"].is_string());
+    assert!(row.get("value_length").is_none() && row.get("value_revision").is_none());
+    assert_eq!(row["context"], "Draft A");
+    let waited = exec(
+        &server,
+        "native_locator_prefix",
+        "return await app.getByRole('text_field').waitFor({state:'attached',timeout:0});",
+    );
+    assert!(!waited.is_error, "{}", waited.data);
+    let mut expected = row.clone();
+    expected.as_object_mut().unwrap().remove("id");
+    assert_eq!(waited.data["value"]["result"]["element"], expected);
+
+    let mut button = deep_button();
+    button.name = Some("Close".into());
+    button.value = None;
+    button.label = format!("Close | {}Document Alpha", "·".repeat(190));
+    catalog.backend.0.model.lock().unwrap().semantic_elements = Some(vec![button]);
+    let matched = exec(
+        &server,
+        "context_match",
+        "await app.look({text:'Document Alpha'});",
+    );
+    let row = &matched.data["value"]["view"]["elements"][0];
+    assert_eq!(row["name"], "Close");
+    assert!(row["context"].as_str().unwrap().contains("Document Alpha"));
+    assert_eq!(row["context"].as_str().unwrap().chars().count(), 160);
+    assert!(row["context_offset"].as_u64().unwrap() > 0);
+    assert_eq!(row["context_truncated"], true);
+}
+
+#[test]
+fn look_cursor_covers_buffered_rows_and_the_original_native_frontier_once() {
+    let (server, catalog) = agent();
+    let element = |i: u64| {
+        let mut row = content(i, &"x".repeat(260));
+        row.name = Some(format!("item {i}"));
+        row
+    };
+    {
+        let mut model = catalog.backend.0.model.lock().unwrap();
+        model.filtered_observation = true;
+        model
+            .semantic_pages
+            .push_back(controlled_page(79, (1..=80).map(element).collect(), true));
+        model.semantic_pages.push_back(controlled_page(
+            92,
+            (81..=93).map(element).collect(),
+            false,
+        ));
+    }
+    let first = exec(&server, "rows", "await app.look({role:'static_text'});");
+    let view = &first.data["value"]["view"];
+    let mut names: Vec<String> = Vec::new();
+    let mut current = view.clone();
+    let first_cursor = current["semantics"]["next"].clone();
+    assert!(first_cursor.is_string(), "{current}");
+    assert!(current["elements"].as_array().unwrap().len() < 80);
+    for expected_page in 1..=5 {
+        assert_eq!(current["semantics"]["page"], expected_page);
+        assert_eq!(current["semantics"]["window_id"], view["windows"][0]["id"]);
+        assert_eq!(current["semantics"]["query"], json!({"role":"static_text"}));
+        names.extend(
+            current["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["name"].as_str().unwrap().to_owned()),
+        );
+        let Some(next) = current["semantics"].get("next") else {
+            break;
+        };
+        let next = exec(
+            &server,
+            &format!("next-{expected_page}"),
+            &format!("await app.look({{cursor:{next}}});"),
+        );
+        assert!(!next.is_error, "{}", next.data);
+        current = next.data["value"]["view"].clone();
+        assert_eq!(current["kind"], "full");
+    }
+    assert_eq!(current["semantics"]["has_more"], false);
+    assert_eq!(current["semantics"]["traversal_complete"], true);
+    assert_eq!(
+        names,
+        (1..=93).map(|i| format!("item {i}")).collect::<Vec<_>>()
+    );
+    let reused = exec(
+        &server,
+        "old_cursor",
+        &format!("await app.look({{cursor:{first_cursor}}});"),
+    );
+    assert_eq!(reused.data["error"]["code"], "stale_cursor");
+    assert_eq!(catalog.backend.0.observes.load(Ordering::SeqCst), 2);
+    assert_eq!(catalog.backend.0.captures.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_different_query_retires_the_previous_look_cursor_without_restarting_it() {
+    let (server, catalog) = agent();
+    {
+        let mut model = catalog.backend.0.model.lock().unwrap();
+        model.filtered_observation = true;
+        model.semantic_pages = (0..4)
+            .map(|index| controlled_page(index, vec![], true))
+            .collect();
+    }
+    let first = exec(&server, "incomplete", "await app.look();");
+    let cursor = &first.data["value"]["view"]["semantics"]["next"];
+    assert!(cursor.is_string());
+    let conflicted = exec(
+        &server,
+        "conflicting",
+        &format!("await app.look({{role:'button',cursor:{cursor}}});"),
+    );
+    assert_eq!(conflicted.data["error"]["code"], "invalid_arguments");
+    let fresh = exec(&server, "new_query", "await app.look({role:'button'});");
+    assert!(!fresh.is_error, "{}", fresh.data);
+    let observed = catalog.backend.0.observes.load(Ordering::SeqCst);
+    let stale = exec(
+        &server,
+        "stale_query",
+        &format!("await app.look({{cursor:{cursor}}});"),
+    );
+    assert_eq!(stale.data["error"]["code"], "stale_cursor");
+    assert_eq!(catalog.backend.0.observes.load(Ordering::SeqCst), observed);
+}
+
+#[test]
+fn page_handles_choose_exact_distinct_objects_even_when_native_identities_repeat() {
+    for (strong_identity, use_first) in [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let (server, catalog) = agent();
+        let mut first_button = deep_button();
+        if !strong_identity {
+            first_button.rebind_identity = None;
+        }
+        let mut later_button = first_button.clone();
+        later_button.id = ElementId(138);
+        {
+            let mut model = catalog.backend.0.model.lock().unwrap();
+            model.menu_scope = true;
+            model.filtered_observation = true;
+            let mut rows: Vec<_> = (1..80).map(|i| content(i, "other")).collect();
+            rows.push(first_button);
+            model
+                .semantic_pages
+                .push_back(controlled_page(79, rows, true));
+            model
+                .semantic_pages
+                .push_back(controlled_page(80, vec![later_button], false));
+        }
+        let seen = exec(
+            &server,
+            "menu_pages",
+            r#"
+            const first = await app.look({scope:'menu'});
+            const last = await app.look({cursor:first.semantics.next});
+            return {first:first.elements[0].id, last:last.elements[0].id, scope:last.semantics.query.scope};
+        "#,
+        );
+        assert!(!seen.is_error, "{}", seen.data);
+        let ids = &seen.data["value"]["result"];
+        assert_eq!(ids["scope"], "menu");
+        assert_ne!(ids["first"], ids["last"]);
+        let id = &ids[if use_first { "first" } else { "last" }];
+        let clicked = exec(
+            &server,
+            "pick_object",
+            &format!("await app.click({{target:{id}}});"),
+        );
+        if use_first {
+            assert_eq!(clicked.data["error"]["code"], "target_changed");
+            assert!(catalog
+                .backend
+                .0
+                .pressed_elements
+                .lock()
+                .unwrap()
+                .is_empty());
+        } else {
+            assert!(!clicked.is_error, "{}", clicked.data);
+            assert_eq!(
+                *catalog.backend.0.pressed_elements.lock().unwrap(),
+                vec![ElementId(138)]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_semantic_window_below_the_inventory_limit_still_has_a_named_window_row() {
+    let (server, catalog) = agent();
+    let windows = (0..34)
+        .map(|n| {
+            let mut layout = WindowLayout::new([0., 0., 500., 400.], n).unwrap();
+            layout.semantic_candidate = Some(n == 33);
+            WindowInfo {
+                target: WindowTarget {
+                    app: application(),
+                    native_id: 101 + u64::from(n),
+                    generation: 3,
+                },
+                title: format!("Window {n}"),
+                visible: true,
+                scene: Some(layout),
+            }
+        })
+        .collect();
+    catalog.backend.0.model.lock().unwrap().inventory = Some(test_inventory(windows));
+    let reply = exec(&server, "many_surfaces", "await app.look();");
+    assert!(!reply.is_error, "{}", reply.data);
+    let view = &reply.data["value"]["view"];
+    let windows = view["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 32);
+    assert_eq!(view["coverage"]["windows_truncated"], true);
+    let source = windows
+        .iter()
+        .find(|r| r["id"] == view["semantics"]["window_id"])
+        .unwrap();
+    assert_eq!(source["title"], "Window 33");
+}
+
+#[test]
+fn subtree_cursor_keeps_its_original_window_and_rejects_a_disappeared_source() {
+    let window = |id, rank| WindowInfo {
+        target: WindowTarget {
+            app: application(),
+            native_id: id,
+            generation: 3,
+        },
+        title: format!("Document {id}"),
+        visible: true,
+        scene: WindowLayout::new([0., 0., 500., 400.], rank),
+    };
+    for original_present in [true, false] {
+        let (server, catalog) = agent();
+        {
+            let mut model = catalog.backend.0.model.lock().unwrap();
+            model.inventory = Some(test_inventory(vec![window(101, 0)]));
+            model.subtree_scope = true;
+            model.semantic_elements = Some(vec![content(1, "Parent")]);
+        }
+        let initial = exec(&server, "parent", "await app.look();");
+        let target = &initial.data["value"]["view"]["elements"][0]["id"];
+        {
+            let mut model = catalog.backend.0.model.lock().unwrap();
+            model.semantic_pages.push_back(controlled_page(
+                79,
+                (1..=80).map(|i| content(i, "Child")).collect(),
+                true,
+            ));
+            model.semantic_pages.push_back(controlled_page(
+                80,
+                vec![content(81, "Last child")],
+                false,
+            ));
+        }
+        let children = exec(
+            &server,
+            "children",
+            &format!("await app.look({{target:{target}}});"),
+        );
+        assert!(!children.is_error, "{}", children.data);
+        let metadata = &children.data["value"]["view"]["semantics"];
+        let cursor = &metadata["next"];
+        assert!(cursor.is_string(), "{}", children.data);
+        let mut windows = vec![window(102, 0)];
+        if original_present {
+            windows.push(window(101, 1));
+        }
+        catalog.backend.0.model.lock().unwrap().inventory = Some(test_inventory(windows));
+        let next = exec(
+            &server,
+            "subtree_next",
+            &format!("await app.look({{cursor:{cursor}}});"),
+        );
+        if original_present {
+            assert!(!next.is_error, "{}", next.data);
+            let view = &next.data["value"]["view"];
+            assert_eq!(view["semantics"]["query"]["target"], *target);
+            assert_eq!(view["semantics"]["window_id"], metadata["window_id"]);
+            assert_ne!(view["windows"][0]["id"], metadata["window_id"]);
+            assert_eq!(view["elements"][0]["value"], "Last child");
+        } else {
+            assert_eq!(next.data["error"]["code"], "stale_cursor");
+        }
+        assert_eq!(
+            *catalog.backend.0.observe_scopes.lock().unwrap(),
+            vec![ObserveScopeKind::Subtree]
+        );
+        assert_eq!(catalog.backend.0.captures.load(Ordering::SeqCst), 0);
+        assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
 fn locator_requires_complete_pages_and_native_names_to_prove_detachment() {
     for (index, (name_incomplete, complete)) in [(true, true), (false, false), (false, true)]
         .into_iter()
@@ -885,12 +1261,17 @@ fn filtered_native_handle_renews_exact_object_before_single_value_write() {
 
 #[test]
 fn historical_native_handle_never_writes_removed_replaced_or_changed_meaning() {
-    for change in ["removed", "replaced", "disabled", "renamed", "actions"] {
+    for change in [
+        "removed", "replaced", "disabled", "renamed", "actions", "context",
+    ] {
         let (server, catalog) = agent();
         let mut field = content(77, "Native note");
         field.role = "text_field".into();
         field.name = Some("Native note".into());
         field.actions = vec!["setValue".into()];
+        if change == "context" {
+            field.label = "Native note | Document A".into();
+        }
         {
             let mut m = catalog.backend.0.model.lock().unwrap();
             m.filtered_observation = true;
@@ -906,6 +1287,7 @@ fn historical_native_handle_never_writes_removed_replaced_or_changed_meaning() {
             "disabled" => field.enabled = Some(false),
             "renamed" => field.name = Some("Different meaning".into()),
             "actions" => field.actions.clear(),
+            "context" => field.label = "Native note | Document B".into(),
             _ => {}
         }
         catalog.backend.0.model.lock().unwrap().semantic_elements = Some(if change == "removed" {
@@ -1054,4 +1436,91 @@ fn invalid_text_page_arguments_name_the_field_and_explain_the_end_marker() {
     }
     assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
     assert_eq!(catalog.backend.0.observes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn unknown_look_cursor_preserves_the_current_page_and_unrelated_object_handles() {
+    let (server, catalog) = agent();
+    {
+        let mut model = catalog.backend.0.model.lock().unwrap();
+        model.semantic_elements = Some(vec![content(200, "Earlier control")]);
+        model.filtered_observation = true;
+    }
+    let history = exec(&server, "earlier_control", "await app.look();");
+    let target = &history.data["value"]["view"]["elements"][0]["id"];
+    {
+        let mut model = catalog.backend.0.model.lock().unwrap();
+        model.semantic_pages.push_back(controlled_page(
+            79,
+            (1..=80).map(|i| content(i, "Current row")).collect(),
+            true,
+        ));
+        model
+            .semantic_pages
+            .push_back(controlled_page(80, vec![content(81, "Last row")], false));
+    }
+    let page = exec(
+        &server,
+        "current_page",
+        "await app.look({role:'static_text'});",
+    );
+    let cursor = &page.data["value"]["view"]["semantics"]["next"];
+    assert!(cursor.is_string(), "{}", page.data);
+    let typo = exec(
+        &server,
+        "foreign_cursor",
+        "await app.look({cursor:'another-page'});",
+    );
+    assert_eq!(typo.data["error"]["code"], "stale_cursor");
+    let last = exec(
+        &server,
+        "finish_current",
+        &format!("await app.look({{cursor:{cursor}}});"),
+    );
+    assert_eq!(
+        last.data["value"]["view"]["elements"][0]["value"],
+        "Last row"
+    );
+    let earlier = exec(
+        &server,
+        "earlier_text",
+        &format!("return await app.readText({target});"),
+    );
+    assert_eq!(earlier.data["value"]["result"]["text"], "Earlier control");
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_expired_look_cursor_clears_the_old_view_and_input_handles() {
+    let (server, catalog) = agent();
+    {
+        let mut model = catalog.backend.0.model.lock().unwrap();
+        // The first native page fits in the runtime but needs multiple model
+        // pages. A locator read of the same window replaces its native binding.
+        model.semantic_elements = Some(vec![content(1, "Still present")]);
+        model.filtered_observation = true;
+        model.semantic_pages.push_back(controlled_page(
+            79,
+            (1..=80).map(|i| content(i, &"x".repeat(260))).collect(),
+            false,
+        ));
+    }
+    let failed = exec(
+        &server,
+        "expired_page",
+        r#"
+        const first = await app.look();
+        await app.getByRole('button').waitFor({state:'detached', timeout:0});
+        await app.look({cursor:first.semantics.next});
+    "#,
+    );
+    assert_eq!(
+        failed.data["error"]["code"], "stale_cursor",
+        "{}",
+        failed.data
+    );
+    assert!(failed.data["value"]["view"].is_null() && failed.image.is_none());
+    let old = exec(&server, "expired_id", "return await app.readText('w1.e1');");
+    assert_eq!(old.data["error"]["code"], "target_changed", "{}", old.data);
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
 }

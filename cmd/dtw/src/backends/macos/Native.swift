@@ -6379,13 +6379,16 @@ private final class NativeStore: @unchecked Sendable {
                 dispatched = true
                 return AXUIElementSetAttributeValue(element.element, kAXValueAttribute as CFString, value as CFString)
             }) else { throw failure("native_stopping", "Native input admission is closed") }
-            try context.deadline.check()
             guard result == .success else { throw failure("ax_action_failed", "AXValue update returned \(result.rawValue); inspect before another action") }
             setterAcknowledged = true
+            try context.deadline.check()
             let current = try validate(target, context)
             guard try owned(element.element, by: current.element, target: target, deadline: context.deadline),
-                  try axAttribute(element.element, kAXValueAttribute, context.deadline) as? String == value else {
-                throw failure("value_unconfirmed", "Native setter returned success, but the requested value was not observed; inspect before another action")
+                  let actual = try axAttribute(element.element, kAXValueAttribute, context.deadline) as? String else {
+                throw failure("value_unconfirmed", "The native setter accepted the value but its control could not be read back")
+            }
+            guard actual == value else {
+                throw failure("value_mismatch", "The native setter accepted the value but the same control reported a different value; inspect before another action")
             }
             var receipt: [String: Any] = ["dispatch": "dispatched", "evidence": "confirmed", "postcondition": "element_value_set"]
             if let cueAnchor, cueAnchor.matches(ready) {
@@ -6394,7 +6397,8 @@ private final class NativeStore: @unchecked Sendable {
             }
             return receipt
         } catch let error as NativeFailure {
-            return error.json.merging(["dispatch": setterAcknowledged ? "dispatched" : dispatched ? "unknown" : "not_dispatched", "evidence": "unverified"]) { _, new in new }
+            return error.json.merging(["dispatch": setterAcknowledged ? "dispatched" : dispatched ? "unknown" : "not_dispatched",
+                                       "evidence": error.code == "value_mismatch" ? "mismatch" : "unverified"]) { _, new in new }
         } catch { return ["dispatch": setterAcknowledged ? "dispatched" : dispatched ? "unknown" : "not_dispatched", "evidence": "unverified", "error": "native_error", "message": String(describing: error)] }
     }
 
@@ -7054,14 +7058,12 @@ private final class NativeStore: @unchecked Sendable {
                           try axAttribute(selection, kAXSelectedAttribute, context.deadline) as? Bool == true else {
                         result["error"] = "selection_unconfirmed"
                         result["message"] = "Collection selection was dispatched but its selected state was not confirmed; inspect before another action"
-                        result["dispatch"] = "unknown"
                         return result
                     }
                     readbackWindow = currentWindow
                     result["evidence"] = "confirmed"
                     result["postcondition"] = "element_selected"
                 } catch {
-                    result["dispatch"] = "unknown"
                     result["error"] = "selection_unconfirmed"
                     result["message"] = "Collection selection readback failed after dispatch: \(error)"
                 }

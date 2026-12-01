@@ -1,0 +1,173 @@
+{
+  "tokens": {
+    "o200k_base": {
+      "discovery": {
+        "json": 112,
+        "model": 106
+      },
+      "native_cold_53": {
+        "json": 1881,
+        "model": 1051
+      },
+      "condition_wait": {
+        "json": 108,
+        "model": 103
+      },
+      "archived_80": {
+        "json": 2326,
+        "model": 1341
+      }
+    },
+    "cl100k_base": {
+      "discovery": {
+        "json": 105,
+        "model": 100
+      },
+      "native_cold_53": {
+        "json": 1849,
+        "model": 1044
+      },
+      "condition_wait": {
+        "json": 101,
+        "model": 96
+      },
+      "archived_80": {
+        "json": 2241,
+        "model": 1337
+      }
+    }
+  },
+  "paired_gui_trials": {
+    "json": {
+      "extra_agent_exec_calls_after_save": 1,
+      "extra_observation_only_calls": 0,
+      "agent_source": "await app.getByRole('button',{name:'Schedule enable',exact:true}).click(); return await app.getByRole('text_field',{name:'Native note',exact:true}).waitFor({state:'enabled',timeout:4000})",
+      "oracle_events": [
+        {
+          "kind": "web_ready",
+          "sequence": 1
+        },
+        {
+          "kind": "button",
+          "sequence": 2,
+          "title": "Save"
+        },
+        {
+          "kind": "gate_scheduled",
+          "sequence": 3
+        },
+        {
+          "kind": "gate_enabled",
+          "sequence": 4
+        }
+      ],
+      "final_note": "initial",
+      "final_enabled": true,
+      "normal_shutdown": true
+    },
+    "model": {
+      "extra_agent_exec_calls_after_save": 1,
+      "extra_observation_only_calls": 0,
+      "agent_source": "await app.getByRole('button',{name:'Schedule enable',exact:true}).click(); return await app.getByRole('text_field',{name:'Native note',exact:true}).waitFor({state:'enabled',timeout:4000})",
+      "oracle_events": [
+        {
+          "kind": "web_ready",
+          "sequence": 1
+        },
+        {
+          "kind": "button",
+          "sequence": 2,
+          "title": "Save"
+        },
+        {
+          "kind": "gate_scheduled",
+          "sequence": 3
+        },
+        {
+          "kind": "gate_enabled",
+          "sequence": 4
+        }
+      ],
+      "final_note": "initial",
+      "final_enabled": true,
+      "normal_shutdown": true
+    }
+  },
+  "samples": {
+    "discovery": {
+      "json": "{\"apps\":[{\"app\":\"dev.caelis.dtw.owned-gui.31e3d973dc844f7d859d28e95efd0b8b\",\"instances\":1,\"name\":\"DTW Owned GUI\",\"running\":true}],\"coverage\":{\"complete\":false,\"excludes\":[\"unregistered_locations_not_running\",\"nested_helpers\",\"background_only_bundles\",\"unreadable_bundles\"],\"installed\":true,\"scope\":\"installed_application_folders_and_running_user_bundles\",\"unreadable\":0},\"next\":null}",
+      "model": "{\"coverage\":{\"complete\":false,\"excludes\":[\"unregistered_locations_not_running\",\"nested_helpers\",\"background_only_bundles\",\"unreadable_bundles\"],\"installed\":true,\"scope\":\"installed_application_folders_and_running_user_bundles\"},\"next\":null}\n\nApps (app, name, state)\n  \"dev.caelis.dtw.owned-gui.31e3d973dc844f7d859d28e95efd0b8b\" \"DTW Owned GUI\" running instances=1"
+    },
+    "native_cold_53": {
+      "json": "{\"app\":\"/private/tmp/dtw-output-round2.IS9q3P/run-B/fixture/Owned GUI.app\",\"context_reset\":false,\"effects\":{\"dispatch\":{\"dispatched\":1}},\"execution_id\":\"exe_xN_IhdEl7kQ_1\",\"observation\":{\"status\":\"observed\"},\"result\":{\"interruption\":null,\"outcome\":{\"dispatch\":\"dispatched\",\"error\":null,\"evidence\":{\"kind\":\"unverified\"}},\"provider_outcome\":{\"dispatch\":\"dispatched\",\"error\":null,\"evidence\":{\"kind\":\"unverified\"}}},\"status\":\"completed\",\"view\":{\"coverage\":{\"associated_count\":0,\"association_complete\":false,\"candidate_count\":10,\"complete_within_scope\":true,\"excluded_count\":9,\"excludes\":[\"unproven_associations\",\"unavailable_surfaces\",\"zero_area_surfaces\"],\"scope\":\"application_and_proven_associated_surfaces\",\"status\":\"available\",\"supported_count\":1,\"windows_returned\":1,\"windows_truncated\":false},\"elements\":[{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e1\",\"name\":\"Save\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e2\",\"name\":\"Save As\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e3\",\"name\":\"Same caption\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e4\",\"name\":\"Same caption\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e5\",\"name\":\"Schedule document\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e6\",\"name\":\"Commit native note\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e7\",\"name\":\"Schedule enable\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e8\",\"name\":\"Release gate\",\"role\":\"button\"},{\"actions\":[\"press\",\"setValue\",\"showMenu\"],\"enabled\":true,\"id\":\"w1.e9\",\"name\":\"Native note archive\",\"role\":\"text_field\",\"value\":\"neighbor\"},{\"actions\":[\"press\",\"showMenu\"],\"enabled\":true,\"id\":\"w1.e10\",\"name\":\"Context owner\",\"role\":\"button\"},{\"actions\":[\"press\",\"showMenu\",\"selectOption\"],\"enabled\":true,\"id\":\"w1.e11\",\"name\":\"Department choices\",\"role\":\"pop_up_button\",\"value\":\"Operations\"},{\"actions\":[\"showMenu\"],\"context\":\"AXScrollArea\",\"enabled\":true,\"id\":\"w1.e12\",\"name\":\"\",\"role\":\"scroll_area\",\"value\":\"\"},{\"actions\":[\"showMenu\"],\"enabled\":true,\"id\":\"w1.e13\",\"name\":\"Owned receipt form\",\"role\":\"unknown\",\"value\":\"\"},{\"actions\":[\"showMenu\"],\"enabled\":true,\"id\":\"w1.e14\",\"name\":\"Owned receipt form\",\"role\":\"heading\",\"value\":\"2\"},{\"actions\":[\"showMenu\"],\"enabled\":true,\"id\":\"w1.e15\",\"name\":\"\",\"role\":\"static_text\",\"value\":\"Owned receipt form\"},{\"actions\":[\"press\",\"setValue\",\"showMenu\"],\"enabled\":true,\"id\":\"w1.e16\",\"name\":\"Web memo\",\"role\":\"text_field\",\"value\":\"original\"},{\"actions\":[\"press\",\"setValue\",\"showMenu\"],\"enabled\":true,\"id\":\"w1.e17\",\"name\":\"Web memo archive\",\"role\":\"text_field\",\"value\":\"web neighbor\"},{\"actions\":[\"press\",\"showMenu\"],\"enabled\":true,\"id\":\"w1.e18\",\"name\":\"Commit web memo\",\"role\":\"button\",\"value\":\"\"},{\"actions\":[\"press\",\"showMenu\"],\"enabled\":true,\"id\":\"w1.e19\",\"name\":\"Web department\",\"role\":\"pop_up_button\",\"value\":\"Operations\"},{\"actions\":[\"showMenu\"],\"context\":\"AXGroup\",\"enabled\":true,\"id\":\"w1.e20\",\"name\":\"\",\"role\":\"group\",\"value\":\"\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e21\",\"name\":\"Close window\",\"role\":\"button\"},{\"actions\":[],\"enabled\":false,\"id\":\"w1.e22\",\"name\":\"Native note\",\"role\":\"text_field\",\"value\":\"initial\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e23\",\"name\":\"Left anchor\",\"role\":\"static_text\",\"value\":\"Left anchor\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e24\",\"name\":\"Left record 1\",\"role\":\"static_text\",\"value\":\"Left record 1\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e25\",\"name\":\"Left record 2\",\"role\":\"static_text\",\"value\":\"Left record 2\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e26\",\"name\":\"Left record 3\",\"role\":\"static_text\",\"value\":\"Left record 3\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e27\",\"name\":\"Left record 4\",\"role\":\"static_text\",\"value\":\"Left record 4\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e28\",\"name\":\"Left record 5\",\"role\":\"static_text\",\"value\":\"Left record 5\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e29\",\"name\":\"Left record 6\",\"role\":\"static_text\",\"value\":\"Left record 6\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e30\",\"name\":\"Left record 7\",\"role\":\"static_text\",\"value\":\"Left record 7\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e31\",\"name\":\"Left record 8\",\"role\":\"static_text\",\"value\":\"Left record 8\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e32\",\"name\":\"Left record 9\",\"role\":\"static_text\",\"value\":\"Left record 9\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e33\",\"name\":\"Left record 10\",\"role\":\"static_text\",\"value\":\"Left record 10\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e34\",\"name\":\"Left record 11\",\"role\":\"static_text\",\"value\":\"Left record 11\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e35\",\"role\":\"unknown\",\"value\":\"0\"},{\"actions\":[],\"enabled\":null,\"id\":\"w1.e36\",\"role\":\"unknown\",\"value\":\"0\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e37\",\"name\":\"Right anchor\",\"role\":\"static_text\",\"value\":\"Right anchor\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e38\",\"name\":\"Right record 1\",\"role\":\"static_text\",\"value\":\"Right record 1\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e39\",\"name\":\"Right record 2\",\"role\":\"static_text\",\"value\":\"Right record 2\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e40\",\"name\":\"Right record 3\",\"role\":\"static_text\",\"value\":\"Right record 3\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e41\",\"name\":\"Right record 4\",\"role\":\"static_text\",\"value\":\"Right record 4\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e42\",\"name\":\"Right record 5\",\"role\":\"static_text\",\"value\":\"Right record 5\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e43\",\"name\":\"Right record 6\",\"role\":\"static_text\",\"value\":\"Right record 6\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e44\",\"name\":\"Right record 7\",\"role\":\"static_text\",\"value\":\"Right record 7\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e45\",\"name\":\"Right record 8\",\"role\":\"static_text\",\"value\":\"Right record 8\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e46\",\"name\":\"Right record 9\",\"role\":\"static_text\",\"value\":\"Right record 9\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e47\",\"name\":\"Right record 10\",\"role\":\"static_text\",\"value\":\"Right record 10\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e48\",\"name\":\"Right record 11\",\"role\":\"static_text\",\"value\":\"Right record 11\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e49\",\"role\":\"unknown\",\"value\":\"0\"},{\"actions\":[],\"enabled\":null,\"id\":\"w1.e50\",\"role\":\"unknown\",\"value\":\"0\"},{\"actions\":[],\"enabled\":true,\"id\":\"w1.e51\",\"role\":\"static_text\",\"value\":\"DTW Owned GUI Acceptance\"},{\"actions\":[],\"enabled\":false,\"id\":\"w1.e52\",\"name\":\"Zoom window\",\"role\":\"button\"},{\"actions\":[],\"enabled\":false,\"id\":\"w1.e53\",\"name\":\"Minimize window\",\"role\":\"button\"}],\"kind\":\"full\",\"running\":true,\"semantics\":{\"complete\":true,\"has_more\":false,\"reason\":null,\"window_id\":\"w1\"},\"windows\":[{\"bounds\":[570.0,137.0,780.0,622.0],\"id\":\"w1\",\"title\":\"DTW Owned GUI Acceptance\",\"title_truncated\":false,\"visible\":true}]}}",
+      "model": "{\"app\":\"/private/tmp/dtw-output-round2.IS9q3P/run-B/fixture/Owned GUI.app\",\"effects\":{\"dispatch\":{\"dispatched\":1}},\"execution_id\":\"exe_xN_IhdEl7kQ_1\",\"observation\":{\"status\":\"observed\"},\"result\":{\"outcome\":{\"dispatch\":\"dispatched\",\"evidence\":{\"kind\":\"unverified\"}}},\"status\":\"completed\",\"view\":{\"coverage\":{\"association_complete\":false,\"complete_within_scope\":true,\"excluded_count\":9,\"excludes\":[\"unproven_associations\",\"unavailable_surfaces\",\"zero_area_surfaces\"],\"scope\":\"application_and_proven_associated_surfaces\"},\"kind\":\"full\",\"running\":true,\"semantics\":{\"complete\":true,\"window_id\":\"w1\"}}}\n\nWindows (bounds x,y,width,height)\n  w1 \"DTW Owned GUI Acceptance\" visible bounds=[570.0,137.0,780.0,622.0]\n\nElements (id role \"name\" [actions], enabled by default, value=name repeats the displayed name)\n  w1.e1 button \"Save\" [press]\n  w1.e2 button \"Save As\" [press]\n  w1.e3 button \"Same caption\" [press]\n  w1.e4 button \"Same caption\" [press]\n  w1.e5 button \"Schedule document\" [press]\n  w1.e6 button \"Commit native note\" [press]\n  w1.e7 button \"Schedule enable\" [press]\n  w1.e8 button \"Release gate\" [press]\n  w1.e9 text_field \"Native note archive\" [press setValue showMenu] value=\"neighbor\"\n  w1.e10 button \"Context owner\" [press showMenu]\n  w1.e11 pop_up_button \"Department choices\" [press showMenu selectOption] value=\"Operations\"\n  w1.e12 scroll_area \"\" [showMenu] value=name context=\"AXScrollArea\"\n  w1.e13 unknown \"Owned receipt form\" [showMenu] value=\"\"\n  w1.e14 heading \"Owned receipt form\" [showMenu] value=\"2\"\n  w1.e15 static_text \"\" [showMenu] value=\"Owned receipt form\"\n  w1.e16 text_field \"Web memo\" [press setValue showMenu] value=\"original\"\n  w1.e17 text_field \"Web memo archive\" [press setValue showMenu] value=\"web neighbor\"\n  w1.e18 button \"Commit web memo\" [press showMenu] value=\"\"\n  w1.e19 pop_up_button \"Web department\" [press showMenu] value=\"Operations\"\n  w1.e20 group \"\" [showMenu] value=name context=\"AXGroup\"\n  w1.e21 button \"Close window\" [press]\n  w1.e22 text_field \"Native note\" disabled value=\"initial\"\n  w1.e23 static_text \"Left anchor\" value=name\n  w1.e24 static_text \"Left record 1\" value=name\n  w1.e25 static_text \"Left record 2\" value=name\n  w1.e26 static_text \"Left record 3\" value=name\n  w1.e27 static_text \"Left record 4\" value=name\n  w1.e28 static_text \"Left record 5\" value=name\n  w1.e29 static_text \"Left record 6\" value=name\n  w1.e30 static_text \"Left record 7\" value=name\n  w1.e31 static_text \"Left record 8\" value=name\n  w1.e32 static_text \"Left record 9\" value=name\n  w1.e33 static_text \"Left record 10\" value=name\n  w1.e34 static_text \"Left record 11\" value=name\n  w1.e35 unknown value=\"0\"\n  w1.e36 unknown enabled=unknown value=\"0\"\n  w1.e37 static_text \"Right anchor\" value=name\n  w1.e38 static_text \"Right record 1\" value=name\n  w1.e39 static_text \"Right record 2\" value=name\n  w1.e40 static_text \"Right record 3\" value=name\n  w1.e41 static_text \"Right record 4\" value=name\n  w1.e42 static_text \"Right record 5\" value=name\n  w1.e43 static_text \"Right record 6\" value=name\n  w1.e44 static_text \"Right record 7\" value=name\n  w1.e45 static_text \"Right record 8\" value=name\n  w1.e46 static_text \"Right record 9\" value=name\n  w1.e47 static_text \"Right record 10\" value=name\n  w1.e48 static_text \"Right record 11\" value=name\n  w1.e49 unknown value=\"0\"\n  w1.e50 unknown enabled=unknown value=\"0\"\n  w1.e51 static_text value=\"DTW Owned GUI Acceptance\"\n  w1.e52 button \"Zoom window\" disabled\n  w1.e53 button \"Minimize window\" disabled"
+    },
+    "condition_wait": {
+      "json": "{\"app\":\"/private/tmp/dtw-output-round2.IS9q3P/run-B/fixture/Owned GUI.app\",\"context_reset\":false,\"effects\":{\"dispatch\":{\"dispatched\":1}},\"execution_id\":\"exe_xN_IhdEl7kQ_2o\",\"observation\":{\"status\":\"observed\"},\"result\":{\"element\":{\"actions\":[\"press\",\"setValue\",\"showMenu\"],\"enabled\":true,\"name\":\"Native note\",\"role\":\"text_field\",\"value\":\"initial\"},\"state\":\"enabled\"},\"status\":\"completed\"}",
+      "model": "{\"app\":\"/private/tmp/dtw-output-round2.IS9q3P/run-B/fixture/Owned GUI.app\",\"effects\":{\"dispatch\":{\"dispatched\":1}},\"execution_id\":\"exe_xN_IhdEl7kQ_2o\",\"observation\":{\"status\":\"observed\"},\"result\":{\"element\":{\"actions\":[\"press\",\"setValue\",\"showMenu\"],\"enabled\":true,\"name\":\"Native note\",\"role\":\"text_field\",\"value\":\"initial\"},\"state\":\"enabled\"},\"status\":\"completed\"}"
+    },
+    "archived_80": {
+      "json": "{\"app\":\"/private/tmp/dtw-direct-acceptance-03/target/ComputerUse.app\",\"context_reset\":false,\"execution_id\":\"exe_y13l2YKqYeo_1\",\"status\":\"completed\",\"view\":{\"coverage\":{\"associated_count\":0,\"association_complete\":false,\"candidate_count\":2,\"complete_within_scope\":true,\"excluded_count\":1,\"excludes\":[\"unproven_associations\",\"unavailable_surfaces\",\"zero_area_surfaces\"],\"scope\":\"application_and_proven_associated_surfaces\",\"status\":\"available\",\"supported_count\":1,\"windows_returned\":1,\"windows_truncated\":false},\"elements\":[{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e1\",\"name\":\"Native controls\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e2\",\"name\":\"Web workspace\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e3\",\"name\":\"Canvas chat\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e4\",\"name\":\"Open file…\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e5\",\"name\":\"Save file…\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e6\",\"name\":\"New peer window\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e7\",\"name\":\"Increment counter\",\"role\":\"button\"},{\"actions\":[\"press\",\"setValue\"],\"enabled\":true,\"id\":\"w1.e8\",\"name\":\"Native note\",\"role\":\"text_field\",\"value\":\"Initial native note\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e9\",\"name\":\"Commit note\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e10\",\"name\":\"Reviewed\",\"role\":\"checkbox\",\"value\":\"0\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e11\",\"name\":\"Workflow status\",\"role\":\"pop_up_button\",\"value\":\"Draft\"},{\"actions\":[\"press\"],\"enabled\":null,\"id\":\"w1.e12\",\"name\":\"Multiline note\",\"role\":\"text_area\",\"value\":\"Initial multiline note\\nSecond line\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e13\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e14\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e15\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e16\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e17\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e18\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e19\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e20\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e21\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e22\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e23\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e24\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e25\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e26\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e27\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e28\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e29\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e30\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e31\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e32\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e33\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e34\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e35\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e36\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e37\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e38\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e39\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e40\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e41\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e42\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e43\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e44\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e45\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e46\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e47\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e48\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e49\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e50\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e51\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e52\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e53\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e54\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e55\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e56\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e57\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e58\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e59\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e60\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e61\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e62\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e63\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e64\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e65\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e66\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e67\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e68\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e69\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e70\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e71\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e72\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e73\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e74\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e75\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e76\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e77\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e78\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e79\",\"name\":\"Audit checkpoint\",\"role\":\"button\"},{\"actions\":[\"press\"],\"enabled\":true,\"id\":\"w1.e80\",\"name\":\"Audit checkpoint\",\"role\":\"button\"}],\"kind\":\"full\",\"running\":true,\"semantics\":{\"complete\":false,\"has_more\":true,\"hint\":\"Inspect a narrower view with look({role:'button'}) or look({text:'...'}); use returned target IDs.\",\"reason\":\"output_budget\"},\"startup\":{\"interruption\":null,\"outcome\":{\"dispatch\":\"dispatched\",\"error\":null,\"evidence\":{\"kind\":\"confirmed\",\"postcondition\":\"application_running\"}},\"provider_outcome\":{\"dispatch\":\"dispatched\",\"error\":null,\"evidence\":{\"kind\":\"confirmed\",\"postcondition\":\"application_running\"}}},\"windows\":[{\"bounds\":[189.0,1117.0,1040.0,824.0],\"id\":\"w1\",\"title\":\"DTW Computer Use — direct-final\",\"title_truncated\":false,\"visible\":true}]}}",
+      "model": "{\"app\":\"/private/tmp/dtw-direct-acceptance-03/target/ComputerUse.app\",\"execution_id\":\"exe_y13l2YKqYeo_1\",\"status\":\"completed\",\"view\":{\"coverage\":{\"association_complete\":false,\"complete_within_scope\":true,\"excluded_count\":1,\"excludes\":[\"unproven_associations\",\"unavailable_surfaces\",\"zero_area_surfaces\"],\"scope\":\"application_and_proven_associated_surfaces\"},\"kind\":\"full\",\"running\":true,\"semantics\":{\"complete\":false,\"has_more\":true,\"hint\":\"Inspect a narrower view with look({role:'button'}) or look({text:'...'}); use returned target IDs.\",\"reason\":\"output_budget\"},\"startup\":{\"interruption\":null,\"outcome\":{\"dispatch\":\"dispatched\",\"error\":null,\"evidence\":{\"kind\":\"confirmed\",\"postcondition\":\"application_running\"}},\"provider_outcome\":{\"dispatch\":\"dispatched\",\"error\":null,\"evidence\":{\"kind\":\"confirmed\",\"postcondition\":\"application_running\"}}}}}\n\nWindows (bounds x,y,width,height)\n  w1 \"DTW Computer Use — direct-final\" visible bounds=[189.0,1117.0,1040.0,824.0]\n\nElements (id role \"name\" [actions], enabled by default, value=name repeats the displayed name)\n  w1.e1 button \"Native controls\" [press]\n  w1.e2 button \"Web workspace\" [press]\n  w1.e3 button \"Canvas chat\" [press]\n  w1.e4 button \"Open file…\" [press]\n  w1.e5 button \"Save file…\" [press]\n  w1.e6 button \"New peer window\" [press]\n  w1.e7 button \"Increment counter\" [press]\n  w1.e8 text_field \"Native note\" [press setValue] value=\"Initial native note\"\n  w1.e9 button \"Commit note\" [press]\n  w1.e10 checkbox \"Reviewed\" [press] value=\"0\"\n  w1.e11 pop_up_button \"Workflow status\" [press] value=\"Draft\"\n  w1.e12 text_area \"Multiline note\" [press] enabled=unknown value=\"Initial multiline note\\nSecond line\"\n  w1.e13 button \"Audit checkpoint\" [press]\n  w1.e14 button \"Audit checkpoint\" [press]\n  w1.e15 button \"Audit checkpoint\" [press]\n  w1.e16 button \"Audit checkpoint\" [press]\n  w1.e17 button \"Audit checkpoint\" [press]\n  w1.e18 button \"Audit checkpoint\" [press]\n  w1.e19 button \"Audit checkpoint\" [press]\n  w1.e20 button \"Audit checkpoint\" [press]\n  w1.e21 button \"Audit checkpoint\" [press]\n  w1.e22 button \"Audit checkpoint\" [press]\n  w1.e23 button \"Audit checkpoint\" [press]\n  w1.e24 button \"Audit checkpoint\" [press]\n  w1.e25 button \"Audit checkpoint\" [press]\n  w1.e26 button \"Audit checkpoint\" [press]\n  w1.e27 button \"Audit checkpoint\" [press]\n  w1.e28 button \"Audit checkpoint\" [press]\n  w1.e29 button \"Audit checkpoint\" [press]\n  w1.e30 button \"Audit checkpoint\" [press]\n  w1.e31 button \"Audit checkpoint\" [press]\n  w1.e32 button \"Audit checkpoint\" [press]\n  w1.e33 button \"Audit checkpoint\" [press]\n  w1.e34 button \"Audit checkpoint\" [press]\n  w1.e35 button \"Audit checkpoint\" [press]\n  w1.e36 button \"Audit checkpoint\" [press]\n  w1.e37 button \"Audit checkpoint\" [press]\n  w1.e38 button \"Audit checkpoint\" [press]\n  w1.e39 button \"Audit checkpoint\" [press]\n  w1.e40 button \"Audit checkpoint\" [press]\n  w1.e41 button \"Audit checkpoint\" [press]\n  w1.e42 button \"Audit checkpoint\" [press]\n  w1.e43 button \"Audit checkpoint\" [press]\n  w1.e44 button \"Audit checkpoint\" [press]\n  w1.e45 button \"Audit checkpoint\" [press]\n  w1.e46 button \"Audit checkpoint\" [press]\n  w1.e47 button \"Audit checkpoint\" [press]\n  w1.e48 button \"Audit checkpoint\" [press]\n  w1.e49 button \"Audit checkpoint\" [press]\n  w1.e50 button \"Audit checkpoint\" [press]\n  w1.e51 button \"Audit checkpoint\" [press]\n  w1.e52 button \"Audit checkpoint\" [press]\n  w1.e53 button \"Audit checkpoint\" [press]\n  w1.e54 button \"Audit checkpoint\" [press]\n  w1.e55 button \"Audit checkpoint\" [press]\n  w1.e56 button \"Audit checkpoint\" [press]\n  w1.e57 button \"Audit checkpoint\" [press]\n  w1.e58 button \"Audit checkpoint\" [press]\n  w1.e59 button \"Audit checkpoint\" [press]\n  w1.e60 button \"Audit checkpoint\" [press]\n  w1.e61 button \"Audit checkpoint\" [press]\n  w1.e62 button \"Audit checkpoint\" [press]\n  w1.e63 button \"Audit checkpoint\" [press]\n  w1.e64 button \"Audit checkpoint\" [press]\n  w1.e65 button \"Audit checkpoint\" [press]\n  w1.e66 button \"Audit checkpoint\" [press]\n  w1.e67 button \"Audit checkpoint\" [press]\n  w1.e68 button \"Audit checkpoint\" [press]\n  w1.e69 button \"Audit checkpoint\" [press]\n  w1.e70 button \"Audit checkpoint\" [press]\n  w1.e71 button \"Audit checkpoint\" [press]\n  w1.e72 button \"Audit checkpoint\" [press]\n  w1.e73 button \"Audit checkpoint\" [press]\n  w1.e74 button \"Audit checkpoint\" [press]\n  w1.e75 button \"Audit checkpoint\" [press]\n  w1.e76 button \"Audit checkpoint\" [press]\n  w1.e77 button \"Audit checkpoint\" [press]\n  w1.e78 button \"Audit checkpoint\" [press]\n  w1.e79 button \"Audit checkpoint\" [press]\n  w1.e80 button \"Audit checkpoint\" [press]"
+    }
+  },
+  "host_action_summary_probe": {
+    "summaries": {
+      "script_value_only": null,
+      "unverified_click": {
+        "effects": {
+          "dispatch": {
+            "dispatched": 1
+          }
+        },
+        "execution_id": "exe_8Fix5MPAw9Y_3"
+      },
+      "enable_and_wait": {
+        "effects": {
+          "dispatch": {
+            "dispatched": 1
+          }
+        },
+        "execution_id": "exe_8Fix5MPAw9Y_2p"
+      },
+      "confirmed_set": {
+        "effects": {
+          "acknowledgements": [
+            {
+              "call": 1,
+              "confirmed": "element_value_set",
+              "operation": "scene.setValue"
+            }
+          ],
+          "dispatch": {
+            "dispatched": 1
+          }
+        },
+        "execution_id": "exe_8Fix5MPAw9Y_5k"
+      },
+      "refused_click": {
+        "effects": {
+          "dispatch": {
+            "not_dispatched": 1
+          },
+          "issues": [
+            {
+              "call": 1,
+              "code": "selector_not_found",
+              "dispatch": "not_dispatched",
+              "operation": "scene.click"
+            }
+          ]
+        },
+        "execution_id": "exe_8Fix5MPAw9Y_7o"
+      }
+    },
+    "final_note": "host evidence",
+    "journal": [
+      "web_ready",
+      "Save",
+      "gate_scheduled",
+      "gate_enabled"
+    ]
+  }
+}

@@ -146,6 +146,7 @@ impl Failure {
 }
 #[derive(Debug)]
 pub(super) struct Success {
+    pub returned_action: bool,
     pub value: Value,
     pub state: Value,
 }
@@ -437,6 +438,7 @@ fn run_inner(
             })
         };
         let success = Success {
+            returned_action: outcome["returned_action"] == true,
             value: decode("value_json")?,
             state: decode("state_json")?,
         };

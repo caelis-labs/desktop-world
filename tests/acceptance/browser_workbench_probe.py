@@ -15,6 +15,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -23,6 +24,7 @@ import shlex
 import subprocess
 import time
 import traceback
+from typing import NamedTuple
 import uuid
 
 from app_client import package_layout
@@ -214,21 +216,89 @@ def claude_image_caption(text, previous, scope):
     return True
 
 
-def decode_output(output, image_scope=None):
-    """Return DTW payload, envelope error flag and exposed image byte count."""
-    if isinstance(output, list): output = {'content': output}
-    value = json_object(output)
+MODEL_LIST_TITLES = {'Apps', 'Windows', 'Elements', 'Script output',
+                     'Action issues', 'Action acknowledgements', 'Selector candidates', 'Shutdown errors'}
+PAYLOAD_MEASUREMENT = ('JSON-only replies use compact UTF-8 once. Model text uses the full UTF-8 '
+                       'block including its JSON header. Envelope metadata is excluded. '
+                       'Images are measured separately.')
+
+
+class ModelText(NamedTuple):
+    text: str
+    sections: dict[str, list[str]]
+
+
+def record_rows(lines):
+    """Decode the scalar key=value rows used in diagnostic lists."""
+    if lines == ['  (none)']:
+        return []
+    decoder = json.JSONDecoder()
+    key_pattern = re.compile(r'("(?:[^"\\]|\\.)*"|[A-Za-z0-9_.-]+)=')
+    rows = []
+    for line in lines:
+        row = {}
+        start = 2
+        while start < len(line):
+            match = key_pattern.match(line, start)
+            require(match, 'Invalid diagnostic field name')
+            key = match[1]
+            if key.startswith('"'):
+                key = json.loads(key)
+            require(key not in row, 'Duplicate diagnostic field: ' + key)
+            value, end = decoder.raw_decode(line, match.end())
+            require(not isinstance(value, (dict, list)) and (not isinstance(value, float) or math.isfinite(value)),
+                    'Invalid diagnostic field value')
+            row[key] = value
+            if end == len(line):
+                break
+            require(line[end] == ' ' and end + 1 < len(line), 'Invalid diagnostic field separator')
+            start = end + 1
+        rows.append(row)
+    return rows
+
+
+def model_payload(value):
+    """Read a JSON object or the exact text block carrying metadata and indented lists."""
+    if not isinstance(value, str):
+        return json_object(value), None
+    header, separator, body = value.partition('\n\n')
+    if not separator or '\n' in header or not body or body[0].isspace() or not body[0].isalpha():
+        return json_object(value), None
+    data = json_object(header)
+    sections = {}
+    for section in body.split('\n\n'):
+        title, _, rows = section.partition('\n')
+        label = title.split(' (', 1)[0]
+        require(label in MODEL_LIST_TITLES and label not in sections
+                and (title == label or title.endswith(')')), 'Unknown or duplicate DTW list title')
+        lines = rows.split('\n')
+        require(all(line.startswith('  ') and line.strip() for line in lines), 'Invalid DTW list indentation')
+        sections[label] = lines
+    if 'Shutdown errors' in sections:
+        require('shutdown_errors' not in data, 'Duplicate shutdown errors')
+        data['shutdown_errors'] = record_rows(sections['Shutdown errors'])
+    return data, ModelText(value, sections)
+
+
+def decode_tool_output(output, image_scope=None):
+    """Return metadata, error flag, exposed image bytes and any exact mixed-format text."""
+    if isinstance(output, list):
+        output = {'content': output}
+    value, model_text = model_payload(output)
+    if model_text:
+        return value, False, None, model_text
     if value.get('jsonrpc') == '2.0':
         require(not value.get('error'), 'JSON-RPC tool error')
         value = json_object(value.get('result'))
     envelope = any(key in value for key in ('content', 'structuredContent', 'isError'))
     if not envelope:
-        return value, False, None
+        return value, False, None, None
     flag = value.get('isError', False)
     require(type(flag) is bool, 'Invalid MCP isError flag')
     blocks = value.get('content', [])
     require(isinstance(blocks, list), 'Invalid MCP content list')
     texts = []
+    images = []
     previous = {}
     for block in blocks:
         require(isinstance(block, dict), 'Invalid MCP content block')
@@ -236,16 +306,35 @@ def decode_output(output, image_scope=None):
         require(isinstance(block, dict), 'Invalid ACP content block')
         if block.get('type') == 'text':
             if not claude_image_caption(block.get('text'), previous, image_scope):
-                texts.append(json_object(block.get('text')))
-        else: require(block.get('type') == 'image', 'Unknown MCP content block')
+                texts.append(model_payload(block.get('text')))
+        else:
+            require(block.get('type') == 'image', 'Unknown MCP content block')
+            images.append(block)
         previous = block
-    require(len(texts) <= 1, 'Expected at most one DTW JSON text block')
-    payload = value.get('structuredContent', texts[0] if texts else None)
-    payload = json_object(payload)
-    if texts:
-        require(json.dumps(payload, sort_keys=True, allow_nan=False) == json.dumps(texts[0], sort_keys=True, allow_nan=False),
+    require(len(texts) <= 1, 'Expected at most one DTW payload text block')
+    text_payload, model_text = texts[0] if texts else (None, None)
+    if model_text:
+        first = blocks[0]
+        if first.get('type') == 'content': first = first['content']
+        require(first.get('type') == 'text' and 'structuredContent' not in value and len(images) <= 1,
+                'Unexpected envelope for DTW model text')
+        for image in images:
+            if 'source' in image:
+                require(isinstance(image['source'], dict), 'Invalid inline image source')
+                mime = image['source'].get('media_type')
+            else:
+                mime = image.get('mimeType')
+            require(mime == 'image/png', 'Expected a DTW PNG')
+    payload = json_object(value.get('structuredContent', text_payload))
+    if texts and 'structuredContent' in value:
+        require(json.dumps(payload, sort_keys=True, allow_nan=False) == json.dumps(text_payload, sort_keys=True, allow_nan=False),
                 'MCP structured and text payloads disagree')
-    return payload, flag, image_size(blocks)
+    return payload, flag, image_size(blocks), model_text
+
+
+def decode_output(output, image_scope=None):
+    """Historical callers inspect metadata and images only."""
+    return decode_tool_output(output, image_scope)[:3]
 
 
 DSH_UNADMITTED_IMAGE = ('[image unavailable: image/png; this result was not admitted to durable model context; '
@@ -273,19 +362,21 @@ def dsh_output(output, status):
     require(all(isinstance(text, str) for text in texts), 'Invalid DSH MCP text')
     prefixed_error = texts[0].startswith('Error: ')
     text = texts[0][len('Error: '):] if prefixed_error else texts[0]
-    _, end = json.JSONDecoder().raw_decode(text)
-    payload = json_object(text[:end])
-    trailer = text[end:]
     unavailable = None
-    if trailer.strip():
-        require(prefixed_error and len(texts) == 1 and trailer == '\n'+DSH_UNADMITTED_IMAGE,
-                'Unknown DSH MCP output trailer')
+    if prefixed_error and len(texts) == 1 and text.endswith('\n' + DSH_UNADMITTED_IMAGE):
+        text = text.removesuffix('\n' + DSH_UNADMITTED_IMAGE)
         unavailable = DSH_UNADMITTED_IMAGE
+    payload, model_text = model_payload(text)
     if len(texts) == 2:
         require(not prefixed_error and DSH_MODEL_IMAGE.fullmatch(texts[1]) is not None,
                 'Unknown DSH image availability text')
         unavailable = texts[1]
-    return {'structuredContent': payload, 'isError': prefixed_error or status == 'failed'}, unavailable
+    response = {'isError': prefixed_error or status == 'failed'}
+    if model_text:
+        response['content'] = [{'type': 'text', 'text': text}]
+    else:
+        response['structuredContent'] = payload
+    return response, unavailable
 
 
 def normalize_acp(path, client='claude'):
@@ -355,11 +446,12 @@ def agy_output(output, directory):
     """Separate agy's observed image trailer, only for this exact owned step."""
     if not isinstance(output, str) or '\n[Resource offloaded to ' not in output:
         return output, None
-    value, end = json.JSONDecoder().raw_decode(output)
-    json_object(output[:end])
+    payload, suffix = output.split('\n[Resource offloaded to ', 1)
+    model_payload(payload)
+    trailer = '[Resource offloaded to ' + suffix
     pattern = re.compile(r'\[Resource offloaded to '+re.escape(directory.as_uri())+r'/(media_[0-9]+\.png)\]')
     files = []
-    for line in output[end:].strip().splitlines():
+    for line in trailer.strip().splitlines():
         match = pattern.fullmatch(line)
         require(match is not None, 'Unrecognized agy output trailer')
         filename = match.group(1)
@@ -374,7 +466,7 @@ def agy_output(output, directory):
             sizes.append(image.stat().st_size if image.is_file() and not image.is_symlink() else None)
         except OSError:
             sizes.append(None)
-    return output[:end], sum(sizes) if all(size is not None for size in sizes) else None
+    return payload, sum(sizes) if all(size is not None for size in sizes) else None
 
 
 def normalize_agy(path):
@@ -564,10 +656,12 @@ def metrics(calls, name, browser_app="com.google.Chrome", *, allowed_apps=None):
     denied = [{'agent_call':number, 'tool':c['name'], 'duration_seconds':c.get('duration_seconds')}
               for number, c in enumerate(calls, 1) if denied_route_attempt(c)]
     # A blocked attempt did not bypass the GUI route, but is not a clean run.
-    text_bytes = 0; images_total = 0; issues = [dict(kind='denied_route_attempt', **row) for row in denied]
+    total_json = total_text = images_total = 0
+    issues = [dict(kind='denied_route_attempt', **row) for row in denied]
     exec_count = 0; images_complete = True
     script_calls = []; read_refreshes = []
     for number, c in enumerate(selected, 1):
+        shutdown_errors = None
         if c['method'] == 'exec':
             exec_count += 1
             script_calls.append({'call':number, 'execution_id':None, 'calls':None})
@@ -575,8 +669,12 @@ def metrics(calls, name, browser_app="com.google.Chrome", *, allowed_apps=None):
             require(not c.get('normalization_error'), c.get('normalization_error'))
             image_scope = c.get('acp_image_scope')
             require(image_scope is None or image_scope['namespace'] == name, 'Image namespace mismatch')
-            data, is_error, envelope_images = decode_output(c.get('payload_output', c.get('output')), image_scope)
-            text_bytes += json_bytes(data)
+            data, is_error, envelope_images, model_text = decode_tool_output(c.get('payload_output', c.get('output')), image_scope)
+            shutdown_errors = data.get('shutdown_errors')
+            if model_text is None:
+                total_json += json_bytes(data)
+            else:
+                total_text += len(model_text.text.encode('utf-8'))
             if c['method'] == 'exec':
                 script_calls[-1]['execution_id'] = data.get('execution_id')
                 value = data.get('value')
@@ -611,7 +709,10 @@ def metrics(calls, name, browser_app="com.google.Chrome", *, allowed_apps=None):
             elif c['method'] != 'result':
                 raise AssertionError('Unknown MCP method')
         except (AssertionError, ValueError, TypeError, KeyError, UnicodeError) as error:
-            issues.append({'call':number,'method':c['method'],'invalid_output':str(error)})
+            issue = {'call':number,'method':c['method'],'invalid_output':str(error)}
+            if shutdown_errors:
+                issue['shutdown_errors'] = shutdown_errors
+            issues.append(issue)
             # Unparseable output cannot prove image absence either.
             images_complete = False
         if c.get('status') not in ('completed','DONE'): issues.append({'call':number,'tool_status':c.get('status')})
@@ -620,7 +721,9 @@ def metrics(calls, name, browser_app="com.google.Chrome", *, allowed_apps=None):
                 if script_calls and all(row['calls'] is not None for row in script_calls) else None,
             'script_calls_by_exec':script_calls,
             'script_call_measurement':'exec.value.calls; attempted app methods, not individual platform API calls',
-            'mcp_json_bytes':text_bytes,'json_measurement':'compact_utf8_dtw_payload_once; image content excluded',
+            'mcp_json_bytes':total_json,'json_measurement':'compact UTF-8 of JSON-only replies, counted once',
+            'mcp_text_bytes':total_text,'mcp_payload_bytes':total_json + total_text,
+            'payload_measurement':PAYLOAD_MEASUREMENT,
             'image_bytes':images_total if images_complete else None,
             'image_measurement':'complete' if images_complete else 'payload_not_fully_exposed',
             'issues':issues,'read_refreshes':read_refreshes,
@@ -883,8 +986,9 @@ def cleanup_steps(evidence, steps):
 
 
 def usability_passed(metrics):
+    payload_bytes = metrics['mcp_payload_bytes'] if 'mcp_payload_bytes' in metrics else metrics['mcp_json_bytes']
     return (metrics['mcp_calls'] > 0 and metrics['exec_calls'] <= 8
-            and metrics['mcp_calls'] <= 12 and metrics['mcp_json_bytes'] <= 40 * 1024
+            and metrics['mcp_calls'] <= 12 and payload_bytes <= 40 * 1024
             and not metrics['issues'] and metrics['result_queries'] == 0)
 
 

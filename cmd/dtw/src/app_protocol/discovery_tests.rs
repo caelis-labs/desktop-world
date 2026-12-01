@@ -128,6 +128,15 @@ impl Backend for PagedBackend {
             },
         })
     }
+    fn uses_foreground_capture(&self) -> bool {
+        self.base
+            .0
+            .model
+            .lock()
+            .unwrap()
+            .foreground_capture_masked
+            .is_some()
+    }
     fn capture(
         &self,
         target: &WindowTarget,
@@ -169,6 +178,17 @@ impl Backend for PagedBackend {
                     .unwrap();
             }
             image.png = bytes;
+            if let Some(masked) = self.base.0.model.lock().unwrap().foreground_capture_masked {
+                let bounds = [0, 0, (image.width / 2) as i32, (image.height / 2) as i32];
+                image.masked = masked;
+                image.foreground = Some(ForegroundFrame {
+                    bounds,
+                    dpi: 192,
+                    render_size: [bounds[2], bounds[3]],
+                    source: bounds,
+                    size: [image.width, image.height],
+                });
+            }
         }
         Ok(BackendObservation {
             target: read.target,
@@ -191,6 +211,14 @@ impl Backend for PagedBackend {
     }
     fn supports_scroll_anchor(&self, _: ObservationKind) -> bool {
         true
+    }
+    fn input(
+        &self,
+        target: &WindowTarget,
+        input: &WindowInput,
+        call: &CallContext<'_>,
+    ) -> ActionOutcome {
+        self.base.input(target, input, call)
     }
     fn scroll_at(
         &self,

@@ -139,7 +139,7 @@ function Rpc([string]$Method, $Parameters) {
     throw 'MCP call timed out; preserve this request and inspect effects, never replay it'
 }
 function Tool([string]$Name, $Arguments) {
-    $result = Rpc 'tools/call' @{ name = $Name; arguments = $Arguments }
+    $result = Rpc 'tools/call' @{ name = $Name; arguments = $Arguments; _meta = @{ 'dev.caelis.dtw/output' = 'json' } }
     if ($result.PSObject.Properties['isError'] -and $result.isError -and $Name -notin @('exec', 'result')) {
         throw ('MCP tool returned isError: ' + (Js $result))
     }

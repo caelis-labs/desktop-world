@@ -50,6 +50,109 @@ class CurrentMetricsTests(unittest.TestCase):
         self.assertEqual(result['executions'][0]['effects'], data['effects'])
         self.assertEqual(result['executions'][0]['execution_id'], data['execution_id'])
 
+    def test_text_lists_count_the_exact_mcp_text_once_including_multibyte_labels(self):
+        info = {'coverage': {'complete': True}, 'next': None}
+        catalog = json.dumps(info) + '\n\nApps (app, name, state)\n  "com.example.notes" "记事本" running instances=2'
+        scene = json.dumps(completed()) + '\n\nWindows (bounds x,y,width,height)\n  w1 "窗口" visible bounds=unknown'
+        replies = [call({}, 'apps', {}), call({}), call(completed())]
+        for invocation, text in zip(replies, [catalog, scene]):
+            invocation['output'] = {'content': [{'type': 'text', 'text': text}]}
+        result = self.measure(replies)
+        self.assertEqual(result['issues'], [])
+        self.assertEqual(result['mcp_json_bytes'], metrics.json_bytes(completed()))
+        self.assertEqual(result['mcp_text_bytes'], len((catalog + scene).encode()))
+        self.assertEqual(result['mcp_payload_bytes'], result['mcp_json_bytes'] + result['mcp_text_bytes'])
+
+    def test_recovery_keeps_the_same_diagnostics_from_text_and_json(self):
+        data = completed()
+        data.update(status='failed',
+                    effects={'dispatch': {'dispatched': 1, 'not_dispatched': 1}},
+                    failure={'diagnostics': {'selector': {'status': 'ambiguous', 'matches': 2}}})
+        text = (json.dumps(data) + '\n\nAction issues\n  call=2 code="ambiguous" dispatch="not_dispatched"'
+                '\n\nAction acknowledgements\n  call=1 confirmed=true operation="click"'
+                '\n\nSelector candidates\n  enabled=false label=null name="Open a=b" role="button"'
+                '\n  enabled=true name="中文 \\"按钮\\"\\nOK" role="button"')
+        textual = call({})
+        textual['output'] = {'content': [{'type': 'text', 'text': text}], 'isError': True}
+        data['effects'].update(issues=[{'call': 2, 'code': 'ambiguous', 'dispatch': 'not_dispatched'}],
+                               acknowledgements=[{'call': 1, 'confirmed': True, 'operation': 'click'}])
+        data['failure']['diagnostics']['selector']['candidates'] = [
+            {'enabled': False, 'label': None, 'name': 'Open a=b', 'role': 'button'},
+            {'enabled': True, 'name': '中文 "按钮"\nOK', 'role': 'button'}]
+        expected = metrics.recovery_metrics([call(data), call(completed())], NAME)
+        actual = metrics.recovery_metrics([textual, call(completed())], NAME)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual['executions'][0]['effects'], data['effects'])
+        self.assertEqual(actual['executions'][0]['failure'], data['failure'])
+        self.assertEqual((actual['failed_exec'], actual['successful_exec'], actual['followup_exec_after_failure']),
+                         (1, 1, 1))
+
+    def test_missing_or_duplicate_diagnostic_metadata_and_invalid_rows_fail_validation(self):
+        data = completed()
+        for effects, lines in [(None, '  call=1'), ({'issues': []}, '  (none)'),
+                               ({}, '  call=1 call=2'), ({}, '  call=1bad'), ({}, '  call=NaN')]:
+            with self.subTest(effects=effects, lines=lines):
+                data['effects'] = effects
+                request = call({})
+                request['output'] = json.dumps(data) + '\n\nAction issues\n' + lines
+                self.assertTrue(self.measure([request])['issues'])
+
+    def test_catalog_and_execution_keep_cleanup_failures_without_an_envelope_error_flag(self):
+        errors = [{'code': 'drain_failed', 'message': '退出 "编辑器"'}]
+        section = '\n\nShutdown errors\n  code="drain_failed" message="退出 \\"编辑器\\""'
+        catalog = call({}, 'apps', {})
+        catalog['output'] = '{"coverage":{},"next":null}\n\nApps\n  (none)' + section
+        execution = call({})
+        text = json.dumps(completed()) + section
+        execution['output'] = [{'type': 'content', 'content': {'type': 'text', 'text': text}}]
+        result = self.measure([catalog, execution, call(completed())])
+        self.assertEqual([x['method'] for x in result['issues']], ['apps', 'exec'])
+        for issue in result['issues']:
+            self.assertEqual(issue['invalid_output'], 'Tool or cleanup failure')
+            self.assertEqual(issue['shutdown_errors'], errors)
+        recovery = metrics.recovery_metrics([execution, call(completed())], NAME)
+        self.assertEqual(recovery['executions'][0]['shutdown_errors'], errors)
+        self.assertEqual(recovery['failed_exec'], 1)
+        self.assertNotIn('shutdown_errors', recovery['executions'][1])
+        catalog['output'] = '{"coverage":{},"next":null,"apps":[]}\n\nShutdown errors\n  (none)'
+        self.assertEqual(self.measure([catalog, call(completed())])['issues'], [])
+
+    def test_mixed_image_is_measured_once_and_wrong_block_order_or_type_fails(self):
+        from browser_workbench_probe import agy_output
+        text = json.dumps(completed()) + '\n\nElements\n  (none)'
+        plain = {'type': 'text', 'text': text}
+        image = {'type': 'image', 'mimeType': 'image/png', 'data': 'YWJj'}
+        request = call({})
+        request['output'] = {'content': [plain, image]}
+        result = self.measure([request])
+        self.assertEqual(result['issues'], [])
+        self.assertEqual(result['mcp_text_bytes'], len(text.encode()))
+        self.assertEqual(result['image_bytes'], 3)
+        for blocks in [[image, plain], [plain, image, image], [plain, dict(image, mimeType='text/plain')],
+                       [plain, dict(image, source='unreadable')]]:
+            request['output'] = {'content': blocks}
+            self.assertTrue(self.measure([request])['issues'])
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            picture = directory/'media_1.png'
+            picture.write_bytes(b'abc')
+            self.assertEqual(agy_output(text + '\n[Resource offloaded to ' + picture.as_uri() + ']', directory),
+                             (text, 3))
+
+    def test_invalid_list_titles_mixed_echo_and_unusable_apps_are_rejected(self):
+        header = '{"coverage":{},"next":null}\n\n'
+        for tail in ['Unexpected\n  arbitrary', 'Apps (app, name, state)\n  "only-one-field"',
+                     'Apps (app, name, state)\n"org.a" "A" running', 'Apps\n  "" "A" running',
+                     'Apps\n  "org.a" "A" running\n\nApps\n  (none)']:
+            with self.subTest(tail=tail):
+                request = call({}, 'apps', {})
+                request['output'] = [{'type': 'text', 'text': header + tail}]
+                self.assertTrue(self.measure([request, call(completed())])['issues'])
+        request = call({}, 'apps', {})
+        request['output'] = {'structuredContent': {'coverage': {}, 'next': None},
+                             'content': [{'type': 'text', 'text': header + 'Apps\n  (none)'}]}
+        self.assertTrue(self.measure([request, call(completed())])['issues'])
+
     def test_legacy_payload_and_methods_never_pass_as_current(self):
         cases = [call(legacy_completed()), call(completed(), 'api'), call(completed(), 'result'),
                  call({'version': 1, 'apps': []}, 'apps', {}),

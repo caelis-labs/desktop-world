@@ -15,9 +15,12 @@ mod app_execution;
 pub mod app_id;
 mod capture;
 mod description;
+mod element_text;
+mod list_text;
 pub mod mcp;
 mod mcp_io;
 mod methods;
+mod model_output;
 mod operations;
 mod projection;
 mod references;
@@ -1277,6 +1280,9 @@ impl<B: Backend + 'static> Coordinator<B> {
         }
         let image = if let Some(frame) = observation.image {
             value["image"] = json!({"width":frame.width,"height":frame.height,"coordinate_space":"image_pixels"});
+            if frame.masked {
+                value["image"]["masked"] = json!(true);
+            }
             if let Some(foreground) = frame.foreground {
                 value["image"]["foreground"] = crate::image_wire::foreground_json(foreground);
             }

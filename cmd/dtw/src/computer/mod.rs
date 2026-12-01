@@ -293,6 +293,8 @@ pub struct ForegroundCrop {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageFrame {
+    /// Foreign-window occlusion removed pixels from this capture.
+    pub masked: bool,
     pub foreground: Option<ForegroundFrame>,
     pub width: u32,
     pub height: u32,

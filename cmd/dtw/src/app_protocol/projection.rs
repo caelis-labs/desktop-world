@@ -3,6 +3,21 @@
 use super::Reply;
 use serde_json::{json, Map, Value};
 
+pub(super) fn returns_protocol_receipt(record: &Value) -> bool {
+    if record["value"]["returned_action"] != true {
+        return false;
+    }
+    let Some(step) = record["script"]["steps"]
+        .as_array()
+        .and_then(|steps| steps.iter().rev().find(|step| step["receipt"].is_object()))
+    else {
+        return false;
+    };
+    let mut receipt = step["receipt"].clone();
+    super::wire::hide_delivery(&mut receipt);
+    receipt == record["value"]["result"]
+}
+
 pub(super) fn mcp_execution(reply: Reply) -> Reply {
     execution_projection(reply, true)
 }
@@ -27,9 +42,8 @@ fn execution_projection(mut reply: Reply, agent_surface: bool) -> Reply {
         let mut compact = json!({"app":original["app"],"execution_id":original["execution_id"],"status":original["status"]});
         let returned_scene = returns_snapshot(value);
         if shows_view(value, reply.is_error) {
-            compact["view"] = value["view"].clone();
-        } else if reply.image.is_some() {
-            // Custom results can still attach a capture. Preserve its geometry.
+            compact["view"] = model_view(value["view"].clone(), reply.image.is_some());
+        } else if reply.image.is_some() || value["view"]["image"]["error"].is_object() {
             compact["image"] = value["view"]["image"].clone();
         }
         if let Some(observation) = value.get("observation") {
@@ -61,6 +75,20 @@ fn execution_projection(mut reply: Reply, agent_surface: bool) -> Reply {
                 }
             }
         }
+        if let Some(steps) = original["script"]["steps"].as_array() {
+            let mut issues = steps.iter().filter_map(action_issue);
+            let shown: Vec<_> = issues.by_ref().take(8).collect();
+            if !shown.is_empty() {
+                if !compact["effects"].is_object() {
+                    compact["effects"] = json!({});
+                }
+                compact["effects"]["issues"] = json!(shown);
+                let omitted = issues.count();
+                if omitted > 0 {
+                    compact["effects"]["issues_omitted"] = json!(omitted);
+                }
+            }
+        }
         // Routes and delivery reasons remain in the retained diagnostic
         // ledger. Errors below still expose an unconfirmed cleanup.
         for key in [
@@ -82,6 +110,13 @@ fn execution_projection(mut reply: Reply, agent_surface: bool) -> Reply {
             compact["payload_expired"] = json!(true);
         }
         if let Some(failure) = public_failure(&original["script"]) {
+            if compact["error"]["code"] == "permission_required" {
+                if let Some(details) = failure_step(&original["script"], &failure)
+                    .and_then(|step| step["error"].get("details"))
+                {
+                    compact["error"]["details"] = details.clone();
+                }
+            }
             compact["failure"] = failure;
         }
         reply.data = compact;
@@ -103,6 +138,35 @@ fn execution_projection(mut reply: Reply, agent_surface: bool) -> Reply {
     reply
 }
 
+fn model_view(mut view: Value, attached_image: bool) -> Value {
+    if attached_image && view["kind"] == "unchanged" {
+        view["comparison_scope"] = json!("structure");
+    }
+    // Keep explicit nulls on changed rows so clients that merge a delta can
+    // clear an earlier field. JS snapshots and explicit results stay faithful.
+    let rows = if view["kind"] == "full" {
+        view.get_mut("elements")
+    } else {
+        view.get_mut("elements")
+            .and_then(|delta| delta.get_mut("added"))
+    };
+    if let Some(rows) = rows.and_then(Value::as_array_mut) {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            row.retain(|key, value| !(value.is_null() && matches!(key.as_str(), "name" | "value")));
+        }
+    }
+    view
+}
+
+fn failure_step<'a>(script: &'a Value, failure: &Value) -> Option<&'a Value> {
+    let call = failure["call"].as_u64()?;
+    let operation = failure["operation"].as_str()?;
+    script["steps"]
+        .as_array()?
+        .iter()
+        .find(|step| step["number"].as_u64() == Some(call) && step["operation"] == operation)
+}
+
 fn public_failure(script: &Value) -> Option<Value> {
     let recorded = script.get("failure")?.as_object()?;
     let mut failure = Value::Object(
@@ -111,15 +175,7 @@ fn public_failure(script: &Value) -> Option<Value> {
             .filter_map(|key| recorded.get(key).map(|value| (key.into(), value.clone())))
             .collect(),
     );
-    let step = failure["call"]
-        .as_u64()
-        .zip(failure["operation"].as_str())
-        .and_then(|(call, operation)| {
-            script["steps"].as_array()?.iter().find(|step| {
-                step["number"].as_u64() == Some(call) && step["operation"] == operation
-            })
-        });
-    if let Some(step) = step {
+    if let Some(step) = failure_step(script, &failure) {
         let receipt = &step["receipt"];
         let outcome = &receipt["outcome"];
         if let Some(dispatch) = dispatch_state(&outcome["dispatch"]) {
@@ -138,6 +194,13 @@ fn public_failure(script: &Value) -> Option<Value> {
             diagnostics.insert("provider_dispatch".into(), json!(dispatch));
         }
         let resolution = &step["resolution"];
+        let startup = &resolution["startup"]["outcome"];
+        if let Some(dispatch) = dispatch_state(&startup["dispatch"]) {
+            diagnostics.insert(
+                "startup".into(),
+                json!({"dispatch":dispatch,"evidence":startup["evidence"]["kind"]}),
+            );
+        }
         let preparation = &resolution["focus_preparation"];
         if preparation["attempted"] == true {
             let mut focus = json!({"attempted":true});
@@ -231,7 +294,37 @@ fn selector_diagnostics(resolution: &Value) -> Value {
 }
 
 pub(super) fn shows_view(value: &Value, failed: bool) -> bool {
-    value["view"].is_object() && (failed || value["result"].is_null() || returns_snapshot(value))
+    value["view"].is_object()
+        && (failed
+            || value["result"].is_null()
+            || value["returned_action"] == true
+            || returns_snapshot(value))
+}
+
+fn action_issue(step: &Value) -> Option<Value> {
+    let operation = step["operation"].as_str()?.strip_prefix("scene.")?;
+    if !super::operations::find(operation).is_some_and(|op| op.action) {
+        return None;
+    }
+    let outcome = &step["receipt"]["outcome"];
+    let dispatch = dispatch_state(&outcome["dispatch"]);
+    let code = step["error"]["code"]
+        .as_str()
+        .or_else(|| outcome["error"]["code"].as_str());
+    if dispatch != Some("unknown") && code.is_none() && outcome["evidence"]["kind"] != "mismatch" {
+        return None;
+    }
+    let mut issue = json!({"call":step["number"],"operation":step["operation"]});
+    if let Some(dispatch) = dispatch {
+        issue["dispatch"] = json!(dispatch);
+    }
+    if let Some(code) = code {
+        issue["code"] = json!(code);
+    }
+    if outcome["evidence"]["kind"] == "mismatch" {
+        issue["evidence"] = json!("mismatch");
+    }
+    Some(issue)
 }
 
 fn returns_snapshot(value: &Value) -> bool {
@@ -549,6 +642,32 @@ mod tests {
     }
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn compact_elements_preserve_delta_clears() {
+        let element = json!({"id":"w1.e1","role":"button","name":null,"value":null});
+        let added = json!({"id":"w1.e1","role":"button"});
+        let full = model_view(json!({"kind":"full","elements":[element]}), false);
+        assert_eq!(full["elements"][0], added);
+        let delta = model_view(
+            json!({"kind":"delta","elements":{"added":[element],"changed":[element]}}),
+            false,
+        );
+        assert_eq!(delta["elements"]["added"][0], added);
+        assert_eq!(delta["elements"]["changed"][0], element);
+    }
+
+    #[test]
+    fn bounded_issues_keep_call_numbers_and_count_omissions() {
+        let steps = (1..=11).map(|number| json!({"number":number,"operation":"scene.click",
+            "status":"completed","receipt":{"outcome":{"dispatch":"unknown","evidence":{"kind":"unverified"}}}})).collect();
+        let reply = mcp_execution(successful_execution(steps));
+        assert_eq!(reply.data["effects"]["dispatch"]["unknown"], 11);
+        let issues = reply.data["effects"]["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 8);
+        assert_eq!(issues.last().unwrap()["call"], 8);
+        assert_eq!(reply.data["effects"]["issues_omitted"], 3);
+    }
 
     #[test]
     fn returned_views_coalesce_numeric_storage_without_losing_distinct_task_results() {

@@ -255,6 +255,12 @@ impl<B: Backend + 'static> Coordinator<B> {
             } else if let Some(error) = run.snapshot.as_ref().and_then(|v| v["image"].get("error"))
             {
                 json!({"status":"partial","error":error})
+            } else if run
+                .snapshot
+                .as_ref()
+                .is_some_and(|v| v["image"]["masked"] == true)
+            {
+                json!({"status":"partial","reason":"image_masked"})
             } else {
                 json!({"status":"observed"})
             };
@@ -455,11 +461,7 @@ impl<B: Backend + 'static> Coordinator<B> {
             if scene_call {
                 // Routing is an implementation detail of the app facade. Keep
                 // exact delivery evidence in the private execution ledger.
-                for field in ["outcome", "provider_outcome"] {
-                    if let Some(outcome) = receipt[field].as_object_mut() {
-                        outcome.remove("delivery");
-                    }
-                }
+                wire::hide_delivery(&mut receipt);
             }
             Ok(receipt)
         } else {

@@ -3,6 +3,30 @@
 use crate::computer::Error;
 use serde_json::{json, Value};
 
+pub(crate) fn value_postcondition(matches: Option<bool>) -> Result<Option<&'static str>, Error> {
+    match matches {
+        Some(true) => Ok(Some("element_value_set")),
+        None => Ok(None),
+        Some(false) => Err(Error::NativeFailure {
+            code: "value_mismatch".into(),
+            message: "The native setter accepted the value but the same control reported a different value; inspect before another action".into(),
+        }),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn setter_readback_distinguishes_verified_mismatch_from_unavailable() {
+    assert_eq!(
+        value_postcondition(Some(true)),
+        Ok(Some("element_value_set"))
+    );
+    assert_eq!(value_postcondition(None), Ok(None));
+    assert!(
+        matches!(value_postcondition(Some(false)), Err(Error::NativeFailure {code, ..}) if code == "value_mismatch")
+    );
+}
+
 pub(crate) fn reply_error(v: &Value) -> Option<Error> {
     let code = v["error"].as_str()?;
     Some(match code {

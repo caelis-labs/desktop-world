@@ -1381,6 +1381,7 @@ impl Store {
         {
             return Err(Error::TargetChanged);
         }
+        let masked = !covering.is_empty();
         for [left, top, right, bottom] in covering {
             clear_capture_rect(
                 &mut rgba,
@@ -1410,6 +1411,9 @@ impl Store {
             size,
         };
         let mut image = encode_png_rgba(size[0], size[1], &pixels)?;
+        if masked {
+            image["masked"] = json!(true);
+        }
         image["foreground"] = foreground_json(frame);
         let mut binding = self.pixel_binding(target, bounds, frame)?;
         binding["image"] = image;
@@ -1609,10 +1613,17 @@ impl Store {
         let mut cursor = super::cursor::Emitter::new(&r["cursor_feedback"], target);
         let focus_receiver = keyboard_window(window, target.app.pid)?;
         if op == "focus" {
-            if self.focus_window(target, focus_receiver, until, preparation, cursor.as_mut())? {
+            let focused =
+                self.focus_window(target, focus_receiver, until, preparation, cursor.as_mut());
+            *dispatched = *preparation;
+            if focused? {
                 self.input_boundary(target, window, until)?;
                 *confirmed = Some("window_focused");
-                *dispatched = *preparation;
+            } else if *dispatched {
+                return Err(Error::NativeFailure {
+                    code: "focus_unconfirmed".into(),
+                    message: "Foreground activation was attempted but the requested window was not confirmed focused".into(),
+                });
             }
             return Ok(());
         } else if !pixel_anchored {
@@ -2069,7 +2080,7 @@ impl Store {
         let mut preparation = false;
         let mut route = None;
         let mut confirmed = None;
-        let mut all_text_dispatched = false;
+        let mut text_payload_dispatched = false;
         let result = (|| {
             let target = parse_target(&r["target"])?;
             let window = self.validate(&target)?;
@@ -2170,20 +2181,29 @@ impl Store {
                     if !input_sequence::valid_text(&value, true) {
                         return Err(failed("Native value exceeds the encoded input contract"));
                     }
-                    let value = BSTR::from(value.as_str());
+                    let native_value = BSTR::from(value.as_str());
                     let _mutation =
                         self.semantic_admission(&target, window, &uia, &element, &q, until)?;
                     dispatched = true;
-                    unsafe { pattern.SetValue(&value) }.map_err(failed)?;
+                    unsafe { pattern.SetValue(&native_value) }.map_err(failed)?;
+                    text_payload_dispatched = true;
                     drop(_mutation);
-                    if check(until).is_ok()
-                        && unsafe { element.CurrentIsPassword() }.is_ok_and(|v| !v.as_bool())
-                        && unsafe { pattern.CurrentValue() }.is_ok_and(|actual| actual == value)
-                        && owned(&uia, &element, &q.root, until).is_ok()
-                        && self.validate(&target).is_ok()
-                    {
-                        confirmed = Some("element_value_set");
-                    }
+                    let matches = (|| {
+                        check(until).ok()?;
+                        if unsafe { element.CurrentIsPassword() }.ok()?.as_bool() {
+                            return None;
+                        }
+                        let matches = match native_edit_text(&element, window).ok()? {
+                            Some(actual) => actual == value,
+                            None => unsafe { pattern.CurrentValue() }.ok()? == native_value,
+                        };
+                        owned(&uia, &element, &q.root, until).ok()?;
+                        self.validate(&target).ok()?;
+                        observed.validate(window).ok()?;
+                        check(until).ok()?;
+                        Some(matches)
+                    })();
+                    confirmed = crate::backends::error_wire::value_postcondition(matches)?;
                 } else if let Ok(pattern) = unsafe {
                     element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                 } {
@@ -2238,19 +2258,19 @@ impl Store {
                     &mut route,
                     &mut preparation,
                     &mut confirmed,
-                    &mut all_text_dispatched,
+                    &mut text_payload_dispatched,
                 )?;
             }
             Ok(())
         })();
         let mut reply = match result {
-            Ok(()) if r["operation"] == "focus" && confirmed.is_none() => {
-                json!({"dispatch":"not_dispatched"})
+            Ok(()) if r["operation"] == "focus" && !dispatched => {
+                json!({"dispatch":"not_dispatched","postcondition":confirmed})
             }
             Ok(()) => json!({"dispatch":"dispatched","postcondition":confirmed}),
             Err(error) => {
                 let mut result = windows_error_reply(error, true);
-                if all_text_dispatched {
+                if text_payload_dispatched {
                     result["dispatch"] = json!("dispatched");
                 } else if dispatched {
                     result["dispatch"] = json!("unknown");
@@ -2497,16 +2517,20 @@ fn element_row(
         )
     }
 }
+fn native_edit_text(element: &IUIAutomationElement, window: HWND) -> Result<Option<String>, Error> {
+    let native = unsafe { element.CurrentNativeWindowHandle() }.map_err(failed)?;
+    let text = super::edit_delivery::read_control(native, window)?;
+    if text.is_some() && unsafe { element.CurrentNativeWindowHandle() }.map_err(failed)? != native {
+        return Err(Error::StaleObservation);
+    }
+    Ok(text)
+}
 fn element_text(element: &IUIAutomationElement, window: HWND) -> Result<String, Error> {
     unsafe {
         if element.CurrentIsPassword().map_err(failed)?.as_bool() {
             return Err(Error::UnsupportedCapability);
         }
-        let native = HWND(element.CurrentNativeWindowHandle().map_err(failed)?.0);
-        if let Some(text) = super::edit_delivery::read_control(native, window)? {
-            if element.CurrentNativeWindowHandle().map_err(failed)?.0 != native.0 {
-                return Err(Error::StaleObservation);
-            }
+        if let Some(text) = native_edit_text(element, window)? {
             return Ok(text);
         }
         let text = if let Some(pattern) =

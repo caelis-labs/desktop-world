@@ -70,6 +70,7 @@ struct Model {
     cleanup_after_capture: Option<Error>,
     capture_errors: std::collections::VecDeque<Error>,
     capture_rgba: [u8; 4],
+    foreground_capture_masked: Option<bool>,
     capture_png: Option<Vec<u8>>,
     capture_error_after_action: Option<Error>,
     capture_error_at: Option<(usize, Error)>,
@@ -129,6 +130,7 @@ impl MockBackend {
                 cleanup_after_capture: None,
                 capture_errors: std::collections::VecDeque::new(),
                 capture_rgba: [255; 4],
+                foreground_capture_masked: None,
                 capture_png: None,
                 capture_error_after_action: None,
                 capture_error_at: None,
@@ -259,6 +261,7 @@ impl MockBackend {
             },
             // Opaque controlled bytes exercise retention/encoding, not PNG or GUI acceptance.
             image: pixels.then(|| ImageFrame {
+                masked: false,
                 foreground: None,
                 width: 20,
                 height: 10,

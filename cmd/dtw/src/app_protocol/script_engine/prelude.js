@@ -43,6 +43,7 @@
   delete globalThis.__methods;
   let accepting = true;
   let phaseViolation = false;
+  let lastActionReceipt = null;
   delete globalThis.__host;
   delete globalThis.__done;
   delete globalThis.__log;
@@ -146,11 +147,14 @@
     // A locally rejected argument never starts a read and cannot settle a
     // preceding action's readback. Clear dirty only at the host handoff.
     if (agent && op !== "scene.waitFor" && !(op === "scene.wait" && typeof args.ms === "number")) dirty = sceneActions[op] === true;
+    const action = agent && sceneActions[op] === true;
+    if (action) lastActionReceipt = null;
     const reply = parse(host(op, encoded, line));
     if (!reply.ok) {
       throw dtwError(`${op} failed: ${reply.error}`, reply.code, op, reply.call, line,
         descriptor(reply, "details")?.value ?? null);
     }
+    if (action) lastActionReceipt = reply.result;
     return reply.result;
   };
   const app = create(null);
@@ -332,7 +336,8 @@
         const value_json = encode(value === undefined ? null : value, "result", 65536, true);
         const state_json = encode(root, "state", 65536);
         if (phaseViolation) fail("app calls are unavailable during script settlement", "invalid_phase");
-        finish(envelope({ok:true, value_json, state_json}));
+        finish(envelope({ok:true, value_json, state_json,
+          returned_action:lastActionReceipt !== null && value === lastActionReceipt}));
       } catch (error) { reject(error); }
     }, reject,
   ]);

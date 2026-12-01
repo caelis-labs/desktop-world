@@ -300,19 +300,7 @@ impl<P: Platform> NativeBackend<P> {
                     Some("dispatched") => ActionOutcome {
                         delivery: None,
                         dispatch: DispatchState::Dispatched,
-                        evidence: reply["postcondition"]
-                            .as_str()
-                            .filter(|condition| {
-                                matches!(
-                                    *condition,
-                                    "window_focused"
-                                        | "text_present_in_focused_control"
-                                        | "element_value_set"
-                                )
-                            })
-                            .map_or(EffectEvidence::Unverified, |condition| {
-                                EffectEvidence::Confirmed(condition.into())
-                            }),
+                        evidence: action_evidence(&operation, &reply),
                         error,
                     },
                     Some("not_dispatched") if error.is_some() => {
@@ -321,7 +309,7 @@ impl<P: Platform> NativeBackend<P> {
                     Some("not_dispatched") if operation == "focus" => ActionOutcome {
                         delivery: None,
                         dispatch: DispatchState::NotDispatched,
-                        evidence: EffectEvidence::Unverified,
+                        evidence: action_evidence(&operation, &reply),
                         error: None,
                     },
                     Some("unknown") => ActionOutcome::unknown(
@@ -390,6 +378,10 @@ impl<P: Platform> NativeBackend<P> {
                 return Err(Error::InvalidObservation);
             }
             Some(ImageFrame {
+                masked: match image.get("masked") {
+                    None => false,
+                    Some(value) => value.as_bool().ok_or(Error::InvalidObservation)?,
+                },
                 width,
                 height,
                 png,
@@ -906,6 +898,22 @@ impl<P: Platform> Backend for NativeBackend<P> {
         )
     }
 }
+fn action_evidence(operation: &str, reply: &Value) -> EffectEvidence {
+    if operation == "setValue" && reply["error"] == "value_mismatch" {
+        return crate::backends::value_mismatch_evidence();
+    }
+    match (operation, reply["postcondition"].as_str()) {
+        ("focus", Some(condition @ "window_focused"))
+        | ("typeText", Some(condition @ "text_present_in_focused_control"))
+        | ("setValue", Some(condition @ "element_value_set"))
+            if reply["error"].is_null() =>
+        {
+            EffectEvidence::Confirmed(condition.into())
+        }
+        _ => EffectEvidence::Unverified,
+    }
+}
+
 fn operation_route(operation: &str) -> Option<InputRoute> {
     match operation {
         // Native semantic operations can provide a more specific route.
@@ -1100,6 +1108,24 @@ fn encode_png_color(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn action_evidence_accepts_noop_focus_and_sanitized_setter_mismatch() {
+        assert_eq!(
+            action_evidence(
+                "focus",
+                &json!({"dispatch":"not_dispatched","postcondition":"window_focused"})
+            ),
+            EffectEvidence::Confirmed("window_focused".into()),
+        );
+        assert_eq!(
+            action_evidence("setValue", &json!({"error":"value_mismatch"})),
+            crate::backends::value_mismatch_evidence(),
+        );
+        assert_eq!(
+            action_evidence("setValue", &json!({"dispatch":"dispatched"})),
+            EffectEvidence::Unverified,
+        );
+    }
     #[test]
     fn layout_metadata_is_optional_but_never_invented_or_partially_accepted() {
         assert!(parse_layout(None).unwrap().is_none());

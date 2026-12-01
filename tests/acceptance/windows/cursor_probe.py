@@ -137,7 +137,8 @@ class Mcp:
         return response['result']
 
     def tool(self, name, arguments):
-        response = self.rpc('tools/call', {'name':name, 'arguments':arguments})
+        response = self.rpc('tools/call', {'name':name, 'arguments':arguments,
+                                           '_meta':{'dev.caelis.dtw/output':'json'}})
         value = response.get('structuredContent')
         texts = [c['text'] for c in response.get('content', []) if c.get('type') == 'text']
         require(isinstance(value, dict) and len(texts) == 1 and json.loads(texts[0]) == value,

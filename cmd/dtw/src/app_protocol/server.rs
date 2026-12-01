@@ -88,7 +88,30 @@ struct AppContext<B: Backend> {
     script_state: Arc<Mutex<Value>>,
     owner: Option<Arc<Coordinator<B>>>,
 }
+struct AppListing {
+    id: String,
+    query: String,
+    state: String,
+    rows: Vec<Value>,
+    coverage: Value,
+    created: Instant,
+}
+
+impl AppListing {
+    fn page(&self, offset: usize, limit: usize) -> Value {
+        let start = offset.min(self.rows.len());
+        let end = start.saturating_add(limit).min(self.rows.len());
+        let next = (end < self.rows.len()).then_some(end);
+        let mut page = json!({"apps":self.rows[start..end],"next":next,"coverage":self.coverage});
+        if next.is_some() {
+            page["snapshot"] = json!(self.id);
+        }
+        page
+    }
+}
+
 struct State<B: Backend> {
+    app_listing: Option<AppListing>,
     // One logical entry per used app, independent of execution history retention.
     // Includes preparing and failed-to-retire owners until cleanup succeeds.
     contexts: VecDeque<AppContext<B>>,
@@ -128,6 +151,7 @@ enum ToolCall {
     Apps {
         query: String,
         state: String,
+        snapshot: Option<String>,
         offset: usize,
         limit: usize,
     },
@@ -180,6 +204,7 @@ impl<F: Factory> Server<F> {
             session_id: format!("session_{}", uuid::Uuid::new_v4()),
             factory,
             state: Mutex::new(State {
+                app_listing: None,
                 contexts: VecDeque::new(),
                 records: VecDeque::new(),
                 active: None,
@@ -278,9 +303,10 @@ impl<F: Factory> Server<F> {
                 ToolCall::Apps {
                     query,
                     state,
+                    snapshot,
                     offset,
                     limit,
-                } => self.apps(call, query, state, *offset, *limit),
+                } => self.apps(call, query, state, *offset, *limit, snapshot.as_deref()),
                 ToolCall::App { app, command } => self.execute(
                     call,
                     app,
@@ -412,13 +438,32 @@ impl<F: Factory> Server<F> {
         filter: &str,
         offset: usize,
         limit: usize,
+        snapshot: Option<&str>,
     ) -> Reply {
         if call.cancelled.load(Ordering::Acquire) {
             return problem("cancelled", "Application discovery was cancelled");
         }
+        let query = query.to_lowercase();
+        if offset > 0 || snapshot.is_some() {
+            let mut state = self.state.lock().unwrap();
+            if state
+                .app_listing
+                .as_ref()
+                .is_some_and(|s| s.created.elapsed() >= Duration::from_secs(120))
+            {
+                state.app_listing = None;
+            }
+            if let Some(listing) = state.app_listing.as_ref().filter(|s| {
+                s.query == query && s.state == filter && snapshot.is_none_or(|id| s.id == id)
+            }) {
+                return Reply::plain(listing.page(offset, limit));
+            }
+            if snapshot.is_some() {
+                return problem("stale_snapshot", "Application list snapshot expired, was replaced, or belongs to another query. Restart from offset 0.");
+            }
+        }
         match self.factory.discover() {
             Ok(catalog) if !call.cancelled.load(Ordering::Acquire) => {
-                let query = query.to_lowercase();
                 let rows: Vec<_> = catalog["apps"]
                     .as_array()
                     .into_iter()
@@ -436,11 +481,28 @@ impl<F: Factory> Server<F> {
                     })
                     .cloned()
                     .collect();
-                let total = rows.len();
-                let page: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
-                let next =
-                    (offset.saturating_add(page.len()) < total).then_some(offset + page.len());
-                Reply::plain(json!({"apps":page,"next":next,"coverage":catalog["coverage"]}))
+                let listing = AppListing {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    query,
+                    state: filter.into(),
+                    rows,
+                    coverage: catalog["coverage"].clone(),
+                    created: Instant::now(),
+                };
+                let page = listing.page(offset, limit);
+                let mut state = self.state.lock().unwrap();
+                // One session-owned list bounds retention. A new search for
+                // the same filter also retires an older multi-page result.
+                if page["next"].is_number() {
+                    state.app_listing = Some(listing);
+                } else if state
+                    .app_listing
+                    .as_ref()
+                    .is_some_and(|old| old.query == listing.query && old.state == filter)
+                {
+                    state.app_listing = None;
+                }
+                Reply::plain(page)
             }
             Ok(_) => problem("cancelled", "Application discovery was cancelled"),
             Err(e) => Reply::error(wire::core_error(&e)),
@@ -1137,7 +1199,17 @@ fn execution_id(value: &Value) -> Result<String, WireError> {
 fn parse_call(name: &str, args: &Value) -> Result<ToolCall, WireError> {
     match name {
         "apps" => {
-            exact_object(args, &["query", "state", "offset", "limit"])?;
+            exact_object(args, &["query", "state", "offset", "limit", "snapshot"])?;
+            let snapshot = args
+                .get("snapshot")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|id| !id.is_empty() && id.len() <= 128)
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid("snapshot must be an application page identifier"))
+                })
+                .transpose()?;
             let query = args
                 .get("query")
                 .map(|v| {
@@ -1172,6 +1244,7 @@ fn parse_call(name: &str, args: &Value) -> Result<ToolCall, WireError> {
             Ok(ToolCall::Apps {
                 query,
                 state,
+                snapshot,
                 offset: integer("offset", 0, 0, usize::MAX)?,
                 limit: integer("limit", 30, 1, 100)?,
             })

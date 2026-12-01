@@ -60,22 +60,33 @@ impl<F: Factory> ServerHandler for Handler<F> {
         } else {
             projection
         };
+        // Formatting is per delivery. Retransmitted request IDs still share the original execution.
+        let json_output = context
+            .meta
+            .get("dev.caelis.dtw/output")
+            .is_some_and(|value| value == "json");
+        let result = |reply: Reply| {
+            let returned_action =
+                !json_output && super::projection::returns_protocol_receipt(&reply.data);
+            let reply = projection(reply);
+            result(reply, json_output, returned_action)
+        };
         if context.ct.is_cancelled() || self.lifecycle.stopped.is_cancelled() {
-            return Ok(result(
-                problem("cancelled", "Call cancelled before admission"),
-                projection,
-            ));
+            return Ok(result(problem(
+                "cancelled",
+                "Call cancelled before admission",
+            )));
         }
         let id = context.id.into_json_value();
         let args = Value::Object(request.arguments.unwrap_or_default());
         let call = match self.server.begin(id, &request.name, args) {
-            Started::Reply(reply) => return Ok(result(reply, projection)),
+            Started::Reply(reply) => return Ok(result(reply)),
             // Every duplicate waits for the same owner. Do not depend solely
             // on the SDK token: another duplicate can replace it for this ID.
             Started::InFlight(call) => {
                 return tokio::select! {
-                    _ = call.wait_finished() => Ok(result(self.server.completed_reply(&call), projection)),
-                    _ = context.ct.cancelled() => Ok(result(problem("cancelled", "Original call owns this response"), projection)),
+                    _ = call.wait_finished() => Ok(result(self.server.completed_reply(&call))),
+                    _ = context.ct.cancelled() => Ok(result(problem("cancelled", "Original call owns this response"))),
                 };
             }
             Started::Call(call) => call,
@@ -107,11 +118,10 @@ impl<F: Factory> ServerHandler for Handler<F> {
             // guard.cancel() may have settled shared cleanup after run()
             // produced its reply. Read the original record again, never return
             // that earlier running snapshot or replay the request.
-            Ok(reply) if reply.data["status"] == "running" => Ok(result(
-                self.server.completed_reply(&completed_call),
-                projection,
-            )),
-            Ok(reply) => Ok(result(reply, projection)),
+            Ok(reply) if reply.data["status"] == "running" => {
+                Ok(result(self.server.completed_reply(&completed_call)))
+            }
+            Ok(reply) => Ok(result(reply)),
             Err(_) => {
                 self.lifecycle.fail(
                     "execution_panicked",
@@ -182,10 +192,28 @@ impl<F: Factory> Drop for CancelOnDrop<F> {
     }
 }
 
-fn result(reply: Reply, projection: fn(Reply) -> Reply) -> CallToolResponse {
-    let reply = projection(reply);
-    let mut result = CallToolResult::structured(reply.data);
+fn result(mut reply: Reply, json_output: bool, returned_action: bool) -> CallToolResponse {
+    // Capture the typed ledger projection before lists move out of the model-facing text header.
+    let action_summary = reply.data["execution_id"]
+        .as_str()
+        .zip(reply.data["effects"].as_object())
+        .map(|(execution_id, effects)| json!({"execution_id":execution_id, "effects":effects}));
+    let text = if json_output {
+        None
+    } else {
+        super::model_output::render(&mut reply.data, returned_action)
+    };
+    let mut result = match text {
+        Some(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+        None => CallToolResult::structured(reply.data),
+    };
     result.is_error = Some(reply.is_error);
+    if let Some(summary) = action_summary {
+        result
+            .meta
+            .get_or_insert_default()
+            .insert("dev.caelis.dtw/action-summary".into(), summary);
+    }
     if let Some(image) = reply.image {
         result
             .content
@@ -197,7 +225,7 @@ fn result(reply: Reply, projection: fn(Reply) -> Reply) -> CallToolResponse {
 pub fn tools() -> Value {
     let read = json!({"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true});
     json!([
-        {"name":"apps","description":"Find installed or running desktop apps by name or identifier. Copy the returned app value into exec to inspect or operate that app. Results describe the application inventory and its coverage.","inputSchema":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"state":{"type":"string","enum":["all","running","stopped"]},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},"annotations":read},
+        {"name":"apps","description":"Find installed or running desktop apps by name or identifier. Copy the returned app value into exec to inspect or operate that app. For another page pass next as offset and copy snapshot with the same query and state.","inputSchema":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"state":{"type":"string","enum":["all","running","stopped"]},"offset":{"type":"integer","minimum":0},"snapshot":{"type":"string","minLength":1,"maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},"annotations":read},
         {"name":"exec","description":"Run a JavaScript function body for one desktop app. DTW can automatically resize screenshots. Use coordinates relative to the returned image. DTW maps them to the desktop. Read the dtw Skill for usage.",
             "inputSchema":{"type":"object","additionalProperties":false,"properties":{"app":app_id::schema(),"source":{"type":"string","minLength":1,"maxLength":65536,"description":"Async JavaScript function body; await app operations sequentially. No imports, filesystem, network or process APIs."}},"required":["app","source"]},
             "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}}

@@ -32,6 +32,8 @@ import time
 import traceback
 import uuid
 
+from app_client import json_tool_params
+
 
 def require(condition, message):
     if not condition:
@@ -249,11 +251,11 @@ class Mcp:
         return data
 
     def tool(self, name, arguments):
-        result = self.rpc("tools/call", {"name": name, "arguments": arguments})
+        result = self.rpc("tools/call", json_tool_params(name, arguments))
         return self.decode(result), result
 
     def execute(self, app, case, source, **options):
-        params = {"name": "exec", "arguments": {"app": app, "source": source, **options}}
+        params = json_tool_params("exec", {"app": app, "source": source, **options})
         rpc_id = self.begin("tools/call", params)
         response = self.receive(rpc_id)
         require("error" not in response, response)

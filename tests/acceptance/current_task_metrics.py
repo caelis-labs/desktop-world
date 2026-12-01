@@ -1,5 +1,8 @@
 """Current apps/exec transcript checks; business effects require independent oracles."""
-from browser_workbench_probe import decode_output, denied_route_attempt, json_bytes
+import json
+import re
+
+from browser_workbench_probe import PAYLOAD_MEASUREMENT, decode_tool_output, denied_route_attempt, json_bytes, record_rows
 from app_client import require
 
 
@@ -41,21 +44,69 @@ def check_execution(data, arguments, allowed_apps):
     require(not data.get('failure'), 'Operation failure retained')
 
 
+def retain_diagnostics(data, sections):
+    """Keep text and JSON receipts comparable in the execution and recovery reports."""
+    for title, path in [('Action issues', ('effects', 'issues')),
+                        ('Action acknowledgements', ('effects', 'acknowledgements')),
+                        ('Selector candidates', ('failure', 'diagnostics', 'selector', 'candidates'))]:
+        if title not in sections:
+            continue
+        parent = data
+        for key in path[:-1]:
+            parent = parent.get(key)
+            require(isinstance(parent, dict), title + ' has no matching metadata')
+        require(path[-1] not in parent, 'Duplicate diagnostic list: ' + title)
+        parent[path[-1]] = record_rows(sections[title])
+
+
+def check_catalog(data, model_text):
+    require('version' not in data and isinstance(data.get('coverage'), dict)
+            and 'next' in data, 'Current application catalog missing')
+    sections = set(model_text.sections) - {'Shutdown errors'} if model_text else set()
+    if not sections:
+        require(isinstance(data.get('apps'), list), 'Current application rows missing')
+        for app in data['apps']:
+            require(isinstance(app, dict) and isinstance(app.get('app'), str)
+                    and isinstance(app.get('name'), str) and type(app.get('running')) is bool, 'Invalid app row')
+        return
+    require(sections == {'Apps'} and 'apps' not in data, 'Unexpected catalog sections')
+    lines = model_text.sections['Apps']
+    if lines == ['  (none)']:
+        return
+    decoder = json.JSONDecoder()
+    for line in lines:
+        app, end = decoder.raw_decode(line[2:])
+        require(isinstance(app, str) and app.strip() == app and 0 < len(app.encode('utf-8')) <= 4096
+                and all(ord(ch) >= 32 and ord(ch) != 127 for ch in app), 'Invalid textual app identity')
+        rest = line[2 + end:]
+        require(rest.startswith(' '), 'Missing textual app name')
+        name, end = decoder.raw_decode(rest[1:])
+        require(isinstance(name, str) and re.fullmatch(r' (?:running|stopped)(?: instances=[0-9]+)?',
+                rest[1 + end:]) is not None, 'Invalid textual app name or state')
+
+
 def metrics(calls, name, *, allowed_apps):
     issues = [{'agent_call': number, 'kind': 'denied_route_attempt'}
               for number, call in enumerate(calls, 1) if denied_route_attempt(call)]
-    executions = []; total_json = total_images = image_count = source_bytes = 0
+    executions = []; total_json = total_text = total_images = image_count = source_bytes = 0
     images_complete = True; selected = list(selected_calls(calls, name)); previous_failed = False
     durations = []
     for number, call, method, arguments in selected:
         row = {'agent_call': number, 'execution_id': None, 'follows_failed_exec': previous_failed}
         failed = False
+        shutdown_errors = None
         try:
             require(not call.get('normalization_error'), call.get('normalization_error'))
             scope = call.get('acp_image_scope')
             require(scope is None or scope['namespace'] == name, 'Image namespace mismatch')
-            data, is_error, images = decode_output(call.get('payload_output', call.get('output')), scope)
-            total_json += json_bytes(data)
+            data, is_error, images, model_text = decode_tool_output(call.get('payload_output', call.get('output')), scope)
+            shutdown_errors = data.get('shutdown_errors')
+            if shutdown_errors:
+                row['shutdown_errors'] = shutdown_errors
+            if model_text is None:
+                total_json += json_bytes(data)
+            else:
+                total_text += len(model_text.text.encode('utf-8'))
             if images is None:
                 images = call.get('image_bytes')
             if call.get('image_unavailable') or images is None:
@@ -68,16 +119,16 @@ def metrics(calls, name, *, allowed_apps):
             if method == 'exec':
                 row.update(execution_id=data.get('execution_id'), status=data.get('status'),
                            error=data.get('error'), failure=data.get('failure'), effects=data.get('effects'))
+                if model_text:
+                    require('Apps' not in model_text.sections, 'Unexpected app catalog in execution')
+                    if {'Windows', 'Elements'}.intersection(model_text.sections):
+                        require(isinstance(data.get('view'), dict), 'Textual scene lacks view metadata')
+                    retain_diagnostics(row, model_text.sections)
                 check_execution(data, arguments, allowed_apps)
                 source_bytes += len(arguments['source'].encode())
             elif method == 'apps':
-                require(isinstance(arguments, dict) and set(arguments) <= {'query', 'state', 'offset', 'limit'}, 'Invalid apps arguments')
-                require('version' not in data and isinstance(data.get('apps'), list)
-                        and isinstance(data.get('coverage'), dict)
-                        and 'next' in data, 'Current application catalog missing')
-                for app in data['apps']:
-                    require(isinstance(app, dict) and isinstance(app.get('app'), str)
-                            and isinstance(app.get('name'), str) and type(app.get('running')) is bool, 'Invalid app row')
+                require(isinstance(arguments, dict) and set(arguments) <= {'query', 'state', 'offset', 'limit', 'snapshot'}, 'Invalid apps arguments')
+                check_catalog(data, model_text)
             else:
                 raise AssertionError('Non-current MCP method: ' + str(method))
             require(not is_error and not data.get('error') and not data.get('shutdown_error')
@@ -86,7 +137,10 @@ def metrics(calls, name, *, allowed_apps):
         except (AssertionError, ValueError, TypeError, KeyError, UnicodeError) as error:
             failed = True
             row['normalization_error'] = str(error)
-            issues.append({'agent_call': number, 'method': method, 'invalid_output': str(error)})
+            issue = {'agent_call': number, 'method': method, 'invalid_output': str(error)}
+            if shutdown_errors:
+                issue['shutdown_errors'] = shutdown_errors
+            issues.append(issue)
             images_complete = False
         duration = call.get('duration_seconds')
         if isinstance(duration, (int, float)) and duration >= 0:
@@ -98,7 +152,9 @@ def metrics(calls, name, *, allowed_apps):
     if not executions:
         issues.append({'kind': 'missing_task_execution'})
     return {'protocol': 'apps/exec', 'agent_tool_calls': len(calls), 'mcp_calls': len(selected),
-            'exec_calls': len(executions), 'mcp_json_bytes': total_json, 'source_bytes': source_bytes,
+            'exec_calls': len(executions), 'mcp_json_bytes': total_json, 'mcp_text_bytes': total_text,
+            'mcp_payload_bytes': total_json + total_text, 'source_bytes': source_bytes,
+            'payload_measurement': PAYLOAD_MEASUREMENT,
             'image_bytes': total_images if images_complete else None,
             'image_bearing_calls': image_count, 'image_measurement': 'exposed_payload; model admission requires harness evidence',
             'mcp_call_seconds': sum(durations) if len(durations) == len(selected) else None,

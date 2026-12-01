@@ -114,9 +114,14 @@ impl Client {
         self.reply(id).await
     }
 
+    // Machine consumers inspect typed fields. Tests of the default model presentation
+    // send a plain tools/call with no output-format metadata.
     async fn tool(&mut self, name: &str, arguments: Value) -> Value {
         let response = self
-            .rpc("tools/call", json!({"name":name,"arguments":arguments}))
+            .rpc(
+                "tools/call",
+                json!({"name":name,"arguments":arguments,"_meta":{"dev.caelis.dtw/output":"json"}}),
+            )
             .await;
         assert!(response.get("error").is_none(), "{response}");
         response["result"].clone()
@@ -727,12 +732,49 @@ async fn sdk_negotiates_versions_and_keeps_plain_text_results_readable() {
     for version in ["2024-11-05", "2025-06-18", "2025-11-25"] {
         let (server, _) = server();
         let mut client = Client::with_writer(server, version, None).await;
-        let result = client.tool("apps", json!({})).await;
-        let text: Value =
-            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(text["apps"][0]["app"], APP);
+        let response = client
+            .rpc("tools/call", json!({"name":"apps","arguments":{}}))
+            .await;
+        let result = &response["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("\n\nApps") && text.contains(APP), "{text}");
+        assert!(result.get("structuredContent").is_none());
         client.close().await;
     }
+}
+
+#[tokio::test]
+async fn list_format_depends_only_on_the_current_calls_output_preference() {
+    let (server, _) = server();
+    let mut client = Client::connect(server, None);
+    let mut apps = json!({"name":"apps","arguments":{},"_meta":{
+        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{},
+        "io.modelcontextprotocol/clientInfo":{"name":"dtw-test","version":"1"}
+    }});
+    let default = client.rpc("tools/call", apps.clone()).await;
+    let expected = &default["result"];
+    assert!(expected["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\n\nApps"));
+    assert!(expected.get("structuredContent").is_none());
+    apps["_meta"]["io.modelcontextprotocol/clientInfo"]["name"] = json!("caelis");
+    assert_eq!(
+        &client.rpc("tools/call", apps.clone()).await["result"],
+        expected
+    );
+    let mut typed = apps.clone();
+    typed["_meta"]["dev.caelis.dtw/output"] = json!("json");
+    let typed = client.rpc("tools/call", typed).await;
+    assert_eq!(decoded(&typed["result"])["apps"][0]["app"], APP);
+    assert_eq!(
+        &client.rpc("tools/call", apps.clone()).await["result"],
+        expected
+    );
+    apps["_meta"]["dev.caelis.dtw/output"] = json!("model");
+    assert_eq!(&client.rpc("tools/call", apps).await["result"], expected);
+    client.close().await;
 }
 
 #[tokio::test]

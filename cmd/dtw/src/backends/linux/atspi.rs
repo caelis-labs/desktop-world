@@ -558,8 +558,18 @@ impl Store {
                             Err(Error::UnsupportedCapability)
                         }
                     });
-                if readback.as_deref() == Ok(value) {
-                    reply["postcondition"] = json!("element_value_set");
+                let matches = readback.ok().and_then(|actual| {
+                    self.verify_element(&target, &query, element, until).ok()?;
+                    Some(actual == value)
+                });
+                match crate::backends::error_wire::value_postcondition(matches) {
+                    Ok(Some(condition)) => reply["postcondition"] = json!(condition),
+                    Ok(None) => (),
+                    Err(error) => {
+                        reply = error_reply(error, true);
+                        reply["dispatch"] = json!("dispatched");
+                        reply["evidence"] = json!("mismatch");
+                    }
                 }
             }
             Ok(reply)
