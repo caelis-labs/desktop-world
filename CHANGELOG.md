@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.7.0](https://github.com/caelis-labs/desktop-world/compare/v0.6.5...v0.7.0) (2026-12-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **protocol:** Programs that read list rows from structuredContent or parse the entire text block as JSON must request JSON with tools/call params._meta["dev.caelis.dtw/output"] = "json". Hosts that forward standard MCP content blocks can continue forwarding text and images as before.
+
+### Features
+
+* **protocol:** compact MCP lists and preserve action evidence ([#151](https://github.com/caelis-labs/desktop-world/issues/151)) ([8c6fb07](https://github.com/caelis-labs/desktop-world/commit/8c6fb07108a9e4bb83fb8f79aa261d68dbb9a5f4))
+
 ## [0.6.5](https://github.com/caelis-labs/desktop-world/compare/v0.6.4...v0.6.5) (2026-11-30)
 
 
