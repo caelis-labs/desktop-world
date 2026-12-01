@@ -331,6 +331,65 @@ fn unverified_launch_without_readback_preserves_dispatch_and_membership() {
 }
 
 #[test]
+fn cold_start_without_a_verified_instance_never_claims_input_or_exit() {
+    for (source, action) in [
+        (
+            "await app.click({selector:{role:'button',text:'Submit'}});",
+            true,
+        ),
+        ("await app.look();", false),
+    ] {
+        let life = Arc::new(Mutex::new(Life {
+            omit_launch_identity: true,
+            unverified_launch: true,
+            ..Life::default()
+        }));
+        let server = Server::new(Installed {
+            provider: Provider {
+                life: life.clone(),
+                mock: MockBackend::new(),
+            },
+        });
+        let result = run(&server, source);
+        assert!(result.is_error, "{}", result.data);
+        let first = &result.data["script"]["steps"][0];
+        assert_eq!(
+            first["resolution"]["startup"]["outcome"]["dispatch"],
+            "dispatched"
+        );
+        assert_eq!(result.data["error"]["code"], "launch_unconfirmed");
+        assert!(result.data["value"]["view"].is_null());
+        if action {
+            assert_eq!(first["receipt"]["outcome"]["dispatch"], "not_dispatched");
+            assert_eq!(result.data["value"]["observation"]["status"], "failed");
+        } else {
+            assert!(first["receipt"].is_null());
+        }
+        let public = crate::app_protocol::projection::mcp_execution(result);
+        assert_eq!(
+            public.data["failure"]["diagnostics"]["startup"],
+            json!({"dispatch":"dispatched","evidence":"unverified"})
+        );
+        if action {
+            assert_eq!(
+                public.data["effects"]["dispatch"],
+                json!({"not_dispatched":1})
+            );
+            assert_eq!(public.data["failure"]["dispatch"], "not_dispatched");
+        } else {
+            assert!(public.data.get("effects").is_none());
+        }
+        // The provider now resolves the process. A new read can observe it
+        // without repeating the launch or the requested input.
+        let observed = run(&server, "await app.look();");
+        assert!(!observed.is_error, "{}", observed.data);
+        assert_eq!(observed.data["value"]["view"]["running"], true);
+        let life = life.lock().unwrap();
+        assert_eq!((life.launches, life.presses), (1, 0));
+    }
+}
+
+#[test]
 fn confirmed_noop_launch_binds_returned_running_instances() {
     let life = Arc::new(Mutex::new(Life {
         instances: vec![application()],

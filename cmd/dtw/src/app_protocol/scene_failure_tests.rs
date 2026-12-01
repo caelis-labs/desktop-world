@@ -328,6 +328,13 @@ fn scene_capture_preserves_permission_details_and_other_hard_failures() {
         );
         assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 1);
         assert!(reply.image.is_none());
+        let projected = crate::app_protocol::projection::mcp_execution(reply);
+        if expected.code == "permission_required" {
+            assert_eq!(
+                projected.data["error"]["details"],
+                expected.details.unwrap()
+            );
+        }
     }
 }
 #[test]
@@ -384,6 +391,34 @@ fn scene_optional_inventory_gaps_stay_visible_without_blocking_pixels() {
     assert!(!clicked.is_error, "{}", clicked.data);
     assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn confirmed_already_focused_window_allows_the_fresh_capture() {
+    let (server, backend) = scene_agent();
+    {
+        let mut model = backend.base.0.model.lock().unwrap();
+        model.foreground_capture_masked = Some(false);
+        model.capture_errors.push_back(Error::NativeFailure {
+            code: "windows_capture_occluded".into(),
+            message: "The window was covered on the first sample".into(),
+        });
+        model.outcome = ActionOutcome {
+            dispatch: DispatchState::NotDispatched,
+            evidence: EffectEvidence::Confirmed("window_focused".into()),
+            delivery: None,
+            error: None,
+        };
+    }
+    let reply = scene_exec(&server, "await app.capture();");
+    assert!(!reply.is_error && reply.image.is_some(), "{}", reply.data);
+    assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 2);
+    let resolution = &reply.data["script"]["steps"][0]["resolution"];
+    assert_eq!(resolution["status"], "captured");
+    let focus = &resolution["focus_preparation"]["receipt"]["outcome"];
+    assert_eq!(focus["dispatch"], "not_dispatched");
+    assert_eq!(focus["evidence"]["postcondition"], "window_focused");
+}
+
 #[test]
 fn scene_post_dispatch_read_failure_keeps_receipt_and_never_replays_input() {
     for hard in [false, true] {
@@ -432,6 +467,9 @@ fn scene_post_dispatch_read_failure_keeps_receipt_and_never_replays_input() {
             assert!(reply.image.is_some());
         }
         let projected = crate::app_protocol::projection::execution(reply);
+        if !hard {
+            assert!(projected.data["view"].is_object());
+        }
         assert_eq!(projected.data["effects"]["dispatch"]["dispatched"], 1);
         assert_eq!(
             projected.data["result"]["outcome"]["dispatch"],
@@ -983,5 +1021,109 @@ fn worker_error_roundtrip_preserves_semantic_fallback_and_hard_failures() {
             backend.base.0.captures.load(Ordering::SeqCst),
             usize::from(can_capture)
         );
+    }
+}
+
+#[test]
+fn wait_timeout_returns_the_last_sample_with_its_png() {
+    let (server, backend) = scene_agent();
+    backend
+        .semantic_errors
+        .lock()
+        .unwrap()
+        .extend((0..32).map(|_| Some(ax_parent_failure())));
+    let reply = crate::app_protocol::projection::mcp_execution(scene_exec(
+        &server,
+        "await app.wait({role:'button',timeout_ms:240});",
+    ));
+    assert_eq!(reply.data["error"]["code"], "wait_timeout");
+    assert_eq!(reply.data["view"]["image"]["width"], 40);
+    let bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &**reply.image.as_ref().unwrap(),
+    )
+    .unwrap();
+    let reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .unwrap();
+    assert_eq!((reader.info().width, reader.info().height), (40, 20));
+    assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn pixel_changes_and_foreign_occlusion_have_distinct_public_evidence() {
+    let (server, backend) = scene_agent();
+    backend
+        .base
+        .0
+        .model
+        .lock()
+        .unwrap()
+        .foreground_capture_masked = Some(true);
+    let run = |s| crate::app_protocol::projection::mcp_execution(scene_exec(&server, s));
+    let first = run("await app.capture()");
+    assert_eq!(
+        first.data["view"]["image"]["masked"], true,
+        "{}",
+        first.data
+    );
+    backend.base.0.model.lock().unwrap().capture_rgba = [0, 0, 0, 255];
+    let second = run("await app.capture()");
+    assert_ne!(first.image, second.image);
+    assert_eq!(second.data["view"]["kind"], "unchanged");
+    assert_eq!(second.data["view"]["comparison_scope"], "structure");
+    let action = run("await app.keypress('ESC')");
+    assert!(!action.is_error, "{}", action.data);
+    assert_eq!(action.data["effects"]["dispatch"]["dispatched"], 1);
+    assert_eq!(
+        action.data["observation"],
+        json!({"status":"partial","reason":"image_masked"}),
+        "{}",
+        action.data
+    );
+}
+
+#[test]
+fn custom_result_keeps_the_capture_failure_even_without_an_image_block() {
+    let (server, backend) = scene_agent();
+    backend
+        .base
+        .0
+        .model
+        .lock()
+        .unwrap()
+        .capture_errors
+        .push_back(Error::NativeFailure {
+            code: "capture_incomplete".into(),
+            message: "image unavailable".into(),
+        });
+    let reply = crate::app_protocol::projection::mcp_execution(scene_exec(
+        &server,
+        "return (await app.capture()).windows.length;",
+    ));
+    assert!(!reply.is_error && reply.image.is_none());
+    assert_eq!(reply.data["result"], 1);
+    assert_eq!(reply.data["image"]["error"]["code"], "capture_incomplete");
+    assert!(reply.data.get("view").is_none());
+}
+
+#[test]
+fn a_failed_look_cursor_drops_the_same_scripts_pending_image() {
+    for caught in [false, true] {
+        let (server, backend) = scene_agent();
+        let look = "await app.look({cursor:'unknown-page'})";
+        let attempt = if caught {
+            format!("try {{ {look}; }} catch {{}}")
+        } else {
+            look.to_owned()
+        };
+        let reply = crate::app_protocol::projection::mcp_execution(scene_exec(
+            &server,
+            &format!("await app.capture(); {attempt};"),
+        ));
+        assert_eq!(reply.is_error, !caught);
+        assert!(reply.image.is_none());
+        assert!(reply.data.get("view").is_none() && reply.data.get("image").is_none());
+        assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 1);
     }
 }

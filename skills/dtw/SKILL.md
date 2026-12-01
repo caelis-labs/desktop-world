@@ -15,7 +15,9 @@ Use the `dtw` MCP tools from the `desktop-world` plugin. Find the target with
   shortcut. DTW prepares the receiver. Group known steps in one `exec`.
 - **Controls or text.** Use `look({role:'button',text:'Save'})` to narrow the
   native query. Use an observed target ID or a unique locator such as
-  `app.getByRole('button',{name:'Save',exact:true})`. For full text on a
+  `app.getByRole('button',{name:'Save',exact:true})`. For more matches,
+  pass `semantics.next` to `app.look({cursor})`. Check `semantics.window_id`
+  and the element's `context` when the same label appears twice. For full text on a
   supported control, return `await app.readText({target})`.
 - **Pixels.** Use `capture()` for a screenshot. DTW can resize the PNG
   automatically. If the target is clear and you can pick a point safely inside
@@ -33,8 +35,9 @@ crop for nearby targets while the image and mapping still apply.
 
 ## Verify the result
 
-Inspect the outer `view`, `effects`, and any `error`. A dispatch receipt says
-the input was sent. Verify the resulting field, window, confirmation or saved
+Inspect the outer `view`, `effects`, and any `error`. In a batch,
+`effects.issues` identifies the uncertain or failed calls even when the script
+caught their errors. `dispatched` means the input was sent. Verify the resulting field, window, confirmation or saved
 content. Leave the script return empty for the normal view, or return a small
 value when the task needs specific data.
 

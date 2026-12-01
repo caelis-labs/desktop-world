@@ -27,6 +27,7 @@ def main():
         shutil.copyfile(root / "cmd/dtw/Cargo.lock", path / "Cargo.lock")
         (path / "src/lib.rs").write_text(
             '#[path=' + json.dumps(str(root / "cmd/dtw/src/computer/mod.rs"), ensure_ascii=False) + '] pub mod computer;\n' +
+            '#[path=' + json.dumps(str(root / "cmd/dtw/src/image_wire.rs"), ensure_ascii=False) + '] mod image_wire;\n' +
             '#[path=' + json.dumps(str(root / "cmd/dtw/src/backends/mod.rs"), ensure_ascii=False) + '] pub mod backends;\n')
         subprocess.run(["cargo", "check", "--offline", "--tests", "--target", args.target,
                         "--manifest-path", str(path / "Cargo.toml")], check=True)

@@ -255,6 +255,12 @@ impl<B: Backend + 'static> Coordinator<B> {
             } else if let Some(error) = run.snapshot.as_ref().and_then(|v| v["image"].get("error"))
             {
                 json!({"status":"partial","error":error})
+            } else if run
+                .snapshot
+                .as_ref()
+                .is_some_and(|v| v["image"]["masked"] == true)
+            {
+                json!({"status":"partial","reason":"image_masked"})
             } else {
                 json!({"status":"observed"})
             };

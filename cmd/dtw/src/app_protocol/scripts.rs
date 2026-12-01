@@ -189,6 +189,9 @@ impl<B: Backend + 'static> Coordinator<B> {
         let mut value = json!({"agent_protocol":agent_surface,"console":outcome.console,"console_truncated":outcome.console_truncated,"calls":outcome.calls,"last_capture":last_capture});
         match outcome.result {
             Ok(success) => {
+                if success.returned_action {
+                    value["returned_action"] = json!(true);
+                }
                 value["result"] = success.value;
                 state_update = Some(success.state);
             }

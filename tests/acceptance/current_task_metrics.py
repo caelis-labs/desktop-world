@@ -71,7 +71,7 @@ def metrics(calls, name, *, allowed_apps):
                 check_execution(data, arguments, allowed_apps)
                 source_bytes += len(arguments['source'].encode())
             elif method == 'apps':
-                require(isinstance(arguments, dict) and set(arguments) <= {'query', 'state', 'offset', 'limit'}, 'Invalid apps arguments')
+                require(isinstance(arguments, dict) and set(arguments) <= {'query', 'state', 'offset', 'limit', 'snapshot'}, 'Invalid apps arguments')
                 require('version' not in data and isinstance(data.get('apps'), list)
                         and isinstance(data.get('coverage'), dict)
                         and 'next' in data, 'Current application catalog missing')

@@ -1277,6 +1277,9 @@ impl<B: Backend + 'static> Coordinator<B> {
         }
         let image = if let Some(frame) = observation.image {
             value["image"] = json!({"width":frame.width,"height":frame.height,"coordinate_space":"image_pixels"});
+            if frame.masked {
+                value["image"]["masked"] = json!(true);
+            }
             if let Some(foreground) = frame.foreground {
                 value["image"]["foreground"] = crate::image_wire::foreground_json(foreground);
             }

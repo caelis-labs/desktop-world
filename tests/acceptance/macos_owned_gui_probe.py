@@ -208,14 +208,25 @@ def expect_wait(step, state, *, name=None, value=None, enabled=None):
 
 
 def locator_clicks(probe):
-    step = probe.execute(f'await {locator("button", "Save")}.click();', dispatched=1)
+    step = probe.execute(f'return await {locator("button", "Save")}.click();', dispatched=1)
     expect_events(step, {'kind': 'button', 'title': 'Save', 'tag': 1})
+    response = step['response']
+    require(response['result']['outcome']['dispatch'] == 'dispatched' and 'view' in response, response)
     step = probe.execute(f'await {locator("button", "Save As")}.click();', dispatched=1)
     expect_events(step, {'kind': 'button', 'title': 'Save As', 'tag': 2})
     for name, code in [('Same caption', 'selector_ambiguous'), ('savE', 'selector_not_found'),
                        ('Sav', 'selector_not_found')]:
         expect_events(probe.execute(f'await {locator("button", name)}.click();', error=code))
     expect_events(probe.execute("await app.getByRole('button',{name:'Save'}).click();", error='selector_ambiguous'))
+    step = probe.execute(
+        "try { await app.getByRole('button',{name:'Same caption',exact:true}).click(); } "
+        "catch (error) { return error.code; }")
+    expect_events(step)
+    response = step['response']
+    require(response['result'] == 'selector_ambiguous', response)
+    issues = response['effects']['issues']
+    require(len(issues) == 1 and issues[0]['call'] == 1 and issues[0]['operation'] == 'scene.click'
+            and issues[0]['code'] == 'selector_ambiguous', response)
 
 
 def native_setter_and_wait(probe):

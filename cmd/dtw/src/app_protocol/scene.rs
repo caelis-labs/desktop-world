@@ -8,6 +8,7 @@ use std::io::Cursor;
 const ACTION_READ_DELAY: Duration = Duration::from_millis(1_200);
 const FOREGROUND_CLICK_READ_DELAY: Duration = Duration::from_millis(220);
 const MAX_DISPLAY_IDENTITIES: usize = 32_768;
+const SEMANTIC_OUTPUT_BYTES: usize = 24 * 1024;
 
 #[derive(Default)]
 pub(super) struct SceneState {
@@ -15,6 +16,7 @@ pub(super) struct SceneState {
     observed: Option<Value>,
     window_ids: HashMap<String, String>,
     nodes: Vec<Value>,
+    continuation: Option<SemanticContinuation>,
     pub(super) active: Option<String>,
     // Last image returned to the script. Private refreshes never replace it.
     raster: Option<Raster>,
@@ -27,9 +29,21 @@ pub(super) struct SceneState {
     next_element: u64,
     viewport: Option<([f64; 4], String, [f64; 4])>,
     window_wait_pending: bool,
+    // A launch can reach the OS before the provider can identify its process.
+    startup_unconfirmed: bool,
     pending_new_window: Option<NewWindowBaseline>,
     read_after: Option<Instant>,
 }
+struct SemanticContinuation {
+    token: String,
+    window: String,
+    query: serde_json::Map<String, Value>,
+    target: Option<Value>,
+    page_number: u32,
+    // Unpublished rows and the native frontier belong to one retained observation.
+    page: Value,
+}
+
 #[derive(Clone, Copy)]
 struct CaptureOptions {
     region: Option<[f64; 4]>,
@@ -85,6 +99,7 @@ struct LayerPixels {
     rgba: Vec<u8>,
 }
 struct Raster {
+    masked: bool,
     bounds: [f64; 4],
     area: [f64; 4],
     width: u32,
@@ -236,22 +251,139 @@ fn contains_bounds(outer: [f64; 4], inner: [f64; 4]) -> bool {
         && inner[0] + inner[2] <= outer[0] + outer[2]
         && inner[1] + inner[3] <= outer[1] + outer[3]
 }
-fn project_text(entry: &mut Value, field: &str, value: &Value) -> bool {
+fn project_text(entry: &mut Value, field: &str, value: &Value, native_incomplete: bool) {
+    if native_incomplete {
+        entry[format!("{field}_incomplete")] = json!(true);
+    }
     let Some(text) = value.as_str() else {
         entry[field] = value.clone();
-        return false;
+        return;
     };
     entry[field] = json!(text.chars().take(240).collect::<String>());
     let length = text.chars().count();
     if length <= 240 {
-        return false;
+        return;
     }
     entry[format!("{field}_truncated")] = json!(true);
-    entry[format!("{field}_length")] = json!(length);
+    if native_incomplete {
+        entry[format!("{field}_observed_length")] = json!(length);
+    } else {
+        entry[format!("{field}_length")] = json!(length);
+    }
     // Only omitted content needs a revision in the view. It signals change,
     // never full readback or object identity; ordinary fields stay compact.
-    entry[format!("{field}_revision")] = json!(format!("{:x}", Sha256::digest(text.as_bytes())));
-    true
+    let revision = if native_incomplete {
+        "observed_revision"
+    } else {
+        "revision"
+    };
+    entry[format!("{field}_{revision}")] = json!(format!("{:x}", Sha256::digest(text.as_bytes())));
+}
+
+fn public_element(element: &Value, needle: Option<&str>) -> Value {
+    let role = element["role"].as_str().unwrap_or("");
+    let mut entry = json!({"enabled":element["enabled"]});
+    // A shortened role cannot be used as an exact selector.
+    if role.chars().nth(64).is_some() {
+        entry["role"] = Value::Null;
+        entry["role_preview"] = json!(role.chars().take(64).collect::<String>());
+    } else {
+        entry["role"] = element["role"].clone();
+    }
+    let actions = element["actions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let published: Vec<_> = actions
+        .iter()
+        .filter(|a| a.as_str().is_some_and(|s| s.chars().nth(64).is_none()))
+        .take(16)
+        .collect();
+    if actions.len() != published.len() {
+        entry["actions_incomplete"] = json!(true);
+    }
+    entry["actions"] = json!(published);
+    if element["focused"] == true {
+        entry["focused"] = json!(true);
+    }
+    project_text(
+        &mut entry,
+        "name",
+        &element["name"],
+        element["name_incomplete"] == true,
+    );
+    project_text(
+        &mut entry,
+        "value",
+        &element["value"],
+        element["value_truncated"] == true,
+    );
+    let context = element_context(element);
+    if !context.is_empty() {
+        const LIMIT: usize = 160;
+        let length = context.chars().count();
+        let mut start = 0;
+        if length > LIMIT {
+            entry["context_truncated"] = json!(true);
+            if let Some(needle) = needle {
+                // On providers with broader native matching a hit can fall beyond the available label.
+                // Move the excerpt only when this actual label proves the literal match.
+                let index = context.find(needle).or_else(|| {
+                    if context.is_ascii() && needle.is_ascii() {
+                        context
+                            .to_ascii_lowercase()
+                            .find(&needle.to_ascii_lowercase())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(index) = index {
+                    let offset = context[..index].chars().count();
+                    if offset + needle.chars().count() > LIMIT {
+                        start = offset
+                            .saturating_sub(LIMIT.saturating_sub(needle.chars().count()) / 2)
+                            .min(length - LIMIT);
+                        entry["context_offset"] = json!(start);
+                    }
+                }
+            }
+        }
+        entry["context"] = json!(context.chars().skip(start).take(LIMIT).collect::<String>());
+    }
+    entry
+}
+
+fn element_context(element: &Value) -> &str {
+    let label = element["label"].as_str().unwrap_or("").trim();
+    let role = element["role"].as_str().unwrap_or("");
+    let name = element["name"].as_str().unwrap_or("");
+    let value = element["value"].as_str().unwrap_or("");
+    if [role, name, value].contains(&label)
+        || label
+            .strip_prefix(role)
+            .and_then(|rest| rest.strip_prefix(' '))
+            == Some(name)
+    {
+        return "";
+    }
+    // AX joins title, value and description. Keep only additional label evidence.
+    let mut context = label;
+    for field in [name, value].into_iter().filter(|s| !s.is_empty()) {
+        if context == field {
+            return "";
+        }
+        if let Some(rest) = context
+            .strip_prefix(field)
+            .and_then(|rest| rest.strip_prefix(" | "))
+        {
+            context = rest;
+        }
+    }
+    if context == name || context == value {
+        ""
+    } else {
+        context
+    }
 }
 
 fn useful_element(row: &Value) -> bool {
@@ -456,11 +588,38 @@ impl<B: Backend + 'static> Coordinator<B> {
         work
     }
     pub(super) fn scene_call(&self, id: &str, op: &str, args: &Value, deadline: Instant) -> Work {
+        let startup_unconfirmed = self.state.lock().unwrap().scene.startup_unconfirmed;
+        if startup_unconfirmed && !self.runtime.instances().is_empty() {
+            self.state.lock().unwrap().scene.startup_unconfirmed = false;
+        }
         let canonical = match validate(op, args) {
             Ok(args) => args,
             Err(error) => return failed(error),
         };
         let args = &canonical;
+        if let Some(token) = args["cursor"].as_str() {
+            if !self
+                .state
+                .lock()
+                .unwrap()
+                .scene
+                .continuation
+                .as_ref()
+                .is_some_and(|page| page.token == token)
+            {
+                // A typo or another read's cursor names no current source. It
+                // cannot revoke this scene's valid cursor or exact-object IDs.
+                return failed(error(
+                    "stale_cursor",
+                    "Look cursor is unknown or consumed; start a fresh look",
+                ));
+            }
+        }
+        if super::operations::find(op.trim_start_matches("scene."))
+            .is_some_and(|operation| operation.action)
+        {
+            self.state.lock().unwrap().scene.continuation = None;
+        }
         if op == "scene.click"
             && args["modifiers"]
                 .as_array()
@@ -556,8 +715,18 @@ impl<B: Backend + 'static> Coordinator<B> {
             // Reuse the existing launch/readiness path only for stopped apps.
             // Running apps need inventory, not a redundant semantic look before
             // a known selector, key chord, text insertion or default scroll.
-            let prepared = self.scene_look(id, &json!({}), false, false, 0, deadline);
-            if prepared.completed.error.is_some() || self.runtime.instances().is_empty() {
+            let mut prepared = self.scene_look(id, &json!({}), false, false, 0, deadline);
+            if let Some(error) = &prepared.completed.error {
+                // The requested payload has not reached input admission. Keep
+                // preparation evidence on the step, separate from this receipt.
+                prepared.completed.receipt = Some(ActionReceipt {
+                    outcome: ActionOutcome::rejected(Error::NativeFailure {
+                        code: error.code.clone(),
+                        message: error.message.clone(),
+                    }),
+                    provider_outcome: None,
+                    interruption: None,
+                });
                 return prepared;
             }
         }
@@ -690,8 +859,7 @@ impl<B: Backend + 'static> Coordinator<B> {
             if let Some(value) = &mut work.completed.value {
                 let mut result = json!({"state":state});
                 if let Some(element) = value.get("element") {
-                    result["element"] = json!({"role":element["role"],"name":element["name"],
-                        "value":element["value"],"enabled":element["enabled"],"actions":element["actions"]});
+                    result["element"] = public_element(element, None);
                 }
                 *value = result;
             }
@@ -910,7 +1078,7 @@ impl<B: Backend + 'static> Coordinator<B> {
             None
         };
         let mut previous = None;
-        let mut last: Option<Work> = None;
+        let mut last: Option<(Completed, Option<Value>, Option<Value>)> = None;
         loop {
             if let Err(reason) = self.check_execution_wait(id, deadline) {
                 return Work::read_error(reason);
@@ -923,7 +1091,15 @@ impl<B: Backend + 'static> Coordinator<B> {
                     "wait_timeout",
                     "The requested window or element was not observed in time",
                 ));
-                work.completed.value = last.and_then(|work| work.completed.value);
+                if let Some((sample, observed, projected)) = last {
+                    work.completed.value = sample.value;
+                    work.completed.image = sample.image;
+                    // A later title probe may have cleared the scene without
+                    // producing a sample. Keep display and PNG from one read.
+                    let mut state = self.state.lock().unwrap();
+                    state.scene.observed = observed;
+                    state.scene.projected = projected;
+                }
                 return work;
             }
             if delay.is_none() && earliest_sample.is_none_or(|at| Instant::now() >= at) {
@@ -963,7 +1139,12 @@ impl<B: Backend + 'static> Coordinator<B> {
                 }
                 previous = matched.cloned();
                 if snapshot.get("running").is_some() {
-                    last = Some(work);
+                    let mut state = self.state.lock().unwrap();
+                    last = Some((
+                        work.completed,
+                        state.scene.observed.take(),
+                        state.scene.projected.take(),
+                    ));
                 }
             }
             let next = if stable {
@@ -1330,6 +1511,9 @@ impl<B: Backend + 'static> Coordinator<B> {
                     || ["role", "name", "actions", "enabled"]
                         .iter()
                         .any(|key| element[*key] != node["expected"][*key])
+                    || node["context"]
+                        .as_str()
+                        .is_some_and(|previous| element_context(element) != previous)
                 {
                     return Err(error(
                         "target_changed",
@@ -1581,6 +1765,7 @@ impl<B: Backend + 'static> Coordinator<B> {
         // its input. Process/provider/permission failures remain terminal.
         if attempt == 0
             && args.get("target").is_none()
+            && args.get("cursor").is_none()
             && work
                 .completed
                 .error
@@ -1611,6 +1796,31 @@ impl<B: Backend + 'static> Coordinator<B> {
         attempt: u8,
         deadline: Instant,
     ) -> Work {
+        let mut continuation = {
+            let mut state = self.state.lock().unwrap();
+            match args["cursor"].as_str() {
+                Some(token) => {
+                    let Some(page) = state.scene.continuation.take_if(|page| page.token == token)
+                    else {
+                        return failed(error(
+                            "stale_cursor",
+                            "Look cursor is unknown or consumed; start a fresh look",
+                        ));
+                    };
+                    Some(page)
+                }
+                None => {
+                    state.scene.continuation = None;
+                    None
+                }
+            }
+        };
+        let continuing = continuation.is_some();
+        let page_number = continuation.as_ref().map_or(1, |page| page.page_number);
+        let query_target = continuation
+            .as_ref()
+            .and_then(|page| page.target.clone())
+            .or_else(|| args.get("target").cloned());
         let subtree = if let Some(target) = args.get("target") {
             let Some((node, cached)) = self.scene_target(target) else {
                 return failed(error(
@@ -1641,6 +1851,18 @@ impl<B: Backend + 'static> Coordinator<B> {
             let raster = state.scene.raster.take();
             state.scene.observed = None;
             state.scene.projected = None;
+            if continuation.as_ref().is_some_and(|page| {
+                !state.observations.iter().any(|o| {
+                    o.public == page.page["observation_ref"]
+                        && !o.retired
+                        && self.runtime.retains_observation(o.core)
+                })
+            }) {
+                return failed(error(
+                    "stale_cursor",
+                    "The original semantic observation expired; start a fresh look",
+                ));
+            }
             (
                 std::mem::take(&mut state.scene.window_wait_pending),
                 raster,
@@ -1649,8 +1871,14 @@ impl<B: Backend + 'static> Coordinator<B> {
         };
         let mut startup = None;
         if self.runtime.instances().is_empty() && after {
-            let current = json!({"running":false,"windows":[],"elements":[],"semantics":{"complete":true,"reason":"app_stopped"},"coverage":{"complete_within_scope":true}});
             let mut state = self.state.lock().unwrap();
+            if state.scene.startup_unconfirmed {
+                return failed(error(
+                    "launch_unconfirmed",
+                    "No running instance has been identified since the launch request",
+                ));
+            }
+            let current = json!({"running":false,"windows":[],"elements":[],"semantics":{"complete":true,"reason":"app_stopped"},"coverage":{"complete_within_scope":true}});
             let pending_new_window = state.scene.pending_new_window.take();
             state.scene = SceneState {
                 pending_new_window,
@@ -1663,13 +1891,25 @@ impl<B: Backend + 'static> Coordinator<B> {
             return data(current);
         }
         if self.runtime.instances().is_empty() {
-            let work = self.scene_atomic(id, "launch", json!({}), deadline);
-            if work.completed.error.is_some() {
-                return work;
+            if continuing {
+                return failed(error(
+                    "stale_cursor",
+                    "The original app instance is unavailable; start a fresh look",
+                ));
             }
+            let work = self.scene_atomic(id, "launch", json!({}), deadline);
             startup = work.completed.receipt.as_ref().map(wire::receipt);
-            if self.runtime.instances().is_empty() {
-                return work;
+            let missing_instance = self.runtime.instances().is_empty();
+            if let Some(receipt) = &work.completed.receipt {
+                self.record_resolution(id, json!({"kind":"startup","startup":startup}));
+                self.state.lock().unwrap().scene.startup_unconfirmed |=
+                    missing_instance && receipt.outcome.dispatch != DispatchState::NotDispatched;
+            }
+            if work.completed.error.is_some() || missing_instance {
+                return failed(work.completed.error.unwrap_or_else(|| error(
+                    "launch_unconfirmed",
+                    "The launch request was sent, but no running instance was identified. Check apps before further input.",
+                )));
             }
             // A launch establishes a new process incarnation even when this
             // Coordinator survived the previous normal quit.
@@ -1827,6 +2067,9 @@ impl<B: Backend + 'static> Coordinator<B> {
             .into_iter()
             .filter_map(|key| args.get(key).map(|value| (key.to_owned(), value.clone())))
             .collect();
+        if let Some(page) = &continuation {
+            query = page.query.clone();
+        }
         if query.get("scope").and_then(Value::as_str) == Some("window") {
             query.remove("scope");
         }
@@ -1840,6 +2083,7 @@ impl<B: Backend + 'static> Coordinator<B> {
         }
         let mut nodes = Vec::new();
         let mut elements = Vec::new();
+        let mut next_continuation = None;
         let mut semantic_bytes = 0usize;
         let mut semantic = json!({"complete":false,"reason":if capture_options.semantics {
             "no_window"
@@ -1847,9 +2091,19 @@ impl<B: Backend + 'static> Coordinator<B> {
             "skipped"
         }});
         let mut observation = None;
+        if let Some(page) = continuation.take() {
+            let Some(row) = rows.iter().find(|r| r["window_ref"] == page.window) else {
+                return failed(error(
+                    "stale_cursor",
+                    "The original window is unavailable; start a fresh look",
+                ));
+            };
+            active = Some(row.clone());
+            observation = Some(data(page.page));
+        }
         for row in semantic_windows
             .into_iter()
-            .filter(|_| capture_options.semantics)
+            .filter(|_| capture_options.semantics && !continuing)
         {
             if subtree
                 .as_ref()
@@ -1895,7 +2149,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                     if let Some(rows) = page["elements"].as_array() {
                         for row in rows {
                             if !query.is_empty() || useful_element(row) {
-                                candidates.push((row.clone(), page["observation_ref"].clone()));
+                                candidates.push(row.clone());
                             }
                         }
                     }
@@ -1910,7 +2164,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                     let more =
                         self.scene_atomic(id, "observe", json!({"cursor":page["next"]}), deadline);
                     if let Some(e) = more.completed.error {
-                        if !semantic_fallback(&e.code) {
+                        if continuing || subtree.is_some() || !semantic_fallback(&e.code) {
                             return failed(e);
                         }
                         // A failed continuation retires its observation. None
@@ -1921,10 +2175,12 @@ impl<B: Backend + 'static> Coordinator<B> {
                     }
                     page = more.completed.value.unwrap();
                 }
-                candidates.sort_by_key(|(row, _)| element_priority(row));
+                // Core carries the same observation and cumulative element-ref map across its native pages.
+                let observation = &page["observation_ref"];
+                candidates.sort_by_key(element_priority);
                 let mut identities = HashMap::<String, usize>::new();
                 let mut rebinds = HashMap::<String, usize>::new();
-                for (element, _) in &candidates {
+                for element in &candidates {
                     if let Some(identity) = element["identity"].as_str() {
                         *identities.entry(identity.into()).or_default() += 1;
                     }
@@ -1938,22 +2194,47 @@ impl<B: Backend + 'static> Coordinator<B> {
                     state.scene.retained_ids.clear();
                 }
                 let window_ref = row["window_ref"].as_str().unwrap();
-                for (element, observation) in candidates {
-                    if elements.len() >= 80 {
-                        semantic["complete"] = json!(false);
-                        semantic["reason"] = json!("output_budget");
-                        semantic["has_more"] = json!(true);
-                        break;
+                if continuing {
+                    // A credential duplicated across pages cannot renew an earlier
+                    // display ID. The new row can still use its exact native element ref.
+                    let mut ambiguous = std::collections::HashSet::new();
+                    state.scene.retained_nodes.retain(|id, old| {
+                        let duplicate = old["observation_ref"] == *observation
+                            && old["rebind_identity"]
+                                .as_str()
+                                .is_some_and(|key| rebinds.contains_key(key));
+                        if duplicate {
+                            ambiguous.insert(id.clone());
+                        }
+                        !duplicate
+                    });
+                    if !ambiguous.is_empty() {
+                        state
+                            .scene
+                            .retained_ids
+                            .retain(|_, id| !ambiguous.contains(id));
+                        state
+                            .scene
+                            .element_ids
+                            .retain(|_, identity| !ambiguous.contains(&identity.id));
                     }
+                }
+                let mut candidates = candidates.into_iter().peekable();
+                while let Some(element) = candidates.peek() {
+                    let mut entry =
+                        public_element(element, query.get("text").and_then(Value::as_str));
+                    let metadata_incomplete =
+                        entry.get("role_preview").is_some() || entry["actions_incomplete"] == true;
+                    let renewable = !continuing && !metadata_incomplete;
                     let retained = element["rebind_identity"]
                         .as_str()
-                        .filter(|credential| rebinds.get(*credential) == Some(&1));
+                        .filter(|credential| renewable && rebinds.get(*credential) == Some(&1));
                     let retained_key = retained.map(|credential| {
                         format!("{}\0{}\0{}", window_ref, credential, element["role"])
                     });
                     let key = element["identity"]
                         .as_str()
-                        .filter(|identity| identities.get(*identity) == Some(&1))
+                        .filter(|identity| renewable && identities.get(*identity) == Some(&1))
                         .map(|identity| {
                             format!("{}\0{}\0{}", window_ref, identity, element["role"])
                         });
@@ -1980,6 +2261,23 @@ impl<B: Backend + 'static> Coordinator<B> {
                             format!("{}.e{}", window_ids[window_ref], state.scene.next_element);
                         target
                     });
+                    entry["id"] = json!(target);
+                    let entry_bytes = entry.to_string().len();
+                    if entry_bytes > SEMANTIC_OUTPUT_BYTES {
+                        // A fresh page cannot fit this row either. End this traversal explicitly.
+                        semantic["complete"] = json!(false);
+                        semantic["reason"] = json!("element_output_limit");
+                        semantic["has_more"] = json!(false);
+                        break;
+                    }
+                    if elements.len() >= 80
+                        || semantic_bytes.saturating_add(entry_bytes) > SEMANTIC_OUTPUT_BYTES
+                    {
+                        semantic["complete"] = json!(false);
+                        semantic["reason"] = json!("output_budget");
+                        semantic["has_more"] = json!(true);
+                        break;
+                    }
                     if let Some(key) = key.filter(|key| {
                         state.scene.element_ids.len() < MAX_DISPLAY_IDENTITIES
                             || state.scene.element_ids.contains_key(key)
@@ -2003,32 +2301,68 @@ impl<B: Backend + 'static> Coordinator<B> {
                     if let Some(key) = retained_key {
                         state.scene.retained_ids.insert(key, target.clone());
                     }
-                    let mut entry = json!({"id":target,"role":element["role"],"enabled":element["enabled"],"actions":element["actions"]});
-                    if element["focused"] == true {
-                        entry["focused"] = json!(true);
-                    }
-                    let name_truncated = project_text(&mut entry, "name", &element["name"]);
-                    let value_truncated = project_text(&mut entry, "value", &element["value"]);
-                    if name_truncated || value_truncated {
-                        semantic["text_truncated"] = json!(true);
-                        if semantic["complete"] == true {
-                            semantic["complete"] = json!(false);
-                            semantic["reason"] = json!("text_truncated");
+                    for (field, present) in [
+                        ("metadata_incomplete", metadata_incomplete),
+                        (
+                            "text_incomplete",
+                            entry["name_incomplete"] == true || entry["value_incomplete"] == true,
+                        ),
+                        (
+                            "text_truncated",
+                            entry["name_truncated"] == true
+                                || entry["value_truncated"] == true
+                                || entry["context_truncated"] == true,
+                        ),
+                    ] {
+                        if present {
+                            semantic[field] = json!(true);
+                            if semantic["complete"] == true {
+                                semantic["complete"] = json!(false);
+                                semantic["reason"] = json!(field);
+                            }
                         }
                     }
-                    let entry_bytes = entry.to_string().len();
-                    if semantic_bytes.saturating_add(entry_bytes) > 24 * 1024 {
-                        semantic["complete"] = json!(false);
-                        semantic["reason"] = json!("output_budget");
-                        semantic["has_more"] = json!(true);
-                        break;
+                    let mut node = json!({"id":target,"window_ref":row["window_ref"],"observation_ref":observation,"element_ref":element["element_ref"],
+                        "rebind_identity":retained, "expected":element,"query":query});
+                    if entry.get("context").is_some() {
+                        node["context"] = json!(element_context(element));
                     }
-                    nodes.push(json!({"id":target,"window_ref":row["window_ref"],"observation_ref":observation,"element_ref":element["element_ref"],
-                        "rebind_identity":element["rebind_identity"].as_str().filter(|id| rebinds.get(*id) == Some(&1)), "expected":element,"query":query}));
+                    nodes.push(node);
                     semantic_bytes += entry_bytes;
                     elements.push(entry);
+                    candidates.next();
+                }
+                let traversal_complete = page["coverage"]["complete"] == true
+                    && page["next"].is_null()
+                    && semantic["has_more"] != true
+                    && candidates.peek().is_none();
+                if semantic["has_more"] == true {
+                    let token = match reference("page") {
+                        Ok(token) => token,
+                        Err(error) => return Work::read_error(error),
+                    };
+                    page["elements"] = Value::Array(candidates.collect());
+                    semantic["next"] = json!(token);
+                    semantic["page"] = json!(page_number);
+                    next_continuation = Some(SemanticContinuation {
+                        token,
+                        window: window_ref.into(),
+                        query: query.clone(),
+                        target: query_target.clone(),
+                        page_number: page_number + 1,
+                        page,
+                    });
+                }
+                if continuing {
+                    semantic["page"] = json!(page_number);
+                    semantic["traversal_complete"] = json!(traversal_complete);
+                    if semantic["complete"] == true {
+                        semantic["complete"] = json!(false);
+                        semantic["reason"] = json!("page_subset");
+                    }
                 }
             }
+            semantic["window_id"] = json!(window_ids[row["window_ref"].as_str().unwrap()]);
         }
         if query.is_empty()
             && semantic["complete"] == false
@@ -2039,7 +2373,19 @@ impl<B: Backend + 'static> Coordinator<B> {
                         Some("node_unavailable" | "ownership_unproven" | "children_unavailable")
                     )))
         {
-            semantic["hint"] = json!("Inspect a narrower view with look({role:'button'}) or look({text:'...'}); use returned target IDs.");
+            semantic["hint"] = if semantic.get("next").is_some() {
+                json!("Use look({cursor:semantics.next}) for the next page, or narrow look by role/text.")
+            } else {
+                json!("Inspect a narrower view with look({role:'button'}) or look({text:'...'}); use returned target IDs.")
+            };
+        } else if semantic["complete"] == false
+            && semantic.get("next").is_none()
+            && matches!(
+                semantic["reason"].as_str(),
+                Some("element_limit" | "node_limit" | "visit_limit" | "text_limit")
+            )
+        {
+            semantic["hint"] = json!("The provider has no continuation for this read. Narrow look by role/text or inspect a capture.");
         }
         if subtree.is_some() && active.is_none() {
             return failed(error(
@@ -2049,10 +2395,10 @@ impl<B: Backend + 'static> Coordinator<B> {
         }
         let semantic_empty =
             elements.is_empty() && (query.is_empty() || semantic["complete"] != true);
-        if !query.is_empty() || subtree.is_some() {
+        if !query.is_empty() || query_target.is_some() {
             let mut public_query = query;
-            if let Some(target) = args.get("target") {
-                public_query.insert("target".into(), target.clone());
+            if let Some(target) = query_target {
+                public_query.insert("target".into(), target);
             }
             semantic["query"] = Value::Object(public_query);
         }
@@ -2072,8 +2418,30 @@ impl<B: Backend + 'static> Coordinator<B> {
         let pixel_mode = pending.is_none()
             && (explicit_pixels
                 || visual_followup
-                || (subtree.is_none() && !visible.is_empty() && semantic_empty));
-        let windows:Vec<_>=rows.iter().take(32).map(|r|json!({"id":window_ids[r["window_ref"].as_str().unwrap()],"title":r["title"].as_str().map(|s|s.chars().take(80).collect::<String>()),"title_truncated":r["title"].as_str().is_some_and(|s|s.chars().count()>80),"visible":r["visible"],"bounds":r["scene"]["bounds"]})).collect();
+                || (!continuing
+                    && subtree.is_none()
+                    && !visible.is_empty()
+                    && semantic_empty
+                    && semantic.get("next").is_none()));
+        // Keep the semantic source identifiable even below many decorations.
+        let extra_source = active.as_ref().filter(|source| {
+            !rows
+                .iter()
+                .take(32)
+                .any(|r| r["window_ref"] == source["window_ref"])
+        });
+        let windows: Vec<_> = rows
+            .iter()
+            .take(32 - usize::from(extra_source.is_some()))
+            .chain(extra_source)
+            .map(|row| {
+                let title = row["title"].as_str();
+                json!({"id":window_ids[row["window_ref"].as_str().unwrap()],
+                    "title":title.map(|s| s.chars().take(80).collect::<String>()),
+                    "title_truncated":title.is_some_and(|s| s.chars().nth(80).is_some()),
+                    "visible":row["visible"],"bounds":row["scene"]["bounds"]})
+            })
+            .collect();
         let mut coverage = inventory["coverage"].clone();
         // Keep optional native read gaps visible without exposing the full
         // diagnostic ledger or replacing independently proven window coverage.
@@ -2088,7 +2456,6 @@ impl<B: Backend + 'static> Coordinator<B> {
         }
         coverage["windows_returned"] = json!(windows.len());
         coverage["windows_truncated"] = json!(rows.len() > windows.len());
-        let current = json!({"running":true,"windows":windows,"elements":elements,"semantics":semantic,"coverage":coverage});
         let mut image = None;
         let mut image_info = None;
         if pixel_mode && !visible.is_empty() {
@@ -2154,6 +2521,9 @@ impl<B: Backend + 'static> Coordinator<B> {
                 Ok((raster, png, options, changed)) => {
                     let mut info = json!({"width":raster.width,"height":raster.height,
                         "bounds":raster.area,"coordinate_space":"image_pixels"});
+                    if raster.masked {
+                        info["masked"] = json!(true);
+                    }
                     if let Some([x, y, width, height]) = options.region {
                         info["region"] = json!({"x":x,"y":y,"width":width,"height":height});
                         info["canvas_bounds"] = json!(raster.bounds);
@@ -2219,10 +2589,28 @@ impl<B: Backend + 'static> Coordinator<B> {
             state.scene.pixels = false;
         }
         let mut state = self.state.lock().unwrap();
+        if let Some(next) = next_continuation {
+            if state.observations.iter().any(|o| {
+                o.public == next.page["observation_ref"]
+                    && !o.retired
+                    && self.runtime.retains_observation(o.core)
+            }) {
+                state.scene.continuation = Some(next);
+            } else {
+                semantic.as_object_mut().unwrap().remove("next");
+                semantic["hint"] =
+                    json!("The original semantic observation expired. Start a fresh look.");
+            }
+        }
+        let current = json!({"running":true,"windows":windows,"elements":elements,"semantics":semantic,"coverage":coverage});
         let reset = state.scene.baseline.is_none()
             || args["full"] == true
+            || continuing
             || state.scene.baseline.as_ref().is_some_and(|previous| {
-                previous["semantics"]["query"] != current["semantics"]["query"]
+                previous["semantics"]["page"]
+                    .as_u64()
+                    .is_some_and(|n| n > 1)
+                    || previous["semantics"]["query"] != current["semantics"]["query"]
                     || (previous["semantics"]["reason"] == "skipped")
                         != (current["semantics"]["reason"] == "skipped")
             });
@@ -2441,6 +2829,11 @@ impl<B: Backend + 'static> Coordinator<B> {
         let publication = std::mem::replace(&mut work.publication, Publication::None);
         apply_publication(&mut self.state.lock().unwrap(), publication);
         let png = work.completed.image.clone();
+        let masked = work
+            .completed
+            .value
+            .as_ref()
+            .is_some_and(|v| v["image"]["masked"] == true);
         let frame = work.completed.value.as_ref().and_then(|value| {
             crate::image_wire::foreground_frame(&value["image"]["foreground"]).ok()
         });
@@ -2448,6 +2841,7 @@ impl<B: Backend + 'static> Coordinator<B> {
         let frame = frame.ok_or_else(|| json!({"code":"invalid_image_binding"}))?;
         let bounds = frame.bounds.map(f64::from);
         Ok(Raster {
+            masked,
             bounds,
             area: frame.source.map(f64::from),
             width: frame.size[0],
@@ -2705,6 +3099,7 @@ impl Raster {
             height: 0,
             layers,
             foreground_frame: None,
+            masked: false,
             foreground_png: None,
         };
         raster.set_image(None, MAX_IMAGE_DIMENSION);

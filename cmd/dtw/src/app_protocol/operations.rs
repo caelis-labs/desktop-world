@@ -45,7 +45,7 @@ pub(super) const ALL: &[Operation] = &[
     Operation {
         name: "look",
         action: false,
-        schema: || json!({"properties":{"full":{"type":"boolean"},"role":{"type":"string","minLength":1,"maxLength":64},"text":{"type":"string","minLength":1,"maxLength":256},"scope":{"enum":["window","menu"]},"target":{"type":"string","minLength":1}},"not":{"required":["target","scope"]}}),
+        schema: || json!({"properties":{"full":{"type":"boolean"},"role":{"type":"string","minLength":1,"maxLength":64},"text":{"type":"string","minLength":1,"maxLength":256},"scope":{"enum":["window","menu"]},"target":{"type":"string","minLength":1},"cursor":{"type":"string","minLength":1,"maxLength":128}},"not":{"required":["target","scope"]},"if":{"required":["cursor"]},"then":{"maxProperties":1}}),
         required: &[],
     },
     Operation {
@@ -350,6 +350,18 @@ pub(super) fn validate(op: &str, args: &Value) -> Result<Value, wire::WireError>
         }
     }
     if op == "look" {
+        if let Some(cursor) = args.get("cursor") {
+            if object.len() != 1
+                || cursor
+                    .as_str()
+                    .is_none_or(|s| s.is_empty() || s.len() > 128)
+            {
+                return Err(error(
+                    "invalid_arguments",
+                    "Use look({cursor}) alone with the previous view's semantics.next",
+                ));
+            }
+        }
         if args
             .get("target")
             .is_some_and(|target| target.as_str().is_none_or(str::is_empty))

@@ -368,6 +368,11 @@ impl<B: Backend + 'static> Coordinator<B> {
                                 "value":matches[0]["value"],"label":matches[0]["label"],
                                 "enabled":matches[0]["enabled"],"actions":matches[0]["actions"],
                                 "can_press":matches[0]["can_press"]}});
+                        for flag in ["name_incomplete", "value_truncated", "focused"] {
+                            if matches[0][flag] == true {
+                                value["element"][flag] = json!(true);
+                            }
+                        }
                         if let Some(condition) = condition {
                             value["state"] = json!(condition.as_str());
                         }

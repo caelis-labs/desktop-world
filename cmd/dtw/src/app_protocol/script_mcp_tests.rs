@@ -7,6 +7,48 @@ fn script_server() -> (Arc<Server<Catalog>>, Catalog) {
 }
 
 #[tokio::test]
+async fn sdk_apps_pages_share_the_original_listing_until_a_new_search() {
+    let (server, catalog) = script_server();
+    let mut client = Client::new(server).await;
+    catalog.entries.lock().unwrap().push(Application {
+        app_id: "org.example.Second".into(),
+        app: AppInstance {
+            pid: 721,
+            generation: 20,
+            ..application()
+        },
+        name: "Second".into(),
+    });
+    let first = decoded(
+        &client
+            .tool("apps", json!({"state":"running","limit":1}))
+            .await,
+    );
+    assert_eq!(first["next"], 1);
+    assert!(first["snapshot"].is_string());
+    catalog.entries.lock().unwrap().remove(0);
+    for mut args in [json!({}), json!({"snapshot":first["snapshot"]})] {
+        args["state"] = json!("running");
+        args["offset"] = first["next"].clone();
+        let page = decoded(&client.tool("apps", args).await);
+        assert_eq!(page["apps"][0]["app"], "org.example.Second");
+        assert_eq!(page["next"], Value::Null);
+    }
+    let fresh = decoded(&client.tool("apps", json!({"state":"running"})).await);
+    assert_eq!(fresh["apps"].as_array().unwrap().len(), 1);
+    let stale = decoded(
+        &client
+            .tool(
+                "apps",
+                json!({"state":"running","offset":1,"snapshot":first["snapshot"]}),
+            )
+            .await,
+    );
+    assert_eq!(stale["error"]["code"], "stale_snapshot");
+    client.close().await;
+}
+
+#[tokio::test]
 async fn sdk_public_tools_are_enforced_before_provider_connection() {
     let (server, catalog) = script_server();
     let mut client = Client::new(server).await;
@@ -422,6 +464,12 @@ async fn sdk_exec_failure_cannot_borrow_a_receipt_from_a_caught_error() {
     assert!(failed["failure"].get("dispatch").is_none());
     assert!(failed["failure"].get("diagnostics").is_none());
     assert_eq!(failed["effects"]["dispatch"]["unknown"], 1);
+    assert_eq!(
+        failed["effects"]["issues"],
+        json!([{
+            "call":2,"operation":"scene.click","dispatch":"unknown","code":"target_changed"
+        }])
+    );
 
     let invalid = decoded(&script_call(&mut client, "click", json!({"target":123})).await);
     assert_eq!(invalid["failure"]["call"], 1, "{invalid}");

@@ -139,7 +139,7 @@ pub(super) fn script(memory_bytes: usize, stack_bytes: usize) -> Value {
             "elements":{"type":"array","items":object(json!({
                 "element_ref":reference,"label":{"type":"string","description":"Display summary; may include a semantic role prefix. Use name for the native accessible name."},"can_press":{"type":"boolean"},
                 "role":{"type":"string"},"name":{"type":["string","null"],"description":"Bounded native name excerpt, or null when unavailable."},"value":{"type":["string","null"],"description":"Bounded native value excerpt, or null when unavailable; not a complete document read."},
-                "name_incomplete":{"type":"boolean"},"value_truncated":{"type":"boolean"},
+                "name_incomplete":{"type":"boolean"},"value_truncated":{"type":"boolean"},"focused":{"type":"boolean"},
                 "enabled":{"type":["boolean","null"]},"actions":{"type":"array","items":{"type":"string"}}
             }), &["element_ref","label","can_press","role","name","value","enabled","actions"])}
         }),

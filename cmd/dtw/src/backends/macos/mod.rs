@@ -1315,6 +1315,7 @@ impl Backend for NativeBackend {
                 width,
                 height,
                 png,
+                masked: false,
                 foreground: None,
             }),
             discovery: None,
@@ -1683,6 +1684,19 @@ fn lifecycle_reply(reply: &Value, expected: &str) -> ActionOutcome {
     action_reply(reply)
 }
 fn confirmed_action_reply(reply: &Value, expected: &[&str]) -> ActionOutcome {
+    if reply["evidence"] == "mismatch"
+        && expected.contains(&"element_value_set")
+        && reply["error"] == "value_mismatch"
+        && reply["dispatch"] == "dispatched"
+    {
+        let mut dispatch = reply.clone();
+        dispatch["evidence"] = json!("unverified");
+        let mut outcome = action_reply(&dispatch);
+        if outcome.dispatch == DispatchState::Dispatched {
+            outcome.evidence = crate::backends::value_mismatch_evidence();
+        }
+        return outcome;
+    }
     if reply["evidence"] != "confirmed" {
         return action_reply(reply);
     }
@@ -3675,6 +3689,23 @@ fn parse_window_rows(
         })
         .collect()
 }
+#[test]
+fn setter_mismatch_and_selection_read_error_preserve_known_dispatch() {
+    let reply = json!({"dispatch":"dispatched","evidence":"mismatch","error":"value_mismatch"});
+    let setter = confirmed_action_reply(&reply, &["element_value_set"]);
+    assert_eq!(setter.dispatch, DispatchState::Dispatched);
+    assert_eq!(setter.evidence, crate::backends::value_mismatch_evidence());
+    assert_eq!(
+        confirmed_action_reply(&reply, &["element_selected"]).dispatch,
+        DispatchState::Unknown
+    );
+    let reply =
+        json!({"dispatch":"dispatched","evidence":"unverified","error":"selection_unconfirmed"});
+    let click = confirmed_action_reply(&reply, &["element_selected"]);
+    assert_eq!(click.dispatch, DispatchState::Dispatched);
+    assert_eq!(click.evidence, EffectEvidence::Unverified);
+}
+
 #[test]
 fn confirmed_actions_keep_delivery_and_reject_unrelated_postconditions() {
     for expected in [

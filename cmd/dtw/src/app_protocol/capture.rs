@@ -49,10 +49,13 @@ impl<B: Backend + 'static> Coordinator<B> {
             deadline,
         );
         let ready = focus.completed.receipt.as_ref().is_some_and(|receipt| {
-            receipt.outcome.dispatch == DispatchState::Dispatched
-                && receipt.outcome.error.is_none()
+            let ready = match receipt.outcome.dispatch {
+                DispatchState::Dispatched => !matches!(receipt.outcome.evidence, EffectEvidence::Mismatch { .. }),
+                DispatchState::NotDispatched => matches!(&receipt.outcome.evidence, EffectEvidence::Confirmed(condition) if condition == "window_focused"),
+                DispatchState::Unknown => false,
+            };
+            ready && receipt.outcome.error.is_none()
                 && receipt.interruption.is_none()
-                && !matches!(receipt.outcome.evidence, EffectEvidence::Mismatch { .. })
         });
         progress["focus_preparation"]["receipt"] = focus
             .completed

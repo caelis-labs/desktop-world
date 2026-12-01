@@ -31,3 +31,10 @@ fn spawn_current_worker(args: &[&str]) -> Result<process::Worker, process::Trans
         process::Worker::spawn_cooperative(&path, args)
     }
 }
+
+pub(crate) fn value_mismatch_evidence() -> crate::computer::EffectEvidence {
+    crate::computer::EffectEvidence::Mismatch {
+        expected: "element_value_set".into(),
+        observed: "element_value_differs".into(),
+    }
+}
