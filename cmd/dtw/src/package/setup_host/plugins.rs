@@ -1,4 +1,6 @@
-use super::{action, cli::HostCli, home, shell_path, variable_set, verify, Mode};
+use super::{
+    action, cli::HostCli, home, host_action, shell_path, variable_set, verify, verify_live, Mode,
+};
 use crate::package::files;
 use serde_json::Value;
 use std::{
@@ -285,12 +287,14 @@ fn agy_scope_clear(home: &Path) -> bool {
         && workspace_clear(home, &[&[".agents", "plugins"], &[".gemini"]])
 }
 
-pub(super) fn register_grok(package: &Path, install: &Value, mode: Mode) -> Value {
+pub(super) fn register_grok(
+    package: &Path,
+    install: &Value,
+    previous: Option<&Value>,
+    mode: Mode,
+) -> Value {
     let Some(home) = default_home(&["GROK_HOME", "GROK_CONFIG", "GROK_CONFIG_PATH"]) else {
-        return grok_action(
-            package,
-            "Check the Desktop World copy in the intended Grok profile first.",
-        );
+        return grok_review("Check the Desktop World copy in the intended Grok profile first.");
     };
     if !workspace_clear(&home, &[&[".grok"], &[".claude"], &[".mcp.json"]])
         || owned_dirs(&home, &[".grok", "installed-plugins"], false).is_err()
@@ -298,36 +302,44 @@ pub(super) fn register_grok(package: &Path, install: &Value, mode: Mode) -> Valu
             .iter()
             .any(|file| !regular_or_missing(&home.join(file)))
     {
-        return grok_action(
-            package,
+        return grok_review(
             "Check the Desktop World copy in the intended Grok project or profile first.",
         );
     }
     let Some(cli) = HostCli::find("grok") else {
-        return grok_action(
-            package,
+        return host_action(
+            "grok_cli_unavailable",
+            "check_host_access",
             "Use the installed Grok Build CLI for the intended profile.",
         );
     };
-    grok(package, install, mode, &home, &|args| cli.run(args))
+    grok(package, install, previous, mode, &home, &|args| {
+        cli.run(args)
+    })
 }
 
-fn grok(package: &Path, install: &Value, mode: Mode, home: &Path, run: RunCli<'_>) -> Value {
-    let fallback = |reason| grok_action(package, reason);
+fn grok(
+    package: &Path,
+    install: &Value,
+    previous: Option<&Value>,
+    mode: Mode,
+    home: &Path,
+    run: RunCli<'_>,
+) -> Value {
     let Some(rows) = run(&["plugin", "list", "--json"])
         .as_deref()
         .and_then(plugin_list)
     else {
-        return fallback("Run `grok plugin list --json` to identify the existing Desktop World copy before changing it.");
+        return host_action("grok_inventory_unavailable", "check_host_access", "Check Grok CLI access and obtain a successful plugin inventory before changing the Desktop World slot.");
     };
     let row = match single_plugin(&rows) {
         Some(Some(row)) => row,
-        Some(None) if mode == Mode::Current => return fallback("The current Desktop World registration is absent from the default plugin inventory. Restore it only after checking the intended profile."),
-        Some(None) => return fallback("Desktop World is absent from the default plugin inventory."),
-        None => return fallback("Resolve duplicate Desktop World registrations in the intended Grok profile before changing the plugin."),
+        Some(None) if mode == Mode::Current => return grok_review("The current Desktop World registration is absent. Check the intended profile before restoring it."),
+        Some(None) => return grok_install_action(package),
+        None => return grok_review("Resolve duplicate Desktop World registrations in the intended Grok profile before changing the plugin."),
     };
     let inspect_copy = || {
-        fallback("Inspect `grok plugin details desktop-world` and `grok inspect --json`. Resolve the existing Desktop World copy in the intended profile before reinstalling.")
+        grok_review("Inspect `grok plugin details desktop-world` in the intended profile. Resolve the source, copied package and plugin state before reinstalling.")
     };
     let Some(key) = row["repo_key"].as_str().filter(|key| {
         !key.is_empty()
@@ -339,45 +351,76 @@ fn grok(package: &Path, install: &Value, mode: Mode, home: &Path, run: RunCli<'_
         return inspect_copy();
     };
     let copy = home.join(".grok/installed-plugins").join(key);
+    if let Some(binary) = grok_installed_binary(row, &copy, package, install) {
+        if !grok_discover_copy(run, &copy, binary.0, &binary.1) {
+            return inspect_copy();
+        }
+        let mut result = verify_live(&live_check(
+            "Start a new Grok Build session in the intended workspace.",
+            binary.0,
+            &copy.join(&binary.1),
+        ));
+        result["copy_path"] = serde_json::json!(copy);
+        return result;
+    }
+    if mode != Mode::Current {
+        if let Some((prior, source)) = previous.and_then(|recipe| {
+            let source = super::package_path(recipe).ok()?;
+            Some((grok_installed_binary(row, &copy, source, recipe)?, source))
+        }) {
+            if grok_discover_copy(run, &copy, prior.0, &prior.1) {
+                let new = shell_path(package);
+                let mut result = host_action("grok_verified_previous", "replace_trusted_plugin", &format!(
+                    "The single installed Desktop World copy matches the previous managed package. Validate the destination with `grok plugin validate {new}`. After the user approves trusting it, finish active DTW work, run `grok plugin uninstall desktop-world --keep-data`, then `grok plugin install {new} --trust`. If the slot changed or either command has an uncertain outcome, inspect the inventory before another mutation. Run setup resume once to check the installed copy."
+                ));
+                result["previous_copy_path"] = serde_json::json!(copy);
+                result["previous_source"] = serde_json::json!(source);
+                return result;
+            }
+        }
+    }
+    inspect_copy()
+}
+
+fn grok_installed_binary(
+    row: &Value,
+    copy: &Path,
+    package: &Path,
+    install: &Value,
+) -> Option<(&'static str, String)> {
     let canonical_source = fs::canonicalize(package).ok();
     if row["status"] != "installed"
         || row["version"] != install["version"]
-        || !field_path(row, "path", &copy)
+        || !field_path(row, "path", copy)
         || !(field_path(row, "source", package)
             || canonical_source
                 .as_ref()
                 .is_some_and(|path| field_path(row, "source", path)))
-        || !same_copy(&copy, install)
+        || !same_copy(copy, install)
     {
-        return inspect_copy();
+        return None;
     }
-    let Some((source, service)) = package_identity(package, install, ".claude-plugin/plugin.json")
-    else {
-        return inspect_copy();
-    };
-    let Some(binary) = source.build["binary"]["path"].as_str() else {
-        return inspect_copy();
-    };
-    if !run(&["inspect", "--json"])
+    let (source, service) = package_identity(package, install, ".claude-plugin/plugin.json")?;
+    Some((service, source.build["binary"]["path"].as_str()?.to_owned()))
+}
+
+fn grok_discover_copy(run: RunCli<'_>, copy: &Path, service: &str, binary: &str) -> bool {
+    run(&["inspect", "--json"])
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .is_some_and(|inspect| grok_discovery(&inspect, &copy, service, binary))
-    {
-        return inspect_copy();
-    }
-    verify(&live_check(
-        "Start a new Grok Build session in the intended workspace.",
-        service,
-        &copy.join(binary),
-    ))
+        .is_some_and(|inspect| grok_discovery(&inspect, copy, service, binary))
 }
 
 fn live_check(fresh: &str, service: &str, binary: &Path) -> String {
     format!("{fresh} Load the bundled {service} Skill, confirm the host launched {}, and use live apps and exec to observe and capture an authorized test window.", binary.display())
 }
 
-fn grok_action(package: &Path, reason: &str) -> Value {
+fn grok_install_action(package: &Path) -> Value {
     let path = shell_path(package);
-    action(&format!("{reason} When the intended profile has an empty slot, run `grok plugin validate {path}`. If you approve trusting this package, run `grok plugin install {path} --trust`, then rerun setup to check the installed copy and discovered Skill and MCP."))
+    host_action("grok_trust_required", "install_trusted_plugin", &format!("The Desktop World slot is empty. Run `grok plugin validate {path}`. After the user approves trusting this package, run `grok plugin install {path} --trust` once, then run setup resume to check the installed copy and discovered Skill and MCP."))
+}
+
+fn grok_review(next: &str) -> Value {
+    host_action("grok_registration_conflict", "review_registration", next)
 }
 
 fn grok_discovery(inspect: &Value, copy: &Path, service: &str, binary: &str) -> bool {
@@ -1458,11 +1501,12 @@ mod tests {
     #[test]
     fn grok_clean_install_stops_at_the_trust_decision() {
         let f = Fixture::new(2);
-        let result = grok(&f.package, &f.install, Mode::New, &f.home, &|args| {
+        let result = grok(&f.package, &f.install, None, Mode::New, &f.home, &|args| {
             assert_eq!(args, ["plugin", "list", "--json"]);
             output(json!([]))
         });
         assert_eq!(result["state"], "host_action_required");
+        assert_eq!(result["next_action"], "install_trusted_plugin");
         assert!(result["next"].as_str().unwrap().contains(&format!(
             "grok plugin install {} --trust",
             shell_path(&f.package)
@@ -1486,6 +1530,7 @@ mod tests {
             grok(
                 &f.package,
                 &f.install,
+                None,
                 Mode::Current,
                 &f.home,
                 &|args| match args {
@@ -1495,14 +1540,40 @@ mod tests {
                 },
             )
         };
-        assert_eq!(result(&list, &inspect)["state"], "verify");
+        assert_eq!(result(&list, &inspect)["registration"], Value::Null);
+        assert_eq!(result(&list, &inspect)["copy_path"], json!(copy));
+        let (new, new_recipe) = f.add_package("new", 2, "0.6.1");
+        let upgrade = |inventory: &Value| {
+            grok(
+                &new,
+                &new_recipe,
+                Some(&f.install),
+                Mode::New,
+                &f.home,
+                &|args| match args {
+                    ["plugin", "list", "--json"] => output(inventory.clone()),
+                    ["inspect", "--json"] => output(inspect.clone()),
+                    _ => panic!("setup must leave Grok mutations to its plugin manager"),
+                },
+            )
+        };
+        let prior = upgrade(&list);
+        assert_eq!(prior["next_action"], "replace_trusted_plugin");
+        assert_eq!(prior["previous_source"], json!(f.package));
+        assert_eq!(prior["previous_copy_path"], json!(copy));
         let mut foreign = list.clone();
         foreign[0]["source"] = json!(f.root.join("another-managed-package"));
         assert_eq!(result(&foreign, &inspect)["state"], "host_action_required");
+        assert_eq!(upgrade(&foreign)["next_action"], "review_registration");
+        assert_eq!(
+            upgrade(&json!([list[0], list[0]]))["next_action"],
+            "review_registration"
+        );
         let mut blocked = inspect.clone();
         blocked["mcpServers"] = json!([]);
         assert_eq!(result(&list, &blocked)["state"], "host_action_required");
         fs::write(copy.join("bin/dtw"), "different binary").unwrap();
         assert_eq!(result(&list, &inspect)["state"], "host_action_required");
+        assert_eq!(upgrade(&list)["next_action"], "review_registration");
     }
 }

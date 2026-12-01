@@ -1,7 +1,9 @@
 //! Native host registration for an already verified immutable setup package.
 pub(super) mod backup;
 mod cli;
-mod dsh;
+#[cfg(unix)]
+mod config;
+pub(super) mod dsh;
 mod opencode;
 mod pi;
 mod plugins;
@@ -19,7 +21,7 @@ enum Mode {
 pub(super) fn register(
     host: &str,
     install: &Value,
-    previous: Option<&Value>,
+    previous: &[Value],
     mode: &str,
 ) -> Result<Value, String> {
     let mode = match mode {
@@ -31,19 +33,43 @@ pub(super) fn register(
     let package = package_path(install)?;
     let result = match host {
         "dsh-desktop" => dsh::register(install, previous, mode),
-        "caelis" => cli::register_caelis(package, install, previous, mode),
+        "caelis" => cli::register_caelis(package, install, previous.first(), mode),
         "pi" => pi::register(
             package,
-            previous.and_then(|recipe| package_path(recipe).ok()),
+            previous
+                .first()
+                .and_then(|recipe| package_path(recipe).ok()),
             mode,
         ),
-        "opencode" => opencode::register(package, install, previous, mode),
-        "agy-app" => plugins::register_agy_app(package, install, previous, mode),
-        "agy-cli" => plugins::register_agy_cli(package, install, previous, mode),
-        "grok-build" => plugins::register_grok(package, install, mode),
+        "opencode" => opencode::register(package, install, previous.first(), mode),
+        "agy-app" => plugins::register_agy_app(package, install, previous.first(), mode),
+        "agy-cli" => plugins::register_agy_cli(package, install, previous.first(), mode),
+        "grok-build" => plugins::register_grok(package, install, previous.first(), mode),
         _ => return Err("Unknown native setup host".into()),
     };
     Ok(result)
+}
+
+pub(super) enum ConfigLock {
+    Directory {
+        _lock: std::fs::File,
+    },
+    #[cfg(unix)]
+    Pi {
+        _lock: pi::SettingsLock,
+    },
+}
+
+pub(super) fn check_config(host: &str, registered: &Value, install: &Value) -> Option<ConfigLock> {
+    match host {
+        "dsh-desktop" => dsh::check_registration(registered, install)
+            .map(|_lock| ConfigLock::Directory { _lock }),
+        "opencode" => opencode::check_registration(registered, install)
+            .map(|_lock| ConfigLock::Directory { _lock }),
+        #[cfg(unix)]
+        "pi" => pi::check_registration(registered, install).map(|_lock| ConfigLock::Pi { _lock }),
+        _ => None,
+    }
 }
 
 fn package_path(install: &Value) -> Result<&Path, String> {
@@ -84,4 +110,12 @@ fn action(next: &str) -> Value {
 
 fn verify(next: &str) -> Value {
     json!({"state":"verify","next":next})
+}
+
+fn host_action(reason_code: &str, next_action: &str, next: &str) -> Value {
+    json!({"state":"host_action_required","reason_code":reason_code,"next_action":next_action,"next":next})
+}
+
+fn verify_live(next: &str) -> Value {
+    json!({"state":"verify","next_action":"verify_live","next":next})
 }

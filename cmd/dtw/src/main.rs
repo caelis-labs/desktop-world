@@ -55,11 +55,19 @@ fn run(args: &[String]) -> Result<(), WireError> {
 fn main() -> ExitCode {
     #[cfg(unix)]
     desktop_world::backends::record_launch_path();
-    // Setup capability discovery must work without opening the store.
-    let setup_help = std::env::args_os().nth(1).is_some_and(|arg| arg == "setup")
-        && desktop_world::package::setup_wants_help(&std::env::args().skip(2).collect::<Vec<_>>());
+    // Bootstrap capability discovery and version reporting only read compiled metadata.
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    let metadata_only = match first.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--help" | "-h" | "--version" | "-V") => args.next().is_none(),
+        Some("setup") => args
+            .map(|arg| arg.into_string().ok())
+            .collect::<Option<Vec<_>>>()
+            .is_some_and(|args| desktop_world::package::setup_wants_help(&args)),
+        _ => false,
+    };
     // Runtime and worker processes independently protect their own packages.
-    let _package_lease = match if setup_help {
+    let _package_lease = match if metadata_only {
         Ok(None)
     } else {
         desktop_world::package::runtime_lease()

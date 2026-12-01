@@ -26,36 +26,49 @@ MCP server lifecycle. Do not modify an immutable managed package.
 
 ## Install and load the native Package
 
-```sh
-pi install "/absolute/managed/package"
-pi list
-```
+For Pi 1.5.2 in the supported personal scope, setup calls
+`pi install "<install.package_path>"` on a first install and checks the
+resulting registration. On macOS/Linux, setup can upgrade a single matching
+managed entry by replacing its path under Pi's settings lock. It backs up
+the original file and preserves unrelated settings and package entries.
 
 Pi stores packages in `~/.pi/agent/settings.json` (often as a path relative to
 that directory). Preserve all existing packages, model, provider, and
 authentication settings. Do not add a separate manual MCP entry, copy/link the
 Skill into another discovery directory, or install an extra MCP bridge.
 
-Use `/reload` in Pi to load updated extensions and Skills, then start a fresh
-session when needed. Inspect session state via `/mcp` and verify live `apps`
-and `exec` tools, matching `dtw` Skill, and running executable path.
+Follow the receipt. Use one `/reload` in the intended Pi session or start a
+new session when registration changed. If the intended session already loads
+the selected package, go directly to verification. Check live `apps` and
+`exec` tools, the matching `dtw` Skill, and the running executable path.
 
-Note: `pi mcp list` does not load extensions; an empty listing there does not
-mean the Package integration failed, and `pi list` alone only shows
-registration, not a live MCP connection or GUI readiness.
+Use `pi list` for uncertain registration and in-session `/mcp` for
+connection diagnosis. `pi mcp list` does not load extensions.
 
 Complete the [first-execution check](../install.md#check-the-installation),
 including read-only observation and a screenshot of an authorized test window,
 and grant macOS Accessibility and Screen Recording permissions if prompted.
 Then [confirm the setup receipt](../install.md#use-the-setup-receipt).
+Confirmation rechecks a settings file recorded by setup.
+
+## Permissions
+
+Prepare may need authorization to run Pi and access
+`~/.pi/agent/settings.json`, its lock and the managed DTW store. Keep any
+project trust decision in Pi's normal approval flow. Final confirmation needs
+DTW store access. macOS Accessibility and Screen Recording apply to the
+launching host.
 
 ## Upgrade or remove
 
-Finish active DTW operations, verify the replacement package in `pi list`, remove
-the previous DTW entry (`pi remove "<previous_package_path>"`) and install the
-new one (`pi install "/absolute/managed/new-package"`), retaining unrelated
-packages. Use `/reload`, verify live tools, matching Skill, and GUI check in a
-fresh session, then confirm the setup receipt.
+Finish active DTW operations and prepare the same profile. If setup requests a
+manual replacement, identify the previous local DTW package by its path and
+use Pi's package manager in that scope. Pi identifies local packages by path,
+so installing the new path while the old entry remains creates two
+registrations. Keep the prior verified source available until the replacement
+loads. If a command's outcome is unclear, check registration before retrying.
+Reload only after the intended scope has exactly one DTW package, then verify
+and confirm the saved receipt.
 
 For removal, run `pi remove "<package_path>"` and `/reload` to stop the
 extension-owned MCP process. Then

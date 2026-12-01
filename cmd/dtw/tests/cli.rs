@@ -34,6 +34,36 @@ fn version_is_available_without_worker_or_bundle() {
 
 #[cfg(unix)]
 #[test]
+fn metadata_probes_do_not_open_an_unavailable_managed_store() {
+    use std::fs;
+
+    let store =
+        std::env::temp_dir().join(format!("dtw-unavailable-store-{}", uuid::Uuid::new_v4()));
+    let package = store.join("packages").join("a".repeat(64));
+    let bin = package.join("payload/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(package.join("PACKAGE.json"), "{}").unwrap();
+    fs::write(store.join("STORE.json"), "{}").unwrap();
+    let managed = bin.join("dtw");
+    assert!(Command::new("/bin/cp")
+        .args(["-p", env!("CARGO_BIN_EXE_dtw")])
+        .arg(&managed)
+        .status()
+        .unwrap()
+        .success());
+    for args in [&["--version"][..], &["--help"], &["setup", "--help"]] {
+        let output = Command::new(&managed).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+    let output = Command::new(&managed).arg("mcp").output().unwrap();
+    fs::remove_dir_all(store).unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "package_unavailable");
+}
+
+#[cfg(unix)]
+#[test]
 fn untagged_worker_roles_are_rejected_before_dispatch() {
     let parent = std::process::id().to_string();
     for args in [

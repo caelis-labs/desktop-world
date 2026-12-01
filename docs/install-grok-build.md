@@ -10,29 +10,24 @@ Grok Build (**1.0.77**) installs DTW through its plugin layout
 (`.claude-plugin/plugin.json`, `.mcp.json`, and bundled `skills/dtw`), exposing
 plugin ID `desktop-world`, MCP server `dtw`, and Skill `dtw`:
 
-```sh
-grok plugin validate "/absolute/managed/package"
-grok plugin install "/absolute/managed/package" --trust
-grok plugin list --json
-grok plugin details desktop-world
-grok inspect --json
-grok mcp doctor dtw --json
-```
+When the receipt asks to install into the empty slot, run
+`grok plugin validate "<install.package_path>"`. After the user approves
+trusting this package, run `grok plugin install "<install.package_path>" --trust`
+once. Run `setup resume` once to verify the copied bytes and the discovered Skill
+and MCP entries. Its `registration.copy_path` identifies the copy under
+`~/.grok/installed-plugins/<key>`. A `verify` receipt already contains this
+check.
 
-Use `--trust` only under user authorization; do not alter sandbox, filesystem,
-or approval policies, and preserve unrelated plugins and provider settings.
+For a failed or ambiguous check, use `grok plugin details desktop-world` or
+`grok mcp doctor dtw --json` as appropriate. Grok owns its installed copy and
+loads plugin-provided MCP servers outside `grok mcp list`.
 
-Grok **copies** the plugin into `~/.grok/installed-plugins/<key>`. Discover the
-actual `<key>` and copied path from `grok plugin details desktop-world` and
-`grok inspect --json`, confirming `.mcp.json`'s `${CLAUDE_PLUGIN_ROOT}/bin/dtw`
-and `skills/dtw` both resolve under that copied directory and match the managed
-package bytes. Do not edit either the immutable managed source or Grok's
-installed copy.
+## Permissions
 
-Plugin-provided MCP servers are not listed by `grok mcp list`; inspect with
-`grok plugin details desktop-world`, `grok inspect --json`, and
-`grok mcp doctor dtw --json` instead. Do not add a second manual MCP server or
-standalone Skill copy.
+Use the shell's normal authorization for Grok commands that need access to
+its user profile, plugin copies or sessions. `--trust` is a separate user
+decision about the plugin. Final confirmation needs access to the DTW managed
+store.
 
 ## Load and verify
 
@@ -51,12 +46,17 @@ After those live checks pass,
 
 ## Upgrade or remove
 
-Finish active DTW operations, replace or remove only Grok's old `desktop-world`
-plugin slot, and install the new verified package from `install.package_path`
-with user trust approval. Start a new session, verify the installed copy, live
-tools, Skill, and GUI check, then confirm the setup receipt. Grok owns cleanup
-of its `~/.grok/installed-plugins/` copies. See
-[the package lifecycle](package-management.md) for managed store cleanup.
+If the receipt identifies one verified previous copy, validate the destination
+package and obtain trust approval before removing the old registration. Finish
+active DTW operations, run `grok plugin uninstall desktop-world --keep-data`,
+then install the new path with `--trust`. A different path can install a second
+copy even with the same plugin name. Duplicate, disabled or unknown copies
+require review in the intended profile.
+
+If either mutation has an uncertain outcome, inspect the slot first. Keep
+`registration.previous_source` available for recovery until the replacement
+passes verification. Run one `setup resume`, then start a new session, verify
+the live tools and Skill, and confirm. Grok owns cleanup of its plugin copies.
 
 For removal, uninstall the plugin through Grok's plugin manager. After the
 connections stop,

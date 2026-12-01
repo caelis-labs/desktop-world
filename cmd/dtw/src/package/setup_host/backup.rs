@@ -57,6 +57,7 @@ mod unix {
             "agy-app" | "agy-cli" => (&[".gemini", "config"], None),
             "dsh-desktop" => (&[".dsh", "profiles", "desktop"], Some("cordis.patch.yml")),
             "opencode" => (&[".config", "opencode"], Some("opencode.jsonc")),
+            "pi" => (&[".pi", "agent"], Some("settings.json")),
             _ => return None,
         };
         let dir = dirs
@@ -91,7 +92,7 @@ mod unix {
             }
         }
         if config_name.is_some() {
-            // Both config adapters lock their default directory across stores.
+            // Coordinate backup cleanup for this default directory across stores.
             let lock = fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)

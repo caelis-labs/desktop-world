@@ -16,13 +16,15 @@ coordinates the immutable store and **one** host/profile:
 
 - `setup prepare HOST PROFILE PACKAGE_ID [SOURCE]` reconciles/imports the
   selected verified package and registers or stages the host update.
-- `setup resume HOST PROFILE` settles an active pending registration (for
-  example after a required host restart or Antigravity reload) without network
-  access.
+- `setup resume HOST PROFILE` reconciles an interrupted or pending registration
+  without network access. A known DSH registration proceeds directly to live
+  verification after reopening.
 - After live verification passes, `setup confirm HOST PROFILE PACKAGE_ID`
   promotes `pending → current`. It removes verified backups from this
-  transaction, including automatic DSH Desktop and OpenCode config backups, and
+  transaction, including automatic DSH Desktop, OpenCode and Pi config backups, and
   immediately collects eligible packages and temporary entries from the store.
+  For a recorded DSH, OpenCode or Pi config it also checks that registration still
+  matches.
   A downgrade uses the verified package from the corresponding GitHub Release.
 
 [Use the setup receipt](../install.md#use-the-setup-receipt) for resume and
