@@ -565,6 +565,16 @@ class OutputTests(unittest.TestCase):
         value['value']['result'] = 'x' * (41 * 1024)
         self.assertGreater(measure(value)['mcp_json_bytes'], 40 * 1024)
 
+    def test_mixed_lists_count_toward_the_full_payload_budget(self):
+        data = completed()
+        text = json.dumps(data) + '\n\nScript output\n  "' + '表' * (14 * 1024) + '"'
+        measured = probe.metrics([call(data), call({'content': [{'type': 'text', 'text': text}]})], NAME)
+        self.assertEqual(measured['issues'], [])
+        self.assertEqual(measured['mcp_json_bytes'], probe.json_bytes(data))
+        self.assertEqual(measured['mcp_text_bytes'], len(text.encode()))
+        self.assertEqual(measured['mcp_payload_bytes'], measured['mcp_json_bytes'] + measured['mcp_text_bytes'])
+        self.assertFalse(probe.usability_passed(measured))
+
     def test_original_four_false_pass_shapes_are_rejected(self):
         failed = completed(); failed['error'] = {'code': 'cancelled'}
         cleanup = completed(); cleanup['shutdown_error'] = {'code': 'input_cleanup_failed'}
@@ -1125,6 +1135,37 @@ class DshIntegrationTests(unittest.TestCase):
         calls, _ = probe.normalize_acp(path, 'dsh')
         self.assertEqual(path.read_text(), original)
         return calls
+
+    def test_dsh_preserves_model_text_for_bytes_and_preserves_missing_image_status(self):
+        data = {'app': APP, 'execution_id': 'demo', 'status': 'completed', 'view': {'kind': 'full'}}
+        text = json.dumps(data) + '\n\nElements\n  (none)'
+        missing = probe.DSH_UNADMITTED_IMAGE
+        failed = self.normalized_outputs([('failed', self.wrapped('Error: ' + text + '\n' + missing))])[0]
+        self.assertEqual(failed['image_unavailable'], missing)
+        payload, error, _, model_text = probe.decode_tool_output(failed['payload_output'])
+        self.assertTrue(error)
+        self.assertEqual(payload, data)
+        self.assertEqual(model_text.text, text)
+        notice = '[image unavailable: image/png; model "deepseek-v4-flash" does not declare image input; raw image data remains available to programmatic callers]'
+        ok = self.normalized_outputs([('completed', self.wrapped(text) + self.wrapped(notice))])[0]
+        self.assertEqual(ok['image_unavailable'], notice)
+        self.assertEqual(probe.decode_tool_output(ok['payload_output'])[3].text, text)
+        self.assertIn('normalization_error', self.normalized_outputs([('completed', self.wrapped(text + '\nunknown trailer'))])[0])
+
+    def test_dsh_cleanup_errors_survive_text_only_successful_transport(self):
+        text = json.dumps(completed()) + '\n\nShutdown errors\n  code="drain_failed" message="timed out"'
+        calls = self.normalized_outputs([('completed', self.wrapped(text))])
+        data, is_error, _ = probe.decode_output(calls[0]['payload_output'])
+        self.assertFalse(is_error)
+        errors = [{'code': 'drain_failed', 'message': 'timed out'}]
+        self.assertEqual(data['shutdown_errors'], errors)
+        result = probe.metrics(calls, NAME)
+        self.assertEqual(result['issues'][0]['shutdown_errors'], errors)
+        self.assertEqual(result['mcp_text_bytes'], len(text.encode()))
+        data['shutdown_errors'][0]['details'] = {'app': 'editor'}
+        self.assertEqual(measure(data)['issues'][0]['shutdown_errors'], data['shutdown_errors'])
+        with self.assertRaisesRegex(AssertionError, 'Duplicate shutdown errors'):
+            probe.decode_output(json.dumps(data) + '\n\nShutdown errors\n  (none)')
 
     def test_dsh_error_prefix_keeps_original_payload_failure_and_recovery_counts(self):
         from real_app_tasks import recovery_metrics

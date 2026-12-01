@@ -233,7 +233,8 @@ def main():
         listing = client.rpc('tools/list', {})
         require(any(tool['name'] == 'apps' for tool in listing['tools']), 'apps tool missing')
         write(out / 'tools.json', listing)
-        response = client.rpc('tools/call', {'name': 'apps', 'arguments': {}})
+        response = client.rpc('tools/call', {'name': 'apps', 'arguments': {},
+                                             '_meta': {'dev.caelis.dtw/output': 'json'}})
         write(out / 'apps-raw.json', response)
         native = wait(lambda: traces(out / 'mcp/stderr.log'))
         result['native_enumerations'] = native

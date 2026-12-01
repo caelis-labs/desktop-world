@@ -19,6 +19,11 @@ def require(condition, detail):
         raise AssertionError(detail)
 
 
+def json_tool_params(name, arguments):
+    """Direct acceptance clients compare structured records, including their row arrays."""
+    return {'name': name, 'arguments': arguments, '_meta': {'dev.caelis.dtw/output': 'json'}}
+
+
 def package_layout(package):
     """Select names from distribution/stage metadata, never from Skill paths."""
     package = Path(package)
@@ -88,7 +93,7 @@ class AppClient:
         started_unix_ms = time.time() * 1000
         # Both transports retain the original wire frames. Decode the same
         # envelope here rather than using legacy execute()/receipt() helpers.
-        response = self.transport.rpc('tools/call', {'name': name, 'arguments': arguments})
+        response = self.transport.rpc('tools/call', json_tool_params(name, arguments))
         data = response.get('structuredContent')
         texts = [c['text'] for c in response.get('content', []) if c.get('type') == 'text']
         require(isinstance(data, dict) and len(texts) == 1 and json.loads(texts[0]) == data, response)
@@ -119,8 +124,7 @@ class AppClient:
         return data
 
     def begin_execute(self, app, source):
-        return self.transport.begin('tools/call', {'name': 'exec',
-            'arguments': {'app': str(app), 'source': source}})
+        return self.transport.begin('tools/call', json_tool_params('exec', {'app': str(app), 'source': source}))
 
     def cancel(self, request_id):
         params = {'requestId': request_id, 'reason': 'owned acceptance interruption'}

@@ -17,7 +17,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app_client import AppClient, METHODS, artifact_identity, require
+from app_client import AppClient, METHODS, artifact_identity, json_tool_params, require
 from windows.app_protocol_probe import wait, wait_state
 from windows.transport import ProcessHandle, read
 
@@ -278,7 +278,8 @@ def main():
             pass
         recovery = execute('await app.look();return "after-cancel";')
         require(recovery.get('result') == 'after-cancel', recovery)
-        client.transport.send({'jsonrpc':'2.0','id':request,'method':'tools/call','params':{'name':'exec','arguments':{'app':app,'source':'while(true) {}'}}})
+        client.transport.send({'jsonrpc':'2.0','id':request,'method':'tools/call',
+                               'params':json_tool_params('exec', {'app':app,'source':'while(true) {}'})})
         retained = client.transport.receive(request, timeout=10)['result']['structuredContent']
         require(retained.get('error',{}).get('code') == 'cancelled', retained)
         record(stage, retained)

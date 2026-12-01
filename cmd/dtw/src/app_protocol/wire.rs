@@ -1174,6 +1174,14 @@ fn outcome(outcome: &computer::ActionOutcome) -> Value {
     value
 }
 
+pub(super) fn hide_delivery(receipt: &mut Value) {
+    for field in ["outcome", "provider_outcome"] {
+        if let Some(outcome) = receipt[field].as_object_mut() {
+            outcome.remove("delivery");
+        }
+    }
+}
+
 /// Encode all evidence without reclassifying success, cancellation or dispatch.
 pub fn receipt(receipt: &runtime::ActionReceipt) -> Value {
     json!({

@@ -60,7 +60,7 @@ for line in sys.stdin:
    tools.append({'name':name,'inputSchema':schema})
   reply(request['id'],{'tools':tools})
  else:
-  assert request['params']=={'name':'exec','arguments':{'source':'return 1;'}}
+  assert request['params']=={'name':'exec','arguments':{'source':'return 1;'},'_meta':{'dev.caelis.dtw/output':'json'}}
   data={'error':{'code':'invalid_arguments','message':'app is required'}}
   reply(request['id'],{'isError':mode!='api_error','structuredContent':data,
    'content':[{'type':'text','text':json.dumps(data)}]})
@@ -102,7 +102,8 @@ class PackagedMcpTests(unittest.TestCase):
         sent = [json.loads(line) for line in (output / 'mcp/requests.jsonl').read_text().splitlines()]
         self.assertEqual([request['method'] for request in sent],
                          ['initialize', 'notifications/initialized', 'tools/list', 'tools/call'])
-        self.assertEqual(sent[-1]['params'], {'name': 'exec', 'arguments': {'source': 'return 1;'}})
+        self.assertEqual(sent[-1]['params'], {'name': 'exec', 'arguments': {'source': 'return 1;'},
+                                              '_meta': {'dev.caelis.dtw/output': 'json'}})
         self.assertEqual({row['role'] for row in report['cleanup']}, {'version', 'mcp', 'rejected-atomic'})
         self.assertEqual(self.launched[-1].args[-2:], ['mcp', '--atomic'])
         self.assertTrue(report['removed_atomic_rejected'])

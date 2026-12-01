@@ -60,22 +60,33 @@ impl<F: Factory> ServerHandler for Handler<F> {
         } else {
             projection
         };
+        // Formatting is per delivery. Retransmitted request IDs still share the original execution.
+        let json_output = context
+            .meta
+            .get("dev.caelis.dtw/output")
+            .is_some_and(|value| value == "json");
+        let result = |reply: Reply| {
+            let returned_action =
+                !json_output && super::projection::returns_protocol_receipt(&reply.data);
+            let reply = projection(reply);
+            result(reply, json_output, returned_action)
+        };
         if context.ct.is_cancelled() || self.lifecycle.stopped.is_cancelled() {
-            return Ok(result(
-                problem("cancelled", "Call cancelled before admission"),
-                projection,
-            ));
+            return Ok(result(problem(
+                "cancelled",
+                "Call cancelled before admission",
+            )));
         }
         let id = context.id.into_json_value();
         let args = Value::Object(request.arguments.unwrap_or_default());
         let call = match self.server.begin(id, &request.name, args) {
-            Started::Reply(reply) => return Ok(result(reply, projection)),
+            Started::Reply(reply) => return Ok(result(reply)),
             // Every duplicate waits for the same owner. Do not depend solely
             // on the SDK token: another duplicate can replace it for this ID.
             Started::InFlight(call) => {
                 return tokio::select! {
-                    _ = call.wait_finished() => Ok(result(self.server.completed_reply(&call), projection)),
-                    _ = context.ct.cancelled() => Ok(result(problem("cancelled", "Original call owns this response"), projection)),
+                    _ = call.wait_finished() => Ok(result(self.server.completed_reply(&call))),
+                    _ = context.ct.cancelled() => Ok(result(problem("cancelled", "Original call owns this response"))),
                 };
             }
             Started::Call(call) => call,
@@ -107,11 +118,10 @@ impl<F: Factory> ServerHandler for Handler<F> {
             // guard.cancel() may have settled shared cleanup after run()
             // produced its reply. Read the original record again, never return
             // that earlier running snapshot or replay the request.
-            Ok(reply) if reply.data["status"] == "running" => Ok(result(
-                self.server.completed_reply(&completed_call),
-                projection,
-            )),
-            Ok(reply) => Ok(result(reply, projection)),
+            Ok(reply) if reply.data["status"] == "running" => {
+                Ok(result(self.server.completed_reply(&completed_call)))
+            }
+            Ok(reply) => Ok(result(reply)),
             Err(_) => {
                 self.lifecycle.fail(
                     "execution_panicked",
@@ -182,10 +192,28 @@ impl<F: Factory> Drop for CancelOnDrop<F> {
     }
 }
 
-fn result(reply: Reply, projection: fn(Reply) -> Reply) -> CallToolResponse {
-    let reply = projection(reply);
-    let mut result = CallToolResult::structured(reply.data);
+fn result(mut reply: Reply, json_output: bool, returned_action: bool) -> CallToolResponse {
+    // Capture the typed ledger projection before lists move out of the model-facing text header.
+    let action_summary = reply.data["execution_id"]
+        .as_str()
+        .zip(reply.data["effects"].as_object())
+        .map(|(execution_id, effects)| json!({"execution_id":execution_id, "effects":effects}));
+    let text = if json_output {
+        None
+    } else {
+        super::model_output::render(&mut reply.data, returned_action)
+    };
+    let mut result = match text {
+        Some(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+        None => CallToolResult::structured(reply.data),
+    };
     result.is_error = Some(reply.is_error);
+    if let Some(summary) = action_summary {
+        result
+            .meta
+            .get_or_insert_default()
+            .insert("dev.caelis.dtw/action-summary".into(), summary);
+    }
     if let Some(image) = reply.image {
         result
             .content

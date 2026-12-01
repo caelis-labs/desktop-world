@@ -16,6 +16,8 @@ import threading
 import time
 import uuid
 
+from app_client import json_tool_params
+
 
 def emit(kind, **values):
     print(json.dumps({"kind": kind, **values}, ensure_ascii=False), flush=True)
@@ -118,7 +120,7 @@ class MCP:
         raise TimeoutError(method)
 
     def tool(self, name, args, *, error_code=None):
-        reply = self.rpc("tools/call", {"name": name, "arguments": args})
+        reply = self.rpc("tools/call", json_tool_params(name, args))
         result = reply.get("result", {})
         self.last_images = []
         for index, item in enumerate(result.get("content", [])):

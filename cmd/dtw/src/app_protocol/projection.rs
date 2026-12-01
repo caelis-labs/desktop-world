@@ -3,6 +3,21 @@
 use super::Reply;
 use serde_json::{json, Map, Value};
 
+pub(super) fn returns_protocol_receipt(record: &Value) -> bool {
+    if record["value"]["returned_action"] != true {
+        return false;
+    }
+    let Some(step) = record["script"]["steps"]
+        .as_array()
+        .and_then(|steps| steps.iter().rev().find(|step| step["receipt"].is_object()))
+    else {
+        return false;
+    };
+    let mut receipt = step["receipt"].clone();
+    super::wire::hide_delivery(&mut receipt);
+    receipt == record["value"]["result"]
+}
+
 pub(super) fn mcp_execution(reply: Reply) -> Reply {
     execution_projection(reply, true)
 }

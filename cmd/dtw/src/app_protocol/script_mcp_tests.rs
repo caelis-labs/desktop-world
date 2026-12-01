@@ -124,7 +124,7 @@ fn script_params(method: &str, args: Value) -> Value {
     } else {
         "await"
     };
-    json!({"name":"exec","arguments":input(&format!("{prefix} app.{method}({args});"))})
+    json!({"name":"exec","arguments":input(&format!("{prefix} app.{method}({args});")),"_meta":{"dev.caelis.dtw/output":"json"}})
 }
 
 async fn script_call(client: &mut Client, method: &str, args: Value) -> Value {
@@ -738,4 +738,126 @@ async fn sdk_malformed_object_arguments_return_business_errors_without_backend_i
         assert!(catalog.backend.0.set_values.lock().unwrap().is_empty());
         client.close().await;
     }
+}
+
+#[tokio::test]
+async fn model_reads_lists_once_and_can_request_the_same_execution_as_json() {
+    let (server, catalog) = script_server();
+    object_argument_fixture(&catalog);
+    let mut client = Client::new(server).await;
+    let mut params = json!({"name":"exec","arguments":input("return await app.getByRole('button',{name:'Press me',exact:true}).click();")});
+    let id = client.begin("tools/call", params.clone()).await;
+    let first = client.reply(id.clone()).await;
+    let result = &first["result"];
+    assert_eq!(result["isError"], false, "{first}");
+    assert!(result.get("structuredContent").is_none());
+    assert_eq!(result["content"].as_array().unwrap().len(), 1);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let (header, lists) = text.split_once("\n\n").unwrap();
+    let metadata: Value = serde_json::from_str(header).unwrap();
+    assert!(!header.contains("Press me"));
+    assert_eq!(metadata["result"]["outcome"]["dispatch"], "dispatched");
+    assert!(metadata["result"].get("provider_outcome").is_none());
+    assert!(metadata.get("context_reset").is_none());
+    assert!(
+        lists.contains("Windows") && lists.contains("Elements") && lists.contains("\"Press me\""),
+        "{text}"
+    );
+    params["_meta"] = json!({"dev.caelis.dtw/output":"json"});
+    client
+        .send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params}))
+        .await;
+    let replay = client.reply(id).await;
+    let canonical = decoded(&replay["result"]);
+    assert_eq!(canonical["execution_id"], metadata["execution_id"]);
+    assert!(canonical["view"]["elements"].is_array());
+    let summary = &result["_meta"]["dev.caelis.dtw/action-summary"];
+    assert_eq!(
+        summary,
+        &json!({"execution_id":canonical["execution_id"], "effects":canonical["effects"]})
+    );
+    assert_eq!(
+        replay["result"]["_meta"]["dev.caelis.dtw/action-summary"],
+        *summary
+    );
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 1);
+    let returned=client.rpc("tools/call",json!({"name":"exec","arguments":input("return {elements:(await app.look()).elements,interruption:null,context_reset:false,effects:{dispatch:{dispatched:77}}};")})).await;
+    let custom = decoded(&returned["result"]);
+    assert!(custom["result"]["elements"].is_array());
+    assert_eq!(custom["result"]["context_reset"], false);
+    assert!(custom["result"].get("interruption").unwrap().is_null());
+    assert!(returned["result"]["_meta"]
+        .get("dev.caelis.dtw/action-summary")
+        .is_none());
+    client.close().await;
+}
+
+#[tokio::test]
+async fn model_preserves_png_script_values_and_failed_action_evidence() {
+    let (server, catalog) = script_server();
+    object_argument_fixture(&catalog);
+    let mut client = Client::connect(server, None);
+    let call = |source: &str| {
+        json!({"name":"exec","arguments":input(source),"_meta":{
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities":{}
+        }})
+    };
+    let screenshot = client
+        .rpc(
+            "tools/call",
+            call("return await app.capture({full:true,semantics:true});"),
+        )
+        .await;
+    let blocks = screenshot["result"]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2, "{screenshot}");
+    assert!(blocks[0]["text"].as_str().unwrap().contains("\n\nElements"));
+    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert!(blocks[1]["data"]
+        .as_str()
+        .unwrap()
+        .starts_with("iVBORw0KGgo"));
+
+    let custom = client.rpc("tools/call", call("const r=await app.getByRole('button',{name:'Press me',exact:true}).click(); r.custom=null; return r;")).await;
+    let text = custom["result"]["content"][0]["text"].as_str().unwrap();
+    let metadata: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let receipt = metadata["result"].as_object().unwrap();
+    assert!(receipt["custom"].is_null());
+    assert!(receipt.contains_key("provider_outcome"));
+    assert!(receipt.contains_key("interruption"));
+
+    let failed = client
+        .rpc(
+            "tools/call",
+            call("await app.getByRole('button',{name:'Missing',exact:true}).click();"),
+        )
+        .await;
+    assert_eq!(failed["result"]["isError"], true);
+    let summary = &failed["result"]["_meta"]["dev.caelis.dtw/action-summary"];
+    assert_eq!(
+        summary["effects"]["issues"][0]["code"],
+        "selector_not_found"
+    );
+    assert_eq!(summary["effects"]["dispatch"]["not_dispatched"], 1);
+    let text = failed["result"]["content"][0]["text"].as_str().unwrap();
+    let (header, sections) = text.split_once("\n\n").unwrap();
+    let metadata: Value = serde_json::from_str(header).unwrap();
+    assert_eq!(metadata["failure"]["dispatch"], "not_dispatched", "{text}");
+    assert_eq!(metadata["error"]["code"], "selector_not_found");
+    assert!(
+        sections.contains("Action issues") && sections.contains("selector_not_found"),
+        "{text}"
+    );
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 1);
+    catalog.backend.0.model.lock().unwrap().outcome.evidence =
+        EffectEvidence::Confirmed("element_value_set".into());
+    let setter = client.rpc("tools/call", call("return await app.setValue({selector:{role:'text_field',text:'Native note'},value:'new'});")).await;
+    let summary = &setter["result"]["_meta"]["dev.caelis.dtw/action-summary"];
+    assert_eq!(
+        summary["effects"]["acknowledgements"],
+        json!([{"call":1,"operation":"scene.setValue","confirmed":"element_value_set"}]),
+        "{setter}"
+    );
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 2);
+    client.close().await;
 }

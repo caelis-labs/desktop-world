@@ -9,6 +9,64 @@
 `dtw mcp` exposes `apps` and `exec`. `exec` runs the methods below in an
 app-scoped JavaScript execution.
 
+### Read a tool result
+
+The model presentation puts machine-readable facts on the first line, followed
+by any lists as indented text. A full scene might contain these two sections.
+
+```text
+Windows (bounds x,y,width,height)
+  w1 "Notes" visible bounds=[0,0,800,600]
+
+Elements (id role "name" [actions], enabled by default, value=name repeats the displayed name)
+  w1.e1 button "Save" [press]
+  w1.e2 text_field "Note" disabled value="draft"
+```
+
+Copy an ID exactly as displayed. An empty actions list has no bracketed
+actions. `disabled` and `enabled=unknown` are distinct. A quoted empty string
+is an observed empty field. `value=name` repeats the displayed name, including
+any applicable truncation flags. Rows follow DTW's observation order.
+Indentation groups sections and delta operations. In a delta, a changed row
+replaces that row, `Removed` lists IDs to discard, and `Order` supplies the new
+ordering. The header retains the semantic source window, completeness, next
+page and image geometry when applicable.
+
+`Script output`, `Action issues`, `Action acknowledgements`, `Selector candidates`
+and `Shutdown errors` also use lines. A section with nested diagnostic details
+keeps its typed JSON. JSON fields named below describe the corresponding data.
+Explicit task-specific JavaScript results keep their JSON types. A PNG follows
+the text as a separate image block.
+
+All clients receive the model presentation by default. A client can choose a
+presentation per call by setting
+`"_meta":{"dev.caelis.dtw/output":"model"}` or
+`"_meta":{"dev.caelis.dtw/output":"json"}` alongside `name` and `arguments`.
+The JSON presentation returns full typed fields in `structuredContent` and
+matching compatibility text. In the model presentation a mixed response
+contains its lists once in `content`, and a JSON-only response also supplies
+`structuredContent`. Both use the same execution and per-app view baseline.
+JavaScript methods always receive their original objects and arrays.
+
+### Build a host action summary
+
+On an `exec` with recorded action effects, read
+`result._meta["dev.caelis.dtw/action-summary"]` from the MCP response. It
+contains the execution ID and the same typed `effects` object as the JSON
+presentation, whichever presentation the caller selected. For example, a
+native readback confirming a field update can produce this summary.
+
+```json
+{"execution_id":"exe_example_1","effects":{"dispatch":{"dispatched":1},"acknowledgements":[{"call":1,"operation":"scene.setValue","confirmed":"element_value_set"}]}}
+```
+
+Use `execution_id` to correlate a receipt, `dispatch` for counts, and the
+optional `acknowledgements`, `issues`, `issues_omitted` and `interrupted` for
+their recorded evidence. A dispatched click may have only a count. The absence
+of this metadata means there is no action summary available. A host can render
+its card from this field and pass the normal `content` blocks to the model in
+the same call.
+
 ### Discover an app
 
 `apps({query?, state?, offset?, limit?, snapshot?})` accepts only these optional fields.
@@ -16,7 +74,8 @@ app-scoped JavaScript execution.
 - `query`: case-insensitive name/identifier substring, up to 256 characters.
 - `state`: `all` (default), `running` or `stopped`.
 - `offset`: nonnegative integer (default 0); `limit`: 1–100 (default 30).
-- A page returns `{apps:[{app,name,running,instances?}], next, coverage}` and
+- The Apps section lists each copyable app identity, name and state. The JSON
+  form returns `{apps:[{app,name,running,instances?}], next, coverage}` and
   includes `snapshot` when another page is available. Pass both `offset:next`
   and `snapshot` with the same query and state to continue the original list,
   even if apps have since launched or exited. Stop at `next:null`. A session
@@ -311,7 +370,8 @@ page. Use `readText` on the control to verify omitted text.
 
 When `semantics.next` is present, `await app.look({cursor:page.semantics.next})`
 returns the next page of the original observation. Use the cursor once, before
-another scene read or input. Continue until `has_more:false`. Each continuation
+another scene read or input. Follow `next` while present and inspect coverage
+when the cursor ends. Each continuation
 returns its own full page, with a one-based `semantics.page`. On the final page,
 `traversal_complete:true` confirms the native traversal finished. The page
 itself contains only its subset of elements. If the source expires, start a

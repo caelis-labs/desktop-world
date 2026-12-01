@@ -461,11 +461,7 @@ impl<B: Backend + 'static> Coordinator<B> {
             if scene_call {
                 // Routing is an implementation detail of the app facade. Keep
                 // exact delivery evidence in the private execution ledger.
-                for field in ["outcome", "provider_outcome"] {
-                    if let Some(outcome) = receipt[field].as_object_mut() {
-                        outcome.remove("delivery");
-                    }
-                }
+                wire::hide_delivery(&mut receipt);
             }
             Ok(receipt)
         } else {

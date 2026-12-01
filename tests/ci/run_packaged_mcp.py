@@ -264,7 +264,8 @@ def check(binary, version, output, *, timeout=20, cleanup_timeout=2, popen=subpr
                 'Packaged exec must expose only required app/source arguments')
         name = 'exec'
         arguments = {'source': 'return 1;'}
-        response = active.rpc(3, 'tools/call', {'name': name, 'arguments': arguments}, until)
+        response = active.rpc(3, 'tools/call', {'name': name, 'arguments': arguments,
+                              '_meta': {'dev.caelis.dtw/output': 'json'}}, until)
         require(response.get('isError') is True, 'Missing app was not rejected')
         data = response.get('structuredContent')
         content = response.get('content')
