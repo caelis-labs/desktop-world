@@ -17,23 +17,40 @@ pub(super) fn register(
     }
 }
 
+pub(super) fn check_registration(
+    registered: &Value,
+    workspace: &Path,
+    install: &Value,
+) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    return supported::check_registration(registered, workspace, install);
+    #[cfg(not(unix))]
+    {
+        let _ = (registered, workspace, install);
+        None
+    }
+}
+
 #[cfg(unix)]
 mod supported {
-    use super::super::{backup, cli::HostCli, home, package_path, variable_set, verify};
+    use super::super::config::{read_config, same_config, write_new, JsoncSpans};
+    use super::super::{
+        backup, cli::HostCli, home, host_action, manual_registration, package_path, variable_set,
+        verify_live,
+    };
     use super::{action, Mode, Path, Value};
     use serde_json::json;
     use std::{
         collections::BTreeMap,
         env,
         fs::{self, DirBuilder, Metadata, OpenOptions},
-        io::{self, Read, Write},
+        io,
         ops::Range,
-        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         path::PathBuf,
     };
 
     const FILE: &str = "opencode.jsonc";
-    const MAX_CONFIG: usize = 1024 * 1024;
     const CONFIG_NAMES: [&str; 4] = [FILE, "opencode.json", "config.json", "config.jsonc"];
     const SCOPE_OVERRIDES: &[&str] = &[
         "XDG_CONFIG_HOME",
@@ -61,13 +78,14 @@ mod supported {
         previous: Option<&Value>,
         mode: Mode,
     ) -> Value {
-        if SCOPE_OVERRIDES.iter().any(|key| variable_set(key)) {
-            return action(REVIEW_SCOPE);
-        }
-        let Some(home) = home().and_then(|path| path.canonicalize().ok()) else {
-            return action(REVIEW_SCOPE);
+        let Some(home) = default_home() else {
+            return manual_registration(host_action(
+                "opencode_scope",
+                "review_registration",
+                REVIEW_SCOPE,
+            ));
         };
-        let Ok(cwd) = env::current_dir().and_then(|path| path.canonicalize()) else {
+        let Ok(cwd) = env::current_dir().and_then(fs::canonicalize) else {
             return action(REVIEW_SCOPE);
         };
         let Some(cli) = HostCli::find("opencode") else {
@@ -84,7 +102,7 @@ mod supported {
                     .ok()
                     .and_then(|path| Pair::managed(path, recipe))
                 else {
-                    return action(REVIEW_PAIR);
+                    return manual_registration(action(REVIEW_PAIR));
                 };
                 Some(pair)
             }
@@ -93,6 +111,13 @@ mod supported {
         register_default(&home, &cwd, &desired, previous.as_ref(), mode, |args| {
             cli.run(args)
         })
+    }
+
+    fn default_home() -> Option<PathBuf> {
+        if SCOPE_OVERRIDES.iter().any(|key| variable_set(key)) {
+            return None;
+        }
+        home()?.canonicalize().ok()
     }
 
     fn register_default(
@@ -113,43 +138,85 @@ mod supported {
                 }
             })
         {
-            return action(REVIEW_SCOPE);
+            return manual_registration(action(REVIEW_SCOPE));
         }
         if (mode == Mode::Current || previous.is_some()) && absent(&dir.join(FILE)) {
-            return action(REVIEW_PAIR);
+            return manual_registration(action(REVIEW_PAIR));
         }
-        if run(&["--version"]).as_deref().and_then(output_line) != Some("opencode v2.3.0") {
-            return action("Confirm the installed OpenCode version. Automatic registration supports the documented OpenCode 2.3.0 host. Use docs/install-opencode.md for manual registration in other versions or forks.");
+        let Some(version) = run(&["--version"]) else {
+            return host_action("opencode_cli_unavailable", "check_host_access", "Check OpenCode CLI access, including its data directory and logs, before retrying setup.");
+        };
+        if output_line(&version) != Some("opencode v2.3.0") {
+            return manual_registration(action("Confirm the installed OpenCode version. Automatic registration supports the documented OpenCode 2.3.0 host. Use docs/install-opencode.md for manual registration in other versions or forks."));
         }
-        if !run(&["debug", "paths"])
-            .as_deref()
-            .is_some_and(|output| paths_match(output, home, &dir))
-        {
-            return action(REVIEW_SCOPE);
+        let Some(paths) = run(&["debug", "paths"]) else {
+            return host_action(
+                "opencode_cli_unavailable",
+                "check_host_access",
+                "Check OpenCode CLI access before retrying setup.",
+            );
+        };
+        if !paths_match(&paths, home, &dir) {
+            return manual_registration(action(REVIEW_SCOPE));
         }
+        let path = dir.join(FILE);
+        let record_config = |mut result: Value| {
+            if let Some(path) = path.to_str() {
+                result["config_path"] = json!(path);
+            }
+            result
+        };
         match update_config(home, cwd, &dir, desired, previous, mode) {
-            Ok(Change::Exact) => verify(VERIFY),
+            Ok(Change::Exact) => record_config(verify_live(VERIFY)),
             Ok(Change::Written(backup)) => {
                 let result = if !default_scope(home, cwd) {
                     action(REVIEW_SCOPE)
-                } else if run(&["reload"]).as_deref().and_then(output_line)
-                    != Some("Configuration reloaded")
-                {
-                    action(RELOAD)
-                } else if read_config(&dir.join(FILE), uid).is_some_and(|(updated, _)| {
-                    plan_edit(&updated, desired, None, Mode::Current) == Some(Edit::Exact)
-                }) {
-                    verify(VERIFY)
                 } else {
-                    action(REVIEW_PAIR)
+                    let reloaded = run(&["reload"]).as_deref().and_then(output_line)
+                        == Some("Configuration reloaded");
+                    if !config_matches(&path, uid, desired) {
+                        action(REVIEW_PAIR)
+                    } else if reloaded {
+                        verify_live(VERIFY)
+                    } else {
+                        host_action("opencode_reload_required", "reload_host", RELOAD)
+                    }
                 };
+                let result = record_config(result);
                 match backup {
                     Some((path, sha256)) => backup::with_proof(result, &path, &sha256),
                     None => result,
                 }
             }
+            Err(next @ (REVIEW_SCOPE | REVIEW_PAIR)) => manual_registration(action(next)),
             Err(next) => action(next),
         }
+    }
+
+    pub(super) fn check_registration(
+        registered: &Value,
+        workspace: &Path,
+        install: &Value,
+    ) -> Option<fs::File> {
+        let home = default_home()?;
+        let desired = Pair::managed(package_path(install).ok()?, install)?;
+        check_config(&home, workspace, Path::new(registered.as_str()?), &desired)
+    }
+
+    fn check_config(home: &Path, cwd: &Path, path: &Path, desired: &Pair) -> Option<fs::File> {
+        let dir = home.join(".config/opencode");
+        let uid = unsafe { libc::geteuid() };
+        if path != dir.join(FILE) || directory_ok(&home.join(".config"), uid) != Some(true) {
+            return None;
+        }
+        let lock = lock_config_directory(&dir, uid)?;
+        (default_scope(home, cwd) && config_matches(path, uid, desired)).then_some(lock)
+    }
+
+    fn config_matches(path: &Path, uid: u32, desired: &Pair) -> bool {
+        read_config(path, uid).is_some_and(|(contents, _)| {
+            plan_edit(&contents, desired, None, Mode::Current) == Some(Edit::Exact)
+        })
     }
 
     fn output_line(bytes: &[u8]) -> Option<&str> {
@@ -266,15 +333,7 @@ mod supported {
             }
         }
         // Coordinate setup across separate stores and profiles for the same user.
-        let directory_lock = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(dir)
-            .map_err(|_| WRITE_FAILED)?;
-        if !owned(&directory_lock.metadata().map_err(|_| WRITE_FAILED)?, uid) {
-            return Err(REVIEW_SCOPE);
-        }
-        directory_lock.try_lock().map_err(|_| WRITE_FAILED)?;
+        let _directory_lock = lock_config_directory(dir, uid).ok_or(WRITE_FAILED)?;
         if !default_scope(home, cwd) {
             return Err(REVIEW_SCOPE);
         }
@@ -328,46 +387,22 @@ mod supported {
         attr.uid() == uid && attr.mode() & 0o022 == 0
     }
 
-    fn read_config(path: &Path, uid: u32) -> Option<(String, Metadata)> {
-        let file = OpenOptions::new()
+    fn directory_ok(path: &Path, uid: u32) -> Option<bool> {
+        let attr = fs::symlink_metadata(path).ok()?;
+        Some(attr.is_dir() && owned(&attr, uid))
+    }
+
+    fn lock_config_directory(dir: &Path, uid: u32) -> Option<fs::File> {
+        let lock = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
             .ok()?;
-        let attr = file.metadata().ok()?;
-        if !attr.is_file() || !owned(&attr, uid) || attr.nlink() != 1 {
+        if !owned(&lock.metadata().ok()?, uid) {
             return None;
         }
-        let mut text = String::new();
-        file.take((MAX_CONFIG + 1) as u64)
-            .read_to_string(&mut text)
-            .ok()?;
-        (text.len() <= MAX_CONFIG).then_some((text, attr))
-    }
-
-    fn same_config(path: &Path, uid: u32, text: &str, attr: &Metadata) -> bool {
-        read_config(path, uid).is_some_and(|(current, metadata)| {
-            current == text
-                && metadata.dev() == attr.dev()
-                && metadata.ino() == attr.ino()
-                && metadata.mode() == attr.mode()
-        })
-    }
-
-    fn write_new(path: &Path, text: &str, permissions: u32) -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        let result = file
-            .write_all(text.as_bytes())
-            .and_then(|_| file.set_permissions(fs::Permissions::from_mode(permissions)))
-            .and_then(|_| file.sync_all());
-        if result.is_err() {
-            let _ = fs::remove_file(path);
-        }
-        result
+        lock.try_lock().ok()?;
+        Some(lock)
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -505,160 +540,13 @@ mod supported {
         updated
     }
 
-    // Keep original byte offsets. Only comments and trailing commas are masked
-    // for serde_json validation; the resulting JSON is never used for writes.
-    struct JsoncSpans {
-        json: Vec<u8>,
-        tokens: Vec<Range<usize>>,
-    }
-
-    impl JsoncSpans {
-        fn new(text: &str) -> Option<Self> {
-            let bytes = text.as_bytes();
-            let mut json = bytes.to_vec();
-            let mut tokens: Vec<Range<usize>> = Vec::new();
-            let mut i = 0;
-            while i < bytes.len() {
-                let start = i;
-                i += 1;
-                match bytes[start] {
-                    b' ' | b'\n' | b'\r' | b'\t' => continue,
-                    b'/' if bytes.get(i) == Some(&b'/') => {
-                        i += bytes[i..]
-                            .iter()
-                            .position(|b| matches!(b, b'\r' | b'\n'))
-                            .unwrap_or(bytes.len() - i);
-                        json[start..i].fill(b' ');
-                        continue;
-                    }
-                    b'/' if bytes.get(i) == Some(&b'*') => {
-                        i += 1;
-                        i += bytes[i..].windows(2).position(|pair| pair == b"*/")? + 2;
-                        json[start..i].fill(b' ');
-                        continue;
-                    }
-                    b'"' => loop {
-                        match *bytes.get(i)? {
-                            b'\\' => i += 2,
-                            b'"' => {
-                                i += 1;
-                                break;
-                            }
-                            _ => i += 1,
-                        }
-                    },
-                    b'}' | b']' => {
-                        if tokens.len() > 1 {
-                            let comma = &tokens[tokens.len() - 1];
-                            let preceding = bytes[tokens[tokens.len() - 2].start];
-                            if bytes[comma.start] == b',' && !b"{[,".contains(&preceding) {
-                                json[comma.start] = b' ';
-                                tokens.pop();
-                            }
-                        }
-                    }
-                    b'{' | b'[' | b':' | b',' => (),
-                    _ => {
-                        while bytes
-                            .get(i)
-                            .is_some_and(|b| !b" \r\n\t{}[]:,/\"".contains(b))
-                        {
-                            i += 1;
-                        }
-                    }
-                }
-                tokens.push(start..i);
-            }
-            serde_json::from_slice::<Value>(&json).ok()?;
-            Some(Self { json, tokens })
-        }
-
-        fn kind(&self, i: usize) -> u8 {
-            self.json[self.tokens[i].start]
-        }
-
-        fn end(&self, at: usize) -> usize {
-            if !matches!(self.kind(at), b'{' | b'[') {
-                return at + 1;
-            }
-            let mut depth = 1;
-            for i in at + 1..self.tokens.len() {
-                match self.kind(i) {
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => depth -= 1,
-                    _ => (),
-                }
-                if depth == 0 {
-                    return i + 1;
-                }
-            }
-            unreachable!("validated JSON value")
-        }
-
-        fn value(&self, at: usize) -> Option<Value> {
-            serde_json::from_slice(
-                &self.json[self.tokens[at].start..self.tokens[self.end(at) - 1].end],
-            )
-            .ok()
-        }
-
-        fn string(&self, at: usize) -> Option<String> {
-            serde_json::from_slice(&self.json[self.tokens[at].clone()]).ok()
-        }
-
-        fn fields(&self, at: usize) -> Option<BTreeMap<String, usize>> {
-            if self.kind(at) != b'{' {
-                return None;
-            }
-            let mut fields = BTreeMap::new();
-            let mut i = at + 1;
-            while self.kind(i) != b'}' {
-                if fields.insert(self.string(i)?, i + 2).is_some() {
-                    return None;
-                }
-                i = self.end(i + 2);
-                if self.kind(i) == b',' {
-                    i += 1;
-                }
-            }
-            Some(fields)
-        }
-
-        fn elements(&self, at: usize) -> Option<Vec<usize>> {
-            if self.kind(at) != b'[' {
-                return None;
-            }
-            let mut items = Vec::new();
-            let mut i = at + 1;
-            while self.kind(i) != b']' {
-                items.push(i);
-                i = self.end(i);
-                if self.kind(i) == b',' {
-                    i += 1;
-                }
-            }
-            Some(items)
-        }
-
-        fn replace(&self, at: usize, value: &str) -> (Range<usize>, String) {
-            (self.tokens[at].clone(), quote(value))
-        }
-
-        fn insert(&self, at: usize, contents: &str) -> (Range<usize>, String) {
-            let offset = self.tokens[at].end;
-            let separator = if matches!(self.kind(at + 1), b'}' | b']') {
-                ""
-            } else {
-                ","
-            };
-            (offset..offset, format!("\n{contents}{separator}\n"))
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::{cell::RefCell, os::unix::fs::symlink};
+        use std::{
+            cell::RefCell,
+            os::unix::fs::{symlink, PermissionsExt},
+        };
 
         fn pair(name: &'static str, version: &str) -> Pair {
             Pair {
@@ -807,6 +695,7 @@ mod supported {
             assert!(!home.file().exists());
             assert!(calls.borrow().is_empty());
             assert_eq!(setup(Mode::New)["state"], "verify");
+            assert!(check_config(&home.0, &home.0, &home.file(), &desired).is_some());
             assert_eq!(fs::metadata(home.file()).unwrap().mode() & 0o777, 0o600);
             assert_eq!(setup(Mode::Resume)["state"], "verify");
             assert_eq!(setup(Mode::Current)["state"], "verify");
@@ -843,6 +732,10 @@ mod supported {
             });
             assert_eq!(result["state"], "host_action_required");
             assert_eq!(result["next"], RELOAD);
+            assert_eq!(result["next_action"], "reload_host");
+            assert_eq!(result["config_path"], json!(path));
+            assert!(check_config(&home.0, &home.0, &path, &new).is_some());
+            assert!(check_config(&home.0, &home.0, &path, &old).is_none());
             let backup = Path::new(result["backup"].as_str().unwrap());
             assert_eq!(fs::read_to_string(backup).unwrap(), original);
             assert_eq!(fs::metadata(backup).unwrap().mode() & 0o777, 0o600);

@@ -1,14 +1,38 @@
 # Install DTW in DeepSeek Harness
 
-Start with the [common setup entry](../install.md). Use this guide only for
-host-specific registration, restart recovery, or manual setup steps. For a
-prepared package, use the receipt's `install.package_path` and
-`install.cordis_url` for registration.
+Start with the [common setup entry](../install.md). Run the verified bootstrap once.
+On the default Desktop profile use `HOST=dsh-desktop` and `PROFILE=desktop`.
+For an existing native setup binding, keep the profile in its receipt
+(`desktop` or `dsh-desktop`). If the receipt is missing, inspect only those two
+binding records under the original store's `hosts/`. A legacy
+`dsh-desktop.json` without `setup_host` can coexist with the native `desktop`
+binding. Use the live patch to identify the registered executable when setting
+`INSTALLED_DTW`.
 
 This guide covers DSH Desktop's `cordis.patch.yml` file-URL plugin format, where
 the bundled Cordis adapter mounts both the `dtw` stdio MCP client and the
 `desktop-world` Skill provider from one verified package. Other DSH versions
 should use their supported MCP client and Skill provider schemas.
+
+## Permissions
+
+In DSH's workspace-write mode, reading the registration and receipt and
+downloading and checking files under an allowed temporary directory can use the
+normal shell. On macOS the bootstrap needs an approved shell for managed DTW
+execution and access to `~/Library/Application Support/DesktopWorld`.
+Even a legacy managed binary's `--help` can need write access to its store locks.
+The bootstrap's native setup also needs permission to write the active patch
+when it registers automatically.
+
+If setup returns a manual registration step, request one-time authorization
+for the backup and update of `~/.dsh/profiles/desktop/cordis.patch.yml`. Save
+the pending receipt in the workspace. After restart, use the live MCP tools in
+DSH. The final `setup confirm` needs store access to commit and collect.
+For a recorded automatic registration on macOS/Linux it also needs to read
+the active patch and lock its directory. If the lock is busy, retry
+confirmation after the profile operation finishes.
+The permission for shell commands is separate from the macOS Accessibility
+and Screen Recording grants for DeepSeek Harness.
 
 ## Windows host execution and storage
 
@@ -36,12 +60,18 @@ authorization before retrying.
 
 ### DSH Desktop: one file-URL row
 
-In the running App's active Desktop profile, back up `cordis.patch.yml`
-(default: `~/.dsh/profiles/desktop/cordis.patch.yml`) and keep one
-`desktop-world-plugin` row whose `name` equals the receipt's `install.cordis_url`.
-On macOS/Linux, automatic setup requires the default DSH location, default
-profile pin, and standard YAML block. For a custom DSH home or profile, use the
-active profile's patch and follow the receipt's `next` action.
+On macOS/Linux, setup automatically updates the default profile's patch when it
+recognizes its structure and the existing DTW registration matches a verified
+managed package in the selected binding or a compatible legacy pin. It
+preserves unrelated YAML bytes and saves a private backup. An already matching
+patch goes directly to live verification. For a custom DSH home, an ambiguous
+overlay, complex YAML or unknown binding, follow the receipt's host action.
+
+For manual registration, back up the active `cordis.patch.yml` (default
+`~/.dsh/profiles/desktop/cordis.patch.yml`). Update the `name` of the single
+inserted `desktop-world-plugin` row to the receipt's `install.cordis_url`
+and validate the result. Insert a row only when the profile has no DTW
+registration.
 
 ```yaml
 - insert:
@@ -49,23 +79,23 @@ active profile's patch and follow the receipt's `next` action.
       name: 'file:///C:/Tools/desktop-world/cordis/index.mjs'
 ```
 
-Keep the complete package at its immutable store path. If the row already
-exists, update its `name` rather than inserting a duplicate row, and remove any
-stale standalone DTW MCP/Skill entries while preserving unrelated providers and
-Skill roots. Retain the first loader diagnostic if loading fails.
+Keep the complete package at its immutable store path. If the profile has
+competing DTW entries, identify the previous DTW-only route before changing
+it. Preserve unrelated providers, settings and Skill roots. Retain the first
+loader diagnostic if loading fails.
 
 Editing `cordis.patch.yml` is **not** a live reload in DSH Desktop: the running
 application keeps its earlier plugin instance active, and neither the Plugins
 refresh action nor a new conversation reloads an external patch. Save the patch
-once, retain the pending pin (`setup` reports `restart_required`), report
+once, record the completed patch update beside the pending receipt, report
 **prepared; waiting for DSH restart**, and ask the user for one normal
 quit/reopen after saving work. Never probe private RPCs, scan host binaries,
 toggle unrelated plugins, kill shared bridges, or spawn repeated verifiers to
 bypass that restart.
 
-After reopening DSH, perform one live check. A fresh verifier is only useful
-once the restarted host runs the new package; a standalone MCP handshake checks
-the binary, not DSH's own connection.
+After reopening DSH, [perform one live check](#verify-the-running-installation).
+If an existing chat retains an old tool snapshot, use a fresh chat in the
+reopened app for the check.
 
 The Cordis adapter delegates to DSH's `@deepseek-ai/dsh-mcp-client` and
 `@deepseek-ai/dsh-skill-filesystem` plugins, mounting one `dtw` MCP connection
@@ -124,26 +154,19 @@ Run these checks after DSH has restarted and loaded the updated registration.
 Keep the transaction pending until the live connection and `dtw` Skill match the
 intended package.
 
-On macOS / Linux (non-intrusive):
-
-```sh
-/absolute/managed/package/bin/dtw --version
-pgrep -fl '/absolute/managed/package/bin/dtw'
-```
-
-On Windows, inspect the running `dtw.exe` path and arguments in Task Manager.
-Process presence alone does not confirm the active DSH session exposes tools or
-that DTW isn't just running a temporary probe.
-
 In a DSH session:
 
-1. Discover DTW tools (typically `mcp__dtw__apps`, `mcp__dtw__exec`).
-2. Call `apps({state:"running"})`, pick an authorized non-document app ID, and
-   run `exec` with `source: "await app.look();"`.
-3. Load the `dtw` Skill, capture an authorized test window, and confirm the
-   screenshot image reaches the model (image delivery depends on DSH attachment
-   support and the selected model; start a new session after configuration or
-   preset changes).
+1. Load the `dtw` Skill and match its base directory to `install.skills_path`.
+   Check that the DSH-managed `dtw mcp` process uses `install.executable`
+   (process listing on macOS/Linux, Task Manager on Windows). Use
+   `install.version` to report the version.
+2. Call `apps` once, with a query for an authorized test app when known.
+   Use the returned ID for one `exec` with
+   `source: "await app.look(); await app.capture();"`. Check the observation
+   and that the image reaches the model. Some platforms can launch a stopped
+   app on `look()`. Only close the test app if this check launched it.
+3. After the live check passes, run `setup confirm` for the saved package.
+   If the connection, Skill or capture fails, keep the transaction pending.
 
 **Desktop is managed by the Electron app:** do not run
 `dsh --profile desktop --dump-config` (DSH rejects it for the Electron-managed
@@ -172,18 +195,20 @@ desktop applications; DSH decides connection sharing.
   name, executable path, and DSH bridge diagnostics before restarting.
 - Tool errors on capture/input: inspect TCC/native diagnostics rather than
   reinstalling.
-- Upgrades: finish active operations, point the existing registration to the new
-  package, restart DSH once, then resume and verify as described below. Keep
-  unrelated servers, settings, and Skill roots intact.
+- Upgrades: finish active operations, update the existing registration once,
+  restart DSH once, then verify and confirm.
 - Removal: remove DTW's inserted entry and any manual Skill registration. After
   the connections exit,
   [unbind the receipt's profile in its original store](package-management.md#remove-a-host-installation).
 
 ## Resume after restart and finish cleanup
 
-Save the setup receipt and store root before restart and report the pending
-restart step. After restart, [resume using the saved receipt](../install.md#use-the-setup-receipt),
-verify the live connection and `dtw` Skill once, then confirm that receipt.
+Save the receipt before restart. If the patch step succeeded, reopen DSH,
+verify the live connection and Skill, then
+[confirm the saved receipt](../install.md#use-the-setup-receipt).
+Use `setup resume` only to recover an interrupted or uncertain preparation.
+For a patch recorded by automatic registration, confirmation rechecks its DTW
+row before promoting the pending package.
 
 For upstream details, see DSH's
 [MCP client](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/mcp/mcp-client)

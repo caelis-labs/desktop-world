@@ -38,23 +38,33 @@ plugins, not DTW plugin manifest directories.
 
 ## Reload and verify
 
-After `dtw setup` updates `~/.config/opencode/opencode.jsonc` (or after manual
-editing), reload OpenCode and inspect its live connection:
+For the supported default OpenCode 2.3.0 scope on macOS/Linux, setup edits only
+the DTW pair and requests one reload if it writes the file. On a `verify`
+receipt, start a verification session in the intended OpenCode workspace. Run
+`opencode reload` once if the receipt asks you to reload, after a manual
+edit, or if the session still uses the previous package.
 
-```sh
-opencode reload
-opencode mcp list
-```
-
-Expect `Configuration reloaded` and `dtw connected`, then start a new session so
-the new tools and Skill snapshot load cleanly. Confirm live `apps` and `exec`
-tools, confirm Skill `dtw` resolves to the same managed package, and complete the
+Confirm live `apps` and `exec` tools, confirm Skill `dtw` resolves to the same
+managed package, and complete the
 [first-execution check](../install.md#check-the-installation) including a
-read-only observation and screenshot of an authorized test window. On macOS,
-follow the common Accessibility and Screen Recording guidance.
+read-only observation and screenshot of an authorized test window. Use
+`opencode mcp list` when diagnosing a connection failure.
 
 After those live checks pass,
-[confirm the setup receipt](../install.md#use-the-setup-receipt).
+[confirm the setup receipt](../install.md#use-the-setup-receipt). For a
+configuration recorded by setup, confirmation checks that both DTW entries
+still refer to the selected package and checks for overrides in the workspace
+recorded during preparation before promoting it.
+
+## Permissions
+
+Plan one authorized prepare command when the shell restricts writes to the
+workspace. OpenCode can write its data directory and logs even during CLI
+probes. Automatic registration also needs to back up and update the user JSONC
+outside the workspace. Confirmation needs access to the managed DTW store.
+For automatic registration it also reads the JSONC under its directory lock
+and checks the recorded workspace. On macOS, Accessibility and Screen Recording
+apply to the host that launches DTW.
 
 ## Upgrade or remove
 
