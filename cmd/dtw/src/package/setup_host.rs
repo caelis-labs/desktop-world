@@ -60,14 +60,20 @@ pub(super) enum ConfigLock {
     },
 }
 
-pub(super) fn check_config(host: &str, registered: &Value, install: &Value) -> Option<ConfigLock> {
+pub(super) fn check_config(
+    host: &str,
+    registered: &Value,
+    workspace: Option<&Path>,
+    install: &Value,
+) -> Option<ConfigLock> {
     match host {
         "dsh-desktop" => dsh::check_registration(registered, install)
             .map(|_lock| ConfigLock::Directory { _lock }),
-        "opencode" => opencode::check_registration(registered, install)
+        "opencode" => opencode::check_registration(registered, workspace?, install)
             .map(|_lock| ConfigLock::Directory { _lock }),
         #[cfg(unix)]
-        "pi" => pi::check_registration(registered, install).map(|_lock| ConfigLock::Pi { _lock }),
+        "pi" => pi::check_registration(registered, workspace?, install)
+            .map(|_lock| ConfigLock::Pi { _lock }),
         _ => None,
     }
 }
@@ -106,6 +112,11 @@ fn shell_path(path: &Path) -> String {
 
 fn action(next: &str) -> Value {
     json!({"state":"host_action_required","next":next})
+}
+
+fn manual_registration(mut outcome: Value) -> Value {
+    outcome["manual_registration"] = json!(true);
+    outcome
 }
 
 fn verify(next: &str) -> Value {

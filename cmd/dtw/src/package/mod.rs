@@ -294,6 +294,7 @@ impl Store {
         row["pending"] = json!(id);
         row.as_object_mut().unwrap().remove("setup_pending");
         row.as_object_mut().unwrap().remove("setup_config_path");
+        row.as_object_mut().unwrap().remove("setup_registration");
         row["updated_at"] = json!(now());
         self.update_host(name, &row)?;
         self.release_import(id);
@@ -315,6 +316,7 @@ impl Store {
         let fields = row.as_object_mut().unwrap();
         fields.remove("setup_pending");
         fields.remove("setup_config_path");
+        fields.remove("setup_registration");
         fields.remove("rollback");
         row["current"] = id;
         queue_current_backups(&mut row)?;

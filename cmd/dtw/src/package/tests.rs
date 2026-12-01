@@ -479,33 +479,24 @@ fn setup_serializes_registration_and_confirms_only_the_expected_verified_pin() {
     let b_id = digest(&b.join("SHA256SUMS")).unwrap();
     let prepare_a = setup_command(
         &root,
-        &[
-            "prepare",
-            "dsh-desktop",
-            "dsh-desktop",
-            &a_id,
-            text(&a).unwrap(),
-        ],
+        &["prepare", "caelis", "caelis", &a_id, text(&a).unwrap()],
         Some(&a.join("bin/dtw")),
         |host, install, previous, mode| {
-            assert_eq!(host, "dsh-desktop");
+            assert_eq!(host, "caelis");
             assert_eq!(mode, "new");
             assert_eq!(install["package_id"], a_id);
             assert!(previous.is_empty());
             let store = Store::open(&root).unwrap();
-            assert_eq!(
-                store.read_host("dsh-desktop").unwrap().unwrap()["pending"],
-                a_id
-            );
+            assert_eq!(store.read_host("caelis").unwrap().unwrap()["pending"], a_id);
             assert!(store
-                .activate("dsh-desktop")
+                .activate("caelis")
                 .unwrap_err()
                 .message
                 .contains("busy"));
             drop(store);
             assert!(setup_command(
                 &root,
-                &["confirm", "dsh-desktop", "dsh-desktop", &a_id],
+                &["confirm", "caelis", "caelis", &a_id],
                 None,
                 no_registration,
             )
@@ -518,15 +509,15 @@ fn setup_serializes_registration_and_confirms_only_the_expected_verified_pin() {
     .unwrap();
     assert_eq!(prepare_a["state"], "restart_required");
     assert_eq!(prepare_a["registration"]["backup"], "original");
-    let confirm_a = ["confirm", "dsh-desktop", "dsh-desktop", &a_id];
+    let confirm_a = ["confirm", "caelis", "caelis", &a_id];
     let first = setup_command(&root, &confirm_a, None, no_registration).unwrap();
     assert_eq!(first["state"], "completed");
     assert_eq!(first["binding"]["current"], a_id);
-    let path = root.join("hosts/dsh-desktop.json");
+    let path = root.join("hosts/caelis.json");
     let confirmed_bytes = fs::read(&path).unwrap();
     let prepare_current = setup_command(
         &root,
-        &["prepare", "dsh-desktop", "dsh-desktop", &a_id],
+        &["prepare", "caelis", "caelis", &a_id],
         None,
         |_, install, previous, mode| {
             assert_eq!(mode, "current");
@@ -545,13 +536,7 @@ fn setup_serializes_registration_and_confirms_only_the_expected_verified_pin() {
 
     let interrupted = setup_command(
         &root,
-        &[
-            "prepare",
-            "dsh-desktop",
-            "dsh-desktop",
-            &b_id,
-            text(&b).unwrap(),
-        ],
+        &["prepare", "caelis", "caelis", &b_id, text(&b).unwrap()],
         Some(&b.join("bin/dtw")),
         |_, _, previous, mode| {
             assert_eq!(mode, "new");
@@ -572,7 +557,7 @@ fn setup_serializes_registration_and_confirms_only_the_expected_verified_pin() {
         .contains("does not match expected package"));
     let resume = setup_command(
         &root,
-        &["resume", "dsh-desktop", "dsh-desktop"],
+        &["resume", "caelis", "caelis"],
         Some(&b.join("bin/dtw")),
         |_, _, previous, mode| {
             assert_eq!(mode, "resume");
@@ -607,7 +592,7 @@ fn setup_serializes_registration_and_confirms_only_the_expected_verified_pin() {
     let unknown = root.join("staging/user-notes");
     fs::write(&unknown, "preserve me").unwrap();
     fs::write(&member, "damaged").unwrap();
-    let confirm_b = ["confirm", "dsh-desktop", "dsh-desktop", &b_id];
+    let confirm_b = ["confirm", "caelis", "caelis", &b_id];
     assert!(setup_command(&root, &confirm_b, None, no_registration).is_err());
     assert!(root.join("packages").join(&a_id).exists());
     assert!(stage.exists() && old_wrapper.exists());
@@ -629,7 +614,7 @@ fn setup_serializes_registration_and_confirms_only_the_expected_verified_pin() {
                 && entry["error"].is_string()
         }));
     assert_eq!(fs::read_to_string(unknown).unwrap(), "preserve me");
-    assert_eq!(confirmed["binding"]["setup_host"], "dsh-desktop");
+    assert_eq!(confirmed["binding"]["setup_host"], "caelis");
     assert!(confirmed["binding"]["pending"].is_null());
 }
 
@@ -707,6 +692,7 @@ fn setup_reserves_custom_profiles_for_manual_registration() {
     )
     .unwrap();
     assert_eq!(manual["state"], "host_action_required");
+    assert_eq!(manual["registration"]["state"], "manual");
     assert_eq!(manual["package_id"], id);
     assert!(manual["next"].is_string());
     assert!(setup_command(
@@ -726,6 +712,63 @@ fn setup_reserves_custom_profiles_for_manual_registration() {
     assert_eq!(done["binding"]["setup_host"], "pi");
 }
 
+#[cfg(unix)]
+#[test]
+fn interrupted_config_registration_cannot_confirm_or_fall_back_to_manual() {
+    let t = Temp::new();
+    let root = t.0.join("store");
+    let old = fixture(&t.0, "0.6.4");
+    let source = fixture(&t.0, "0.6.5");
+    let old_id = digest(&old.join("SHA256SUMS")).unwrap();
+    let id = digest(&source.join("SHA256SUMS")).unwrap();
+    let host = "dsh-desktop";
+    let store = Store::open(&root).unwrap();
+    store.import(&old).unwrap();
+    store.bind(host, &old_id).unwrap();
+    store.activate(host).unwrap();
+    drop(store);
+    let patch = t.0.join("profile.patch.yml");
+    let prepared = setup_command(
+        &root,
+        &["prepare", host, host, &id, text(&source).unwrap()],
+        Some(&source.join("bin/dtw")),
+        |_, install, _, _| {
+            fs::write(&patch, install["cordis_url"].as_str().unwrap()).unwrap();
+            Err("Interrupted after the host write".into())
+        },
+    );
+    assert!(prepared
+        .unwrap_err()
+        .message
+        .contains("after the host write"));
+    let confirm = || setup_command(&root, &["confirm", host, host, &id], None, no_registration);
+    let binding = root.join("hosts/dsh-desktop.json");
+    let before = fs::read(&binding).unwrap();
+    assert!(confirm()
+        .unwrap_err()
+        .message
+        .contains("has not been reconciled"));
+    assert_eq!(fs::read(&binding).unwrap(), before);
+    let resumed = setup_command(
+        &root,
+        &["resume", host, host],
+        Some(&source.join("bin/dtw")),
+        |_, _, _, _| Ok(json!({"state":"host_action_required","manual_registration":true})),
+    )
+    .unwrap();
+    assert_eq!(resumed["registration"]["state"], "reconciling");
+    assert!(confirm()
+        .unwrap_err()
+        .message
+        .contains("has not been reconciled"));
+    let store = Store::open(&root).unwrap();
+    let row = store.read_host(host).unwrap().unwrap();
+    assert_eq!(row["current"], old_id);
+    assert_eq!(row["pending"], id);
+    assert!(store.package(&old_id).unwrap().exists());
+}
+
+#[cfg(unix)]
 #[test]
 fn dsh_default_setup_reconciles_legacy_pins_and_rejects_competing_bindings() {
     let t = Temp::new();

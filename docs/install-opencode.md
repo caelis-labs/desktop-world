@@ -53,16 +53,18 @@ read-only observation and screenshot of an authorized test window. Use
 After those live checks pass,
 [confirm the setup receipt](../install.md#use-the-setup-receipt). For a
 configuration recorded by setup, confirmation checks that both DTW entries
-still refer to the selected package before promoting it.
+still refer to the selected package and checks for overrides in the workspace
+recorded during preparation before promoting it.
 
 ## Permissions
 
 Plan one authorized prepare command when the shell restricts writes to the
 workspace. OpenCode can write its data directory and logs even during CLI
 probes. Automatic registration also needs to back up and update the user JSONC
-outside the workspace. The final `setup confirm` needs access to the managed
-DTW store. On macOS, Accessibility and Screen Recording apply to the host that
-launches DTW.
+outside the workspace. Confirmation needs access to the managed DTW store.
+For automatic registration it also reads the JSONC under its directory lock
+and checks the recorded workspace. On macOS, Accessibility and Screen Recording
+apply to the host that launches DTW.
 
 ## Upgrade or remove
 

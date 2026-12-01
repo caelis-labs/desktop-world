@@ -50,6 +50,49 @@ fn dsh_peer_profile(host: &str, profile: &str) -> Option<&'static str> {
     }
 }
 
+fn checks_config(host: &str) -> bool {
+    cfg!(unix) && matches!(host, "dsh-desktop" | "opencode" | "pi")
+}
+
+fn checks_workspace(host: &str) -> bool {
+    checks_config(host) && matches!(host, "opencode" | "pi")
+}
+
+fn recorded_workspace(record: &Value) -> Result<&Path> {
+    let path = record["workspace"]
+        .as_str()
+        .map(Path::new)
+        .ok_or("Setup has no recorded workspace. Run setup resume in the original workspace.")?;
+    if !path.is_absolute()
+        || !path.is_dir()
+        || !path.canonicalize().is_ok_and(|resolved| resolved == path)
+    {
+        return Err(
+            "The recorded setup workspace is no longer accessible at its original path.".into(),
+        );
+    }
+    Ok(path)
+}
+
+fn lock_confirmed_registration(
+    host: &str,
+    profile: &str,
+    record: &Value,
+    install: &Value,
+) -> Result<Option<setup_host::ConfigLock>> {
+    match record["state"].as_str() {
+        Some("manual") => Ok(None),
+        Some("host_managed") if !checks_config(host) && automatic_profile(host, profile) => Ok(None),
+        Some("config") if checks_config(host) && automatic_profile(host, profile) => {
+            let workspace = checks_workspace(host).then(|| recorded_workspace(record)).transpose()?;
+            setup_host::check_config(host, &record["path"], workspace, install)
+                .map(Some)
+                .ok_or_else(|| format!("{host} registration changed or could not be read. Verify the active configuration and retry confirmation.").into())
+        }
+        _ => Err("Pending registration has not been reconciled. Run setup resume in the original workspace before confirmation.".into()),
+    }
+}
+
 pub fn run(args: &[String]) -> Result<Value> {
     run_with(
         args,
@@ -148,10 +191,8 @@ pub(super) fn run_with(
             }
             let install = store.recipe(&id)?;
             if pending.is_some() {
-                let _registration_lock = row.get("setup_config_path").map(|path| {
-                    setup_host::check_config(host, path, &install)
-                        .ok_or_else(|| format!("{host} registration changed or could not be read. Verify the active configuration and retry confirmation."))
-                }).transpose()?;
+                let _registration_lock =
+                    lock_confirmed_registration(host, profile, &row["setup_registration"], &install)?;
                 row["setup_host"] = json!(host);
                 row = store.promote_pending(profile, row)?;
             } else {
@@ -179,6 +220,21 @@ pub(super) fn run_with(
             "current"
         } else {
             "new"
+        };
+        let automatic = automatic_profile(host, profile);
+        let guarded = automatic && checks_config(host);
+        let prior_registration = row["setup_registration"].clone();
+        let workspace = if automatic && checks_workspace(host) {
+            let cwd = std::env::current_dir().and_then(fs::canonicalize).map_err(io_error)?;
+            let path = super::text(&cwd)?;
+            if !prior_registration["workspace"].is_null()
+                && recorded_workspace(&prior_registration)? != cwd
+            {
+                return Err(format!("Resume this setup from its recorded workspace: {}", prior_registration["workspace"].as_str().unwrap()).into());
+            }
+            Some(path.to_owned())
+        } else {
+            None
         };
         let source_package = if let Some(source) = source {
             let source = Path::new(source);
@@ -228,7 +284,6 @@ pub(super) fn run_with(
             }
         }
 
-        let automatic = automatic_profile(host, profile);
         let mut previous: Vec<_> = current
             .filter(|previous| automatic && *previous != id)
             .map(|previous| store.recipe(previous))
@@ -252,12 +307,20 @@ pub(super) fn run_with(
             row["setup_pending"] = json!(id);
             queue_current_backups(&mut row)?;
             row.as_object_mut().unwrap().remove("setup_backups");
-            row.as_object_mut().unwrap().remove("setup_config_path");
         }
-        if mode == "new" || (mode == "resume" && row.get("setup_host").is_none()) {
+        let prior_manual = prior_registration["state"] == "manual";
+        if mode != "current" {
+            // Persist the in-flight state before releasing the store lock.
+            // A host write and its resulting receipt cannot commit together.
+            row["setup_registration"] = json!({"state":"reconciling"});
+            if let Some(workspace) = &workspace {
+                row["setup_registration"]["workspace"] = json!(workspace);
+            }
+            if mode == "new" || row.get("setup_host").is_none() {
+                row["updated_at"] = json!(now());
+            }
             row["setup_host"] = json!(host);
             row["pending"] = json!(id);
-            row["updated_at"] = json!(now());
             store.update_host(profile, &row)?;
             store.release_import(&id);
         }
@@ -286,13 +349,8 @@ pub(super) fn run_with(
                 _ => {}
             }
         }
-        let mut saved = false;
         if let Some(path) = outcome["config_path"].as_str() {
             result["registration"]["path"] = json!(path);
-            if mode != "current" && row["setup_config_path"] != path {
-                row["setup_config_path"] = json!(path);
-                saved = true;
-            }
         }
         for key in ["copy_path", "previous_copy_path", "previous_source"] {
             if let Some(path) = outcome[key].as_str() {
@@ -308,11 +366,26 @@ pub(super) fn run_with(
                 package_id(sha256)?;
                 if mode != "current" {
                     record_backup(&mut row, &id, backup, sha256);
-                    saved = true;
                 }
             }
         }
-        if saved {
+        if mode != "current" {
+            let record = &mut row["setup_registration"];
+            if let Some(path) = outcome["config_path"].as_str().filter(|_| guarded) {
+                record["state"] = json!("config");
+                record["path"] = json!(path);
+            } else if !automatic || (outcome["manual_registration"] == true && (mode == "new" || prior_manual)) {
+                record["state"] = json!("manual");
+            } else if !guarded {
+                record["state"] = json!("host_managed");
+            } else {
+                let next = result["next"].as_str().unwrap_or_default();
+                result["next"] = json!(format!("{next} Reconcile the pending registration with setup resume before confirming."));
+            }
+            result["registration"]["state"] = record["state"].clone();
+            if let Some(workspace) = workspace {
+                result["registration"]["workspace"] = json!(workspace);
+            }
             store.update_host(profile, &row)?;
         }
         Ok(metadata(result))

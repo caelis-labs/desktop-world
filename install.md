@@ -49,7 +49,7 @@ Act on the JSON `state`; do not probe several routes in parallel:
 | --- | --- |
 | `verify` | Follow the receipt's `next` and any `next_action` for a host reload or fresh session. Use the **actual host connection**. Match the loaded Skill and running executable to `install` (for a host-managed copy, use its recorded identity). Call `apps` once, targeting an authorized test app or listing running apps. Use an unchanged returned ID in one `exec` with `await app.look(); await app.capture();` and check the result and image. Do not send test input or capture a user's unrelated documents. |
 | `restart_required` | Save the receipt, report **prepared, waiting for restart**, and ask for one normal restart after the user saves work. Follow the host's next action after reopening. DSH Desktop goes directly to live verification. |
-| `host_action_required` | Follow `next` and any returned `next_action` using the matching host guide. Keep the pending pin. After a manual DSH patch update, record the completed registration with the receipt, request one restart, then go directly to live verification. |
+| `host_action_required` | Follow `next` and any returned `next_action` using the matching host guide. Keep the pending pin. If `registration.state` is `reconciling`, run `setup resume` after resolving the blocker. For a DSH receipt with `registration.state` set to `manual`, record the completed patch update, request one restart, then go directly to live verification. |
 
 ## Use the setup receipt
 
@@ -57,7 +57,7 @@ Save the receipt and the absolute store root before a host action or restart. Ru
 
 Pass `--store` with `receipt.store_root` so all commands use the original store. For an older receipt without this field, derive it from `receipt.install.package_path` of the form `<store>/packages/<package_id>/payload`.
 
-- Run `setup resume HOST PROFILE` when the host guide calls for registration reconciliation or when recovering an interrupted or uncertain setup. Check the returned host, profile and package ID against the saved receipt. For a known DSH registration, start with live verification after reopening.
+- Run `setup resume HOST PROFILE` when the host guide calls for registration reconciliation or when recovering an interrupted or uncertain setup. For OpenCode and Pi, resume from the original workspace. Check the returned host, profile and package ID against the saved receipt. For a known DSH registration, start with live verification after reopening.
 - Run `setup confirm HOST PROFILE PACKAGE_ID` once after successful **live** verification. Confirmation commits the pin, cleans up verified automatic backups and collects unused managed packages. Report `install.version`, the final state and any collection errors. If live verification fails, leave the transaction pending. Use package inventory or additional probes only when diagnosing a specific failure.
 
 ## Host-specific guides

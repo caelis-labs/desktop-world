@@ -245,16 +245,45 @@ def setup_transition(root, out, binaries, packages, versions):
     url_a = cold['install']['cordis_url'].encode('ascii')
     patch_a = initial_patch + b"- insert:\n    - id: desktop-world-plugin\n      name: '" + url_a + b"'\n"
     check_patch(cold, initial_patch, patch_a)
+    pin = store / 'hosts' / f'{profile_id}.json'
     if writes_profile:
         import fcntl
         directory_fd = os.open(profile, os.O_RDONLY)
         try:
             fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            blocked = setup(managed_a, version_a, 'confirm', id_a, state='completed', package_id=id_a)
-            assert blocked['collection']['registration_error'], blocked
-            assert all(backup.exists() for backup in backups), backups
+            pin_before = file_state(pin)
+            host_before = host_files(home)
+            blocked = run(managed_a, 'setup', 'confirm', host, profile_id, id_a, '--store', store)
+            assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+            assert 'registration changed or could not be read' in json.loads(blocked.stderr)['error']['message']
+            binding(managed_a, current=None, pending=id_a)
+            assert host_files(home) == host_before and file_state(pin) == pin_before
         finally:
             os.close(directory_fd)
+
+        # Keep the owned backup queued after a successful promotion by making
+        # its mode fail the cleanup proof. Then exercise cleanup on the
+        # committed row while the directory lock is held.
+        backup, = backups
+        backup.chmod(0o400)
+        first = setup(managed_a, version_a, 'confirm', id_a, state='completed', package_id=id_a)
+        assert first['collection']['registration_error'] and first['binding']['setup_cleanup'], first
+        binding(managed_a, current=id_a, pending=None)
+        backup.chmod(0o600)
+        directory_fd = os.open(profile, os.O_RDONLY)
+        try:
+            fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            pin_before = file_state(pin)
+            host_before = host_files(home)
+            blocked = setup(managed_a, version_a, 'confirm', id_a, state='completed', package_id=id_a)
+            assert blocked['collection']['registration_error'], blocked
+            assert blocked['binding']['setup_cleanup'] == first['binding']['setup_cleanup'], blocked
+            assert host_files(home) == host_before and file_state(pin) == pin_before
+        finally:
+            os.close(directory_fd)
+        retry = setup(managed_a, version_a, 'confirm', id_a, state='completed', package_id=id_a)
+        assert 'registration_error' not in retry['collection'], retry
+        check_backups_collected()
     else:
         setup(managed_a, version_a, 'confirm', id_a, state='completed', package_id=id_a)
     binding(managed_a, current=id_a, pending=None)
@@ -268,8 +297,23 @@ def setup_transition(root, out, binaries, packages, versions):
     check_patch(upgrade, patch_a, patch_b)
 
     host_before = host_files(home)
-    pin = store / 'hosts' / f'{profile_id}.json'
-    pin_before = file_state(pin)
+    pin_bytes = pin.read_bytes()
+    if writes_profile:
+        # The patch is already updated, but the setup process may have
+        # stopped before recording its registration result.
+        row = json.loads(pin_bytes)
+        for registration in (None, {'state': 'reconciling'}):
+            if registration is None:
+                row.pop('setup_registration', None)
+            else:
+                row['setup_registration'] = registration
+            write(pin, row)
+            before = file_state(pin)
+            interrupted = run(managed_b, 'setup', 'confirm', host, profile_id, id_b, '--store', store)
+            assert interrupted.returncode == 2, (interrupted.stdout, interrupted.stderr)
+            assert 'registration has not been reconciled' in json.loads(interrupted.stderr)['error']['message']
+            assert file_state(pin) == before and host_files(home) == host_before
+            assert managed_a.is_file()
     # With the unlaunched executable absent, the original package can neither
     # verify nor run. The installed A manager must resume through managed B.
     parked = out / 'parked-source-b-executable'
@@ -279,7 +323,8 @@ def setup_transition(root, out, binaries, packages, versions):
     finally:
         parked.rename(extracted_b)
     assert resumed['install'] == upgrade['install'], resumed
-    assert host_files(home) == host_before and file_state(pin) == pin_before
+    assert host_files(home) == host_before and pin.read_bytes() == pin_bytes
+    pin_before = file_state(pin)
 
     mismatch = run(managed_b, 'setup', 'confirm', host, profile_id, id_a, '--store', store)
     assert mismatch.returncode == 2, (mismatch.stdout, mismatch.stderr)
@@ -319,6 +364,8 @@ def setup_transition(root, out, binaries, packages, versions):
     binding(managed_a, current=id_a, pending=None)
     check_backups_collected()
     assert not managed_b.exists(), managed_b
+    if writes_profile:
+        workspace_confirmation(root, env, source_a, bootstrap_a, id_a)
     return {
         'scope': 'Disposable DSH profile patch and CLI package checks' if writes_profile else
                  'Disposable DSH profile, host action receipt and CLI package checks',
@@ -326,12 +373,60 @@ def setup_transition(root, out, binaries, packages, versions):
         'versions': [version_a, version_b],
         'version_changed': version_a != version_b,
         'cases': ['cold prepare', 'source-free resume with no writes', 'exact confirm mismatch',
-                  *(['retry blocked backup cleanup across an upgrade'] if writes_profile else []),
+                  *(['locked registration rejects confirmation without side effects',
+                     'retry blocked backup cleanup on a committed transaction',
+                     'interrupted registration requires reconciliation before confirmation',
+                     'confirmation checks the original OpenCode workspace'] if writes_profile else []),
                   'immediate backup cleanup', 'collect after the old runtime lease ends',
                   'standalone import survives another profile confirmation until bind',
                   'downgrade from a verified source',
                   'same package with no host writes'],
     }
+
+
+def workspace_confirmation(root, base_env, source, binary, package_id):
+    env = dict(base_env)
+    env.pop('XDG_CONFIG_HOME', None)
+    cli = Path(env['PATH']) / 'opencode'
+    cli.write_text("""#!/bin/sh
+case "$*" in
+  --version) printf 'opencode v2.3.0\\n' ;;
+  'debug paths') printf 'home %s\\nconfig %s/.config/opencode\\n' "$HOME" "$HOME" ;;
+  reload) printf 'Configuration reloaded\\n' ;;
+  *) exit 2 ;;
+esac
+""", encoding='utf-8')
+    cli.chmod(0o700)
+    project_a, project_b = root / 'workspace A', root / 'workspace B'
+    project_a.mkdir()
+    project_b.mkdir()
+    store = root / 'workspace store'
+
+    def setup(executable, workspace, command, *arguments):
+        return subprocess.run(
+            [str(executable), 'setup', command, 'opencode', 'opencode', *map(str, arguments),
+             '--store', str(store)],
+            cwd=workspace, env=env, capture_output=True, encoding='utf-8', timeout=20)
+
+    result = setup(binary, project_a, 'prepare', package_id, source)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    receipt = json.loads(result.stdout)
+    assert receipt['state'] == 'verify' and receipt['registration']['state'] == 'config', receipt
+    assert Path(receipt['registration']['workspace']) == project_a, receipt
+    managed = receipt['install']['executable']
+    pin = store / 'hosts/opencode.json'
+    before = file_state(pin)
+    override = project_a / 'opencode.jsonc'
+    override.write_text('{}\n', encoding='utf-8')
+    rejected = setup(managed, project_b, 'confirm', package_id)
+    assert rejected.returncode == 2, (rejected.stdout, rejected.stderr)
+    assert 'registration changed or could not be read' in json.loads(rejected.stderr)['error']['message']
+    assert file_state(pin) == before
+    override.unlink()
+    confirmed = setup(managed, project_b, 'confirm', package_id)
+    assert confirmed.returncode == 0, (confirmed.stdout, confirmed.stderr)
+    row = json.loads(confirmed.stdout)
+    assert row['binding']['current'] == package_id and row['binding']['pending'] is None, row
 
 
 def agy_swap_transition(root, out, binaries, packages, versions):

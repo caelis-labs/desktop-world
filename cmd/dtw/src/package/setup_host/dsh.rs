@@ -27,12 +27,12 @@ fn default_scope(home: &Path, env: impl Fn(&str) -> Option<OsString>) -> bool {
 }
 
 fn manual(reason_code: &str) -> Value {
-    json!({
+    super::manual_registration(json!({
         "state":"host_action_required",
         "reason_code":reason_code,
         "next_action":"register",
         "next":REVIEW_PROFILE,
-    })
+    }))
 }
 
 fn registered() -> Value {
@@ -271,7 +271,14 @@ fn edit_profile(home: &Path, url: &str, previous: &[&str], mode: Mode) -> Option
         os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     };
 
-    let (path, _directory_lock) = lock_profile_patch(home, url)?;
+    let (path, directory_lock) = open_profile_patch(home, url)?;
+    if directory_lock.try_lock().is_err() {
+        return Some(super::host_action(
+            "dsh_patch_lock_unavailable",
+            "check_host_access",
+            "Wait for the DSH profile operation to finish and check access to its configuration directory, then run setup resume.",
+        ));
+    }
     let dir = path.parent()?;
     let (original, metadata) = read_patch(&path)?;
     let Edit::Write(updated) = plan_edit(&original, url, previous, mode)? else {
@@ -330,7 +337,7 @@ fn edit_profile(home: &Path, url: &str, previous: &[&str], mode: Mode) -> Option
 }
 
 #[cfg(unix)]
-fn lock_profile_patch(home: &Path, url: &str) -> Option<(std::path::PathBuf, std::fs::File)> {
+fn open_profile_patch(home: &Path, url: &str) -> Option<(std::path::PathBuf, std::fs::File)> {
     use std::{
         fs,
         os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -365,7 +372,6 @@ fn lock_profile_patch(home: &Path, url: &str) -> Option<(std::path::PathBuf, std
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(&dir)
         .ok()?;
-    lock.try_lock().ok()?;
     Some((dir.join("cordis.patch.yml"), lock))
 }
 
@@ -399,7 +405,8 @@ fn read_patch(path: &Path) -> Option<(String, std::fs::Metadata)> {
 
 #[cfg(unix)]
 fn check_patch(home: &Path, path: &Path, url: &str) -> Option<std::fs::File> {
-    let (current, lock) = lock_profile_patch(home, url)?;
+    let (current, lock) = open_profile_patch(home, url)?;
+    lock.try_lock().ok()?;
     if current != path {
         return None;
     }
@@ -511,6 +518,13 @@ mod tests {
         fs::create_dir_all(&profile).unwrap();
         let path = profile.join("cordis.patch.yml");
         fs::write(&path, "[]\n").unwrap();
+        let (_, lock) = open_profile_patch(&home, NEW).unwrap();
+        lock.try_lock().unwrap();
+        let blocked = edit_profile(&home, NEW, &[], Mode::New).unwrap();
+        assert_eq!(blocked["reason_code"], "dsh_patch_lock_unavailable");
+        assert_eq!(blocked["manual_registration"], Value::Null);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[]\n");
+        drop(lock);
         let first = edit_profile(&home, NEW, &[], Mode::New).unwrap();
         assert_eq!(first["state"], "restart_required");
         let backup = first["backup"].as_str().unwrap();

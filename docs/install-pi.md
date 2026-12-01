@@ -49,15 +49,17 @@ Complete the [first-execution check](../install.md#check-the-installation),
 including read-only observation and a screenshot of an authorized test window,
 and grant macOS Accessibility and Screen Recording permissions if prompted.
 Then [confirm the setup receipt](../install.md#use-the-setup-receipt).
-Confirmation rechecks a settings file recorded by setup.
+Confirmation rechecks the recorded settings file and checks for scope conflicts
+in the workspace recorded during preparation.
 
 ## Permissions
 
 Prepare may need authorization to run Pi and access
 `~/.pi/agent/settings.json`, its lock and the managed DTW store. Keep any
 project trust decision in Pi's normal approval flow. Final confirmation needs
-DTW store access. macOS Accessibility and Screen Recording apply to the
-launching host.
+DTW store access. For automatic registration it also reads the recorded
+settings and workspace and takes Pi's temporary `settings.json.lock`.
+macOS Accessibility and Screen Recording apply to the launching host.
 
 ## Upgrade or remove
 

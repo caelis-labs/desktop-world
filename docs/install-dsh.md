@@ -28,6 +28,9 @@ If setup returns a manual registration step, request one-time authorization
 for the backup and update of `~/.dsh/profiles/desktop/cordis.patch.yml`. Save
 the pending receipt in the workspace. After restart, use the live MCP tools in
 DSH. The final `setup confirm` needs store access to commit and collect.
+For a recorded automatic registration on macOS/Linux it also needs to read
+the active patch and lock its directory. If the lock is busy, retry
+confirmation after the profile operation finishes.
 The permission for shell commands is separate from the macOS Accessibility
 and Screen Recording grants for DeepSeek Harness.
 

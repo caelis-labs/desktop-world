@@ -1,4 +1,7 @@
-use super::{action, cli::HostCli, home, host_action, shell_path, variable_set, verify_live, Mode};
+use super::{
+    action, cli::HostCli, home, host_action, manual_registration, shell_path, variable_set,
+    verify_live, Mode,
+};
 use serde_json::{json, Value};
 use std::{env, fs, io, path::Path};
 
@@ -12,7 +15,7 @@ pub(super) fn register(package: &Path, previous: Option<&Path>, mode: Mode) -> V
         return action("Select a verified DTW package that includes the native Pi extension and matching bundled Skill, then rerun setup.");
     }
     if variable_set("PI_CODING_AGENT_DIR") {
-        return action(REVIEW);
+        return manual_registration(action(REVIEW));
     }
     let Some(home) = home().and_then(|path| fs::canonicalize(path).ok()) else {
         return action(REVIEW);
@@ -53,17 +56,21 @@ fn pi(
     run: impl Fn(&[&str]) -> Option<Vec<u8>>,
 ) -> Value {
     if !scope_clear(home, cwd) {
-        return host_action("pi_scope", "review_registration", REVIEW);
+        return manual_registration(host_action("pi_scope", "review_registration", REVIEW));
     }
     let status = || personal_status(home, package, previous);
     let Some(first) = status() else {
-        return host_action("pi_registration_conflict", "review_registration", REVIEW);
+        return manual_registration(host_action(
+            "pi_registration_conflict",
+            "review_registration",
+            REVIEW,
+        ));
     };
     let Some(version) = run(&["--version"]) else {
         return host_action("pi_cli_unavailable", "check_host_access", "Check Pi CLI access, including its user settings and lock files, before retrying setup.");
     };
     if !std::str::from_utf8(&version).is_ok_and(|version| version.trim() == "1.5.2") {
-        return action("Confirm the installed Pi version and package scope, then follow the native Pi installation in docs/install-pi.md.");
+        return manual_registration(action("Confirm the installed Pi version and package scope, then follow the native Pi installation in docs/install-pi.md."));
     }
     if first == Registration::Exact {
         return record_settings(home, verify_live(VERIFY));
@@ -127,7 +134,7 @@ fn scope_clear(home: &Path, cwd: &Path) -> bool {
 }
 
 fn finish_pi_install(package: &Path) -> Value {
-    host_action("pi_install_uncertain", "check_registration", &format!("Wait for any prior Pi install to finish before running another command. Check `pi list` in the intended scope. If it confirms this managed DTW package is still absent and no other DTW registration exists, run `pi install {}` once. Load the registration in Pi and verify the live connection before confirming.", shell_path(package)))
+    host_action("pi_install_uncertain", "check_registration", &format!("Wait for any prior Pi install to finish before running another command. Check `pi list` in the intended scope. If it confirms this managed DTW package is still absent and no other DTW registration exists, run `pi install {}` once. Run setup resume to reconcile the registration, then verify the live connection before confirming.", shell_path(package)))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -325,15 +332,18 @@ fn owned_settings_directories(home: &Path) -> Option<u32> {
 }
 
 #[cfg(unix)]
-pub(super) fn check_registration(registered: &Value, install: &Value) -> Option<SettingsLock> {
+pub(super) fn check_registration(
+    registered: &Value,
+    workspace: &Path,
+    install: &Value,
+) -> Option<SettingsLock> {
     if variable_set("PI_CODING_AGENT_DIR") {
         return None;
     }
     let home = home()?.canonicalize().ok()?;
-    let cwd = env::current_dir().ok()?.canonicalize().ok()?;
     check_settings(
         &home,
-        &cwd,
+        workspace,
         Path::new(registered.as_str()?),
         super::package_path(install).ok()?,
     )
@@ -556,6 +566,9 @@ mod tests {
             assert_eq!(setup()["next_action"], "verify_live");
             assert!(check_settings(&fixture.0, &fixture.0, &settings, &package).is_some());
             assert!(check_settings(&fixture.0, &fixture.0, &settings, &previous).is_none());
+            let workspace = fixture.0.join("workspace");
+            fs::create_dir_all(workspace.join(".pi")).unwrap();
+            assert!(check_settings(&fixture.0, &workspace, &settings, &package).is_none());
             assert!(!lock.exists());
         }
         #[cfg(not(unix))]

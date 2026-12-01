@@ -17,12 +17,16 @@ pub(super) fn register(
     }
 }
 
-pub(super) fn check_registration(registered: &Value, install: &Value) -> Option<std::fs::File> {
+pub(super) fn check_registration(
+    registered: &Value,
+    workspace: &Path,
+    install: &Value,
+) -> Option<std::fs::File> {
     #[cfg(unix)]
-    return supported::check_registration(registered, install);
+    return supported::check_registration(registered, workspace, install);
     #[cfg(not(unix))]
     {
-        let _ = (registered, install);
+        let _ = (registered, workspace, install);
         None
     }
 }
@@ -31,7 +35,8 @@ pub(super) fn check_registration(registered: &Value, install: &Value) -> Option<
 mod supported {
     use super::super::config::{read_config, same_config, write_new, JsoncSpans};
     use super::super::{
-        backup, cli::HostCli, home, host_action, package_path, variable_set, verify_live,
+        backup, cli::HostCli, home, host_action, manual_registration, package_path, variable_set,
+        verify_live,
     };
     use super::{action, Mode, Path, Value};
     use serde_json::json;
@@ -73,8 +78,15 @@ mod supported {
         previous: Option<&Value>,
         mode: Mode,
     ) -> Value {
-        let Some((home, cwd)) = automatic_scope() else {
-            return host_action("opencode_scope", "review_registration", REVIEW_SCOPE);
+        let Some(home) = default_home() else {
+            return manual_registration(host_action(
+                "opencode_scope",
+                "review_registration",
+                REVIEW_SCOPE,
+            ));
+        };
+        let Ok(cwd) = env::current_dir().and_then(fs::canonicalize) else {
+            return action(REVIEW_SCOPE);
         };
         let Some(cli) = HostCli::find("opencode") else {
             return action("Put the installed OpenCode 2.3.0 binary on an absolute PATH outside the workspace, then rerun setup.");
@@ -90,7 +102,7 @@ mod supported {
                     .ok()
                     .and_then(|path| Pair::managed(path, recipe))
                 else {
-                    return action(REVIEW_PAIR);
+                    return manual_registration(action(REVIEW_PAIR));
                 };
                 Some(pair)
             }
@@ -101,14 +113,11 @@ mod supported {
         })
     }
 
-    fn automatic_scope() -> Option<(PathBuf, PathBuf)> {
+    fn default_home() -> Option<PathBuf> {
         if SCOPE_OVERRIDES.iter().any(|key| variable_set(key)) {
             return None;
         }
-        Some((
-            home()?.canonicalize().ok()?,
-            env::current_dir().ok()?.canonicalize().ok()?,
-        ))
+        home()?.canonicalize().ok()
     }
 
     fn register_default(
@@ -129,22 +138,26 @@ mod supported {
                 }
             })
         {
-            return action(REVIEW_SCOPE);
+            return manual_registration(action(REVIEW_SCOPE));
         }
         if (mode == Mode::Current || previous.is_some()) && absent(&dir.join(FILE)) {
-            return action(REVIEW_PAIR);
+            return manual_registration(action(REVIEW_PAIR));
         }
         let Some(version) = run(&["--version"]) else {
             return host_action("opencode_cli_unavailable", "check_host_access", "Check OpenCode CLI access, including its data directory and logs, before retrying setup.");
         };
         if output_line(&version) != Some("opencode v2.3.0") {
-            return action("Confirm the installed OpenCode version. Automatic registration supports the documented OpenCode 2.3.0 host. Use docs/install-opencode.md for manual registration in other versions or forks.");
+            return manual_registration(action("Confirm the installed OpenCode version. Automatic registration supports the documented OpenCode 2.3.0 host. Use docs/install-opencode.md for manual registration in other versions or forks."));
         }
-        if !run(&["debug", "paths"])
-            .as_deref()
-            .is_some_and(|output| paths_match(output, home, &dir))
-        {
-            return action(REVIEW_SCOPE);
+        let Some(paths) = run(&["debug", "paths"]) else {
+            return host_action(
+                "opencode_cli_unavailable",
+                "check_host_access",
+                "Check OpenCode CLI access before retrying setup.",
+            );
+        };
+        if !paths_match(&paths, home, &dir) {
+            return manual_registration(action(REVIEW_SCOPE));
         }
         let path = dir.join(FILE);
         let record_config = |mut result: Value| {
@@ -175,14 +188,19 @@ mod supported {
                     None => result,
                 }
             }
+            Err(next @ (REVIEW_SCOPE | REVIEW_PAIR)) => manual_registration(action(next)),
             Err(next) => action(next),
         }
     }
 
-    pub(super) fn check_registration(registered: &Value, install: &Value) -> Option<fs::File> {
-        let (home, cwd) = automatic_scope()?;
+    pub(super) fn check_registration(
+        registered: &Value,
+        workspace: &Path,
+        install: &Value,
+    ) -> Option<fs::File> {
+        let home = default_home()?;
         let desired = Pair::managed(package_path(install).ok()?, install)?;
-        check_config(&home, &cwd, Path::new(registered.as_str()?), &desired)
+        check_config(&home, workspace, Path::new(registered.as_str()?), &desired)
     }
 
     fn check_config(home: &Path, cwd: &Path, path: &Path, desired: &Pair) -> Option<fs::File> {

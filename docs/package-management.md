@@ -19,12 +19,16 @@ coordinates the immutable store and **one** host/profile:
 - `setup resume HOST PROFILE` reconciles an interrupted or pending registration
   without network access. A known DSH registration proceeds directly to live
   verification after reopening.
+  Resume an interrupted OpenCode or Pi setup from its original workspace.
 - After live verification passes, `setup confirm HOST PROFILE PACKAGE_ID`
   promotes `pending → current`. It removes verified backups from this
   transaction, including automatic DSH Desktop, OpenCode and Pi config backups, and
   immediately collects eligible packages and temporary entries from the store.
-  For a recorded DSH, OpenCode or Pi config it also checks that registration still
-  matches.
+  A pending transaction needs a completed registration record or an explicit
+  manual handoff. An interrupted or older pending setup without that record
+  must be reconciled with `setup resume`. Confirmation checks the recorded
+  DSH, OpenCode or Pi configuration before it promotes the pin. OpenCode and Pi
+  checks use the workspace recorded during preparation.
   A downgrade uses the verified package from the corresponding GitHub Release.
 
 [Use the setup receipt](../install.md#use-the-setup-receipt) for resume and
