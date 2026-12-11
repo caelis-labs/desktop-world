@@ -801,7 +801,8 @@ impl NativeBackend {
         let validation = validation.or_else(|| execution_scoped.then(||
             json!({"operation":"validate_execution_focus","target":original,"_execution_scope_callback":true})));
         // This first validation rejects stale refs before spawning a scene.
-        self.validate_window(&original, call)
+        let original_surface = self
+            .validate_window(&original, call)
             .map_err(|error| (error, false))?;
         let guard = validation
             .as_ref()
@@ -834,10 +835,14 @@ impl NativeBackend {
             // A scene registers only the selected surface in its own generation.
             // Revalidate the resident binding after acquisition to link both
             // identities without repeating optional app-wide discovery.
-            let local = bind_scene_target(&original, |request| {
-                self.rpc_on(&scene.worker, request, call)
-                    .map_err(|(error, _)| error)
-            })
+            let local = bind_scene_target(
+                &original,
+                original_surface["inset_sheet"] == true,
+                |request| {
+                    self.rpc_on(&scene.worker, request, call)
+                        .map_err(|(error, _)| error)
+                },
+            )
             .map_err(|error| (error, false))?;
             let before = self
                 .validate_window(&original, call)
@@ -919,13 +924,16 @@ fn retire_worker(worker: &Worker, error: Error) -> Error {
 }
 fn bind_scene_target(
     original: &Value,
+    inset_sheet: bool,
     bind: impl FnOnce(Value) -> Result<Value, Error>,
 ) -> Result<Value, Error> {
     let original = parse_target(original)?;
-    let inventory = bind(
-        json!({"operation":"bind_window", "app":app_json(&original.app),
-        "native_id":original.native_id}),
-    )?;
+    let mut request = json!({"operation":"bind_window", "app":app_json(&original.app),
+        "native_id":original.native_id});
+    if inset_sheet {
+        request["inset_sheet"] = json!(true);
+    }
+    let inventory = bind(request)?;
     if inventory
         .get("error")
         .is_some_and(|error| !error.is_string())
@@ -2589,12 +2597,14 @@ for line in sys.stdin:
             "native_id":42,"generation":55});
         let mut local = original.clone();
         local["generation"] = json!(99); // Scene generation is deliberately independent.
-        for associated in [false, true] {
-            let result = bind_scene_target(&original, |request| {
-                assert_eq!(
-                    request,
-                    json!({"operation":"bind_window", "app":original["app"], "native_id":42})
-                );
+        for (associated, inset_sheet) in [(false, false), (true, false), (false, true)] {
+            let result = bind_scene_target(&original, inset_sheet, |request| {
+                let mut expected =
+                    json!({"operation":"bind_window", "app":original["app"], "native_id":42});
+                if inset_sheet {
+                    expected["inset_sheet"] = json!(true);
+                }
+                assert_eq!(request, expected);
                 Ok(selected_scene_inventory(&[local.clone()], associated))
             });
             assert_eq!(result, Ok(local.clone()));
@@ -2607,12 +2617,12 @@ for line in sys.stdin:
             "native_id":42,"generation":55});
         for error in [Error::TimedOut, Error::Cancelled, Error::TargetChanged] {
             assert_eq!(
-                bind_scene_target(&original, |_| Err(error.clone())),
+                bind_scene_target(&original, false, |_| Err(error.clone())),
                 Err(error)
             );
         }
         assert_eq!(
-            bind_scene_target(&original, |_| Ok(
+            bind_scene_target(&original, false, |_| Ok(
                 json!({"error":"target_changed", "message":"Selected surface closed"})
             )),
             Err(Error::NativeFailure {
@@ -2621,12 +2631,12 @@ for line in sys.stdin:
             })
         );
         assert_eq!(
-            bind_scene_target(&original, |_| Ok(
+            bind_scene_target(&original, false, |_| Ok(
                 json!({"error":{"code":"target_changed"}})
             )),
             Err(Error::InvalidObservation)
         );
-        assert!(bind_scene_target(&json!({}), |_| panic!(
+        assert!(bind_scene_target(&json!({}), false, |_| panic!(
             "Malformed target cannot start scene discovery"
         ))
         .is_err());
