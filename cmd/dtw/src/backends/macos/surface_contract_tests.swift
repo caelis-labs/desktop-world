@@ -801,6 +801,22 @@ private func checkExecutableAliases() throws {
     surfaceCheck(canonicalAppExecutable(alias.path, registered: {
         (root.appendingPathComponent("Wrong.app").path, executable.path)
     }) == alias.path)
+    let cloneRoot = root.appendingPathComponent("X").path
+    let cloneBundle = cloneRoot + "/dev.test.browser.code_sign_clone/code_sign_clone.fixture/Browser.app.bundle"
+    let cloneExecutable = cloneBundle + "/Contents/MacOS/Browser"
+    func matchingClone(_ path: String, identifier: String = "dev.test.browser") -> String? {
+        codeSignCloneBundle(path, root: cloneRoot, registeredBundle: bundle.path,
+                            identifier: identifier, executableName: "Browser")
+    }
+    try fm.createDirectory(atPath: cloneBundle + "/Contents/MacOS", withIntermediateDirectories: true)
+    try Data("older browser binary".utf8).write(to: URL(fileURLWithPath: cloneExecutable))
+    surfaceCheck(!sameExecutableFile(executable.path, cloneExecutable))
+    surfaceCheck(matchingClone(cloneExecutable) == cloneBundle)
+    surfaceCheck(matchingClone(cloneExecutable, identifier: "dev.test.other") == nil)
+    surfaceCheck(matchingClone(cloneBundle + "/Contents/MacOS/Other") == nil)
+    surfaceCheck(matchingClone(cloneRoot + "/Browser.app.bundle/Contents/MacOS/Browser") == nil)
+    surfaceCheck(matchingClone(cloneBundle + "/Contents/Helpers/Browser.app.bundle/Contents/MacOS/Browser") == nil)
+    surfaceCheck(matchingClone(cloneExecutable.replacingOccurrences(of: "/X/", with: "/other/")) == nil)
     try fm.removeItem(at: executable)
     surfaceCheck(canonicalAppExecutable(alias.path, registered: { candidate }) == alias.path)
     for kernel in [impostor.path, "/usr/bin/tool",
@@ -811,7 +827,7 @@ private func checkExecutableAliases() throws {
     }
 }
 try checkExecutableAliases()
-print("Executable alias contracts passed (real hard link, impostor, missing file and nested helper)")
+print("Executable alias contracts passed (hard link, code-sign clone, mismatched paths and nested helper)")
 
 
 // Retry only complete read-only inventories after a typed cannotComplete. Each

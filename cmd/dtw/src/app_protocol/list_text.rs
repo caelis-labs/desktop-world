@@ -108,12 +108,16 @@ pub(super) fn apps(rows: &Value) -> Option<String> {
         known_fields(row, &["app", "name", "running", "instances"])?;
         let id = quoted(row.get("app")?.as_str()?);
         let name = quoted(row.get("name")?.as_str()?);
-        let running = row.get("running")?.as_bool()?;
-        let state = if running { "running" } else { "stopped" };
+        let state = match row.get("running")? {
+            Value::Bool(true) => "running",
+            Value::Bool(false) => "stopped",
+            Value::Null => "unknown",
+            _ => return None,
+        };
         let mut line = format!("{id} {name} {state}");
         if let Some(count) = row.get("instances") {
             let count = count.as_u64()?;
-            if running || count != 0 {
+            if state == "running" || count != 0 {
                 write!(line, " instances={count}").unwrap();
             }
         }
@@ -175,6 +179,12 @@ mod tests {
         )));
         assert!(text.contains("\\n\\u0085\\u2028\\u202e"));
         assert!(apps(&json!([{"app":"a","name":"A","running":true,"extra":1}])).is_none());
+    }
+
+    #[test]
+    fn unproven_app_state_is_rendered_as_unknown() {
+        let rows = json!([{"app":"a","name":"A","running":null,"instances":0}]);
+        assert!(apps(&rows).unwrap().ends_with("\"a\" \"A\" unknown"));
     }
 
     #[test]

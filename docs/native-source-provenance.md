@@ -128,9 +128,13 @@ DTW obtains only that PID's registered executable/bundle URLs as a candidate.
 It accepts the candidate only if its innermost bundle matches the registered
 bundle and both executable paths are regular files with the same device/inode.
 The surrounding kernel birth-stamp checks remain unchanged. Ordinary app and
-nested helper paths never enter this normalization; no global Launch Services
-lookup, parent-app guess or broad `.app.bundle` admission is used. Real hard-link,
-different-inode, missing-file and helper regression controls cover the boundary.
+nested helper paths bypass this normalization. After an in-place app update,
+the clone can still run from a different inode. DTW associates it with the
+installed bundle when the kernel path has the expected per-user code-sign
+clone layout, the PID's registration names the installed bundle, and both
+Info.plists agree with the registration's identifier and executable name.
+The process identity retains the actual clone executable path in this case.
+Hard-link, updated-clone and mismatched-path controls exercise these checks.
 
 The per-request metadata cache replaces repeated Info.plist reads within one
 request. It does not cache process existence across requests. Unlike the donor's
@@ -138,8 +142,10 @@ deduplication policy, the catalog retains every qualifying, proven process
 instance instead of choosing the lowest PID for a bundle. It excludes unreadable
 processes, non-bundle executables, `LSUIElement`/`LSBackgroundOnly` bundles and
 nonstandard-root bundles without an ordinary WindowServer window. Catalog
-coverage is explicitly incomplete. It uses neither NSWorkspace's running-app
-cache nor AX, screenshot capture or permission prompts.
+coverage is explicitly incomplete. The MCP app listing and target resolution
+also check running registrations for processes without proof. A matching
+unproven registration appears as unknown in discovery and blocks launch
+admission. App inventory performs no AX, screenshot capture or permission prompts.
 
 Swift ARC strong references replace the donor's explicit `CFRetain`/`CFRelease`
 wrappers. A registered semantic window holds its native AX object; a published observation
