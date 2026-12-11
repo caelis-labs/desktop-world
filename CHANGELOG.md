@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.1](https://github.com/caelis-labs/desktop-world/compare/v0.7.0...v0.7.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **macos:** discover running apps backed by code-sign clones ([#154](https://github.com/caelis-labs/desktop-world/issues/154)) ([2d04046](https://github.com/caelis-labs/desktop-world/commit/2d040460e8342296aedaa615fc187cb900675450))
+* **macos:** route input to inset native sheets ([#157](https://github.com/caelis-labs/desktop-world/issues/157)) ([56493e7](https://github.com/caelis-labs/desktop-world/commit/56493e7cd083387e03e47964ec99b94fdb254be7))
+
 ## [0.7.0](https://github.com/caelis-labs/desktop-world/compare/v0.6.5...v0.7.0) (2026-12-01)
 
 
