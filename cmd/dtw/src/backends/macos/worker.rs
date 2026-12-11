@@ -399,19 +399,19 @@ fn native_modal_input(validation: &Value) -> Result<bool, Value> {
         .map(|modal| modal || validation["native_open_panel"] == true)
 }
 
-fn native_menu_click(
+fn native_point_press(
     request: &Value,
     x: f64,
     y: f64,
     send: impl FnOnce(&Value, bool) -> Value,
 ) -> Value {
-    let mut menu = request.clone();
-    menu["operation"] = json!("try_native_menu_click");
-    menu["screen_x"] = json!(x);
-    menu["screen_y"] = json!(y);
+    let mut press = request.clone();
+    press["operation"] = json!("try_native_point_press");
+    press["screen_x"] = json!(x);
+    press["screen_y"] = json!(y);
     // NativeStore owns AX actions and this process's bound target. The scene
     // extension is a separate entry point for SCK and pointer presentation.
-    send(&menu, false)
+    send(&press, false)
 }
 
 fn middle_click_candidate(request: &Value) -> bool {
@@ -479,11 +479,17 @@ fn background(
         ));
     }
     if !keyboard {
-        if op == "click"
-            && before["input_framework"] == "appkit"
+        let point_press = op == "click"
             && request["button"].as_str().unwrap_or("left") == "left"
-            && request["count"].as_u64().unwrap_or(1) == 1
-        {
+            && request["count"].as_u64().unwrap_or(1) == 1;
+        let inset_sheet = before["inset_sheet"] == true;
+        if inset_sheet && !point_press {
+            return BackgroundAttempt::Completed(rejected(
+                json!({"error":"unsupported_capability","message":"This sheet requires an unmodified single click on a verified button"}),
+                &op,
+            ));
+        }
+        if point_press && (inset_sheet || before["input_framework"] == "appkit") {
             if !scene_worker {
                 return BackgroundAttempt::Completed(rejected(
                     json!({"error":"invalid_request","message":"Pointer input needs its scene owner"}),
@@ -493,11 +499,22 @@ fn background(
             if let Err(error) = admit_scene(request, leased) {
                 return BackgroundAttempt::Completed(rejected(error, &op));
             }
-            let mut selected = native_menu_click(request, x, y, &native);
-            if selected["native_menu"] != false {
-                trace_route(request, "native", "menu_point_press");
-                selected["delivery"] = delivery(Some("semantic"), Some("native_menu_point"));
+            let mut selected = native_point_press(request, x, y, &native);
+            if selected["native_point"] != false {
+                let route = if inset_sheet || selected["point_kind"] == "sheet" {
+                    "native_sheet_point"
+                } else {
+                    "native_menu_point"
+                };
+                trace_route(request, "native", route);
+                selected["delivery"] = delivery(Some("semantic"), Some(route));
                 return BackgroundAttempt::Completed(selected);
+            }
+            if inset_sheet {
+                return BackgroundAttempt::Completed(rejected(
+                    json!({"error":"semantic_window_unavailable","message":"No verified sheet button for this point"}),
+                    &op,
+                ));
             }
         }
         if op == "drag" && before["surface_owner"]["pid"] == request["target"]["app"]["pid"] {
@@ -530,12 +547,20 @@ fn background(
     } else {
         false
     };
-    // NSRemoteView file panels consume session keyboard events, not events
-    // addressed to their AppKit host. The real ESC regression proves that even
-    // an already-frontmost host can ACK delivery without closing the panel.
-    // Decline before CUA primes a key window or posts a payload; ordinary native
-    // dialogs and text fields retain their addressed keyboard opportunities.
-    if keyboard && before["native_open_panel"] == true {
+    if op == "keypress" && before["inset_sheet"] == true {
+        let mut cancel = request.clone();
+        cancel["operation"] = json!("try_sheet_cancel");
+        let mut result = native(&cancel, false);
+        if result["native_cancel"] != false {
+            trace_route(request, "native", "native_sheet_cancel");
+            result["delivery"] = delivery(Some("semantic"), Some("native_sheet_cancel"));
+            return BackgroundAttempt::Completed(result);
+        }
+    }
+    // Remote file panels consume session keyboard events. An inset sheet's CG
+    // backing ID also cannot address its AX keyboard receiver. Use the exact
+    // foreground focus route before priming a key window or posting a payload.
+    if keyboard && (before["native_open_panel"] == true || before["inset_sheet"] == true) {
         return BackgroundAttempt::Declined("native_modal_keyboard".into());
     }
     let mut directed_chrome_hover = false;
@@ -1325,22 +1350,22 @@ mod tests {
     }
 
     #[test]
-    fn menu_pixels_use_the_bound_native_action_bridge_once() {
+    fn point_presses_use_the_bound_native_action_bridge_once() {
         let request = json!({"operation":"click", "target":{"app":{"pid":7,"generation":8},"native_id":9},
             "deadline_unix_ms":123456,"screen_x":1,"screen_y":2});
         for reply in [
-            json!({"native_menu":false}),
-            json!({"native_menu":true,"dispatch":"dispatched","evidence":"unverified"}),
-            json!({"native_menu":true,"dispatch":"unknown","evidence":"unverified","error":"ax_action_failed"}),
+            json!({"native_point":false}),
+            json!({"native_point":true,"point_kind":"sheet","dispatch":"dispatched","evidence":"unverified"}),
+            json!({"native_point":true,"point_kind":"menu","dispatch":"unknown","evidence":"unverified","error":"ax_action_failed"}),
         ] {
             let calls = std::cell::Cell::new(0);
-            let result = native_menu_click(&request, 42.5, -71.25, |sent, scene| {
+            let result = native_point_press(&request, 42.5, -71.25, |sent, scene| {
                 calls.set(calls.get() + 1);
                 assert!(
                     !scene,
-                    "AX menu actions belong to NativeStore, not the SCK extension"
+                    "AX presses belong to NativeStore, not the SCK extension"
                 );
-                assert_eq!(sent["operation"], "try_native_menu_click");
+                assert_eq!(sent["operation"], "try_native_point_press");
                 assert_eq!(sent["target"], request["target"]);
                 assert_eq!(sent["deadline_unix_ms"], request["deadline_unix_ms"]);
                 assert_eq!(sent["screen_x"], 42.5);
@@ -1354,6 +1379,65 @@ mod tests {
             assert_eq!(calls.get(), 1);
         }
         assert_eq!(request["operation"], "click");
+    }
+
+    #[test]
+    fn inset_sheet_without_a_verified_button_never_falls_back_to_addressed_click() {
+        let target = json!({"app":{"pid":7,"generation":8},"native_id":9});
+        let bounds = json!([10, 20, 100, 100]);
+        let owner = json!({"pid":7,"generation":8});
+        let mut request = json!({"operation":"click","target":target,"bounds":bounds,
+            "screen_x":42.5,"screen_y":60.0,"deadline_unix_ms":now_ms() + 3000});
+        let mut leased = true;
+        let calls = RefCell::new(Vec::new());
+        let result = background(&mut request, &mut leased, true, |sent, _| {
+            let operation = sent["operation"].as_str().unwrap();
+            calls.borrow_mut().push(operation.to_owned());
+            match operation {
+                "validate_background" => json!({"target":target,"bounds":bounds,
+                    "surface_owner":owner,"inset_sheet":true}),
+                "try_native_point_press" => json!({"native_point":false}),
+                _ => panic!("unexpected sheet input via {operation}"),
+            }
+        });
+        let BackgroundAttempt::Completed(reply) = result else {
+            panic!("unproven sheet click fell through")
+        };
+        assert_eq!(reply["dispatch"], "not_dispatched");
+        assert_eq!(reply["error"], "semantic_window_unavailable");
+        assert_eq!(
+            *calls.borrow(),
+            ["validate_background", "try_native_point_press"]
+        );
+    }
+
+    #[test]
+    fn inset_sheet_escape_keeps_the_native_cancel_receipt() {
+        let target = json!({"app":{"pid":7,"generation":8},"native_id":9});
+        let mut request = json!({"operation":"keypress","target":target,"keys":["ESC"]});
+        let mut leased = false;
+        let calls = RefCell::new(Vec::new());
+        let result = background(&mut request, &mut leased, false, |sent, _| {
+            let operation = sent["operation"].as_str().unwrap();
+            calls.borrow_mut().push(operation.to_owned());
+            match operation {
+                "validate_background" => json!({"target":target,"bounds":[10,20,100,100],
+                    "surface_owner":{"pid":7,"generation":8},"inset_sheet":true,
+                    "background_requires_foreground":true}),
+                "try_sheet_cancel" => {
+                    assert_eq!(sent["keys"], json!(["ESC"]));
+                    json!({"dispatch":"dispatched","evidence":"unverified"})
+                }
+                _ => panic!("unexpected sheet input via {operation}"),
+            }
+        });
+        let BackgroundAttempt::Completed(reply) = result else {
+            panic!("native cancel fell through to keyboard input")
+        };
+        assert_eq!(reply["dispatch"], "dispatched");
+        assert_eq!(reply["evidence"], "unverified");
+        assert_eq!(reply["delivery"]["reason"], "native_sheet_cancel");
+        assert_eq!(*calls.borrow(), ["validate_background", "try_sheet_cancel"]);
     }
 
     #[test]

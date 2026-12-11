@@ -801,6 +801,7 @@ private func selectedSurfaceRecord(_ rows: [[String: Any]], id: CGWindowID) thro
 }
 
 private func selectedSurfaceCandidate<Root>(_ rows: [[String: Any]], id: CGWindowID, pid: Int32,
+    requireAssociation: Bool = false,
     birth: (Int32) throws -> UInt64?, associate: (CGRecord) throws -> Root?,
     refresh: (CGWindowID) throws -> [[String: Any]]) throws
     -> (record: CGRecord, title: String, association: (birth: UInt64, root: Root)?) {
@@ -808,7 +809,7 @@ private func selectedSurfaceCandidate<Root>(_ rows: [[String: Any]], id: CGWindo
     let title = String((rows[0][kCGWindowName as String] as? String ?? "").prefix(512))
     // The caller verifies the logical app's birth before and after this read.
     // Same-PID backing surfaces require no AX availability/foreign attribution.
-    if record.pid == pid { return (record, title, nil) }
+    if record.pid == pid && !requireAssociation { return (record, title, nil) }
     guard let before = try birth(record.pid) else {
         throw failure("stale_window", "Selected surface owner identity is unavailable")
     }
@@ -2257,12 +2258,22 @@ private func windowProbePending(_ error: NativeFailure) -> String? {
     }
 }
 
+private struct AssociatedRoot {
+    let element: AXUIElement
+    let insetSheet: Bool
+
+    func matches(_ other: AssociatedRoot) -> Bool {
+        insetSheet == other.insetSheet && CFEqual(element, other.element)
+    }
+}
+
 private struct SurfaceAssociation {
     let ownerPID: Int32
     let ownerBirth: UInt64
     // Public AX may proxy a service-owned surface into its client application.
     // Retain both identities; never relabel the WindowServer owner as the app.
-    let root: AXUIElement
+    let client: AssociatedRoot
+    var root: AXUIElement { client.element }
 }
 
 private enum AssociationProofScope {
@@ -2433,6 +2444,41 @@ func associatedGeometry(_ ax: CGRect, _ surface: CGRect) -> Bool {
         abs(ax.width - surface.width) <= 2 && abs(ax.height - surface.height) <= 2
 }
 
+private func insetSheetGeometry(_ sheet: CGRect, backing: CGRect) -> Bool {
+    !sheet.isEmpty && backing.contains(sheet) && backing != sheet
+        && abs(sheet.midX - backing.midX) <= 2 && abs(sheet.midY - backing.midY) <= 2
+}
+
+private func focusedInsetSheet(_ surface: CGRecord, app: NativeApp, _ deadline: Deadline) throws
+    -> (element: AXUIElement, bounds: CGRect)? {
+    guard surface.pid == app.pid, surface.onscreen,
+          let sheet = axElement(try axAttribute(AXUIElementCreateApplication(app.pid), kAXFocusedWindowAttribute, deadline)),
+          try axPID(sheet, deadline) == app.pid,
+          try axAttribute(sheet, kAXRoleAttribute, deadline) as? String == kAXSheetRole,
+          let rect = try axRect(sheet, deadline), insetSheetGeometry(rect, backing: surface.bounds) else { return nil }
+    return (sheet, rect)
+}
+
+// A focused attached sheet can have an AX window number with no WindowServer
+// row. Its visible same-process backing may include padding around the content.
+// This finds a candidate. The caller must still prove the live hit and pixel.
+private func attachedSheetForBacking(_ surface: CGRecord, app: NativeApp,
+                                     _ context: RequestContext) throws -> AXUIElement? {
+    let deadline = context.deadline
+    guard let (sheet, rect) = try focusedInsetSheet(surface, app: app, deadline),
+          let parent = axElement(try axAttribute(sheet, kAXParentAttribute, deadline)),
+          try axPID(parent, deadline) == app.pid,
+          try axAttribute(parent, kAXRoleAttribute, deadline) as? String == kAXWindowRole else { return nil }
+    let parentID = try axWindowID(parent, deadline)
+    let sheetID = try axWindowID(sheet, deadline)
+    guard parentID != surface.id, sheetID != surface.id, parentID != sheetID,
+          try cgWindowRows(deadline, only: sheetID).isEmpty,
+          let parentCG = try readyModalSurface(cgWindowRows(deadline, only: parentID), id: parentID),
+          parentCG.pid == app.pid, parentCG.bounds.contains(rect),
+          try completeModalChildren(parent, context).contains(where: { CFEqual($0, sheet) }) else { return nil }
+    return sheet
+}
+
 // Optional discovery has not established a logical-app relation at this point.
 // A hit naming our app is not yet a complete surface ownership proof. Typed
 // AX availability failures omit that unproven surface with partial coverage.
@@ -2457,7 +2503,7 @@ private func unprovenAssociationProbe<Value>(check: () throws -> Void,
 // logical client. An unrelated same-title/service-name window grants nothing.
 private func associatedClientRoot(_ surface: CGRecord, app: NativeApp,
                                    _ context: RequestContext,
-                                   proofScope: AssociationProofScope = .full) throws -> AXUIElement? {
+                                   proofScope: AssociationProofScope = .full) throws -> AssociatedRoot? {
     guard dtwAccessibilityGranted(request: true), surface.onscreen else { return nil }
     let points = [CGPoint(x: surface.bounds.midX, y: surface.bounds.midY),
                   CGPoint(x: surface.bounds.minX + min(12, surface.bounds.width / 3),
@@ -2480,10 +2526,19 @@ private func associatedClientRoot(_ surface: CGRecord, app: NativeApp,
             guard try axPID(cursor, context.deadline) == app.pid else { break }
             let role = try axAttribute(cursor, kAXRoleAttribute, context.deadline) as? String
             if [kAXWindowRole, kAXSheetRole, kAXMenuRole].contains(role ?? "") {
-                if let rect = try axRect(cursor, context.deadline), associatedGeometry(rect, surface.bounds),
-                   try proofScope.provePixels({ try delegatedAssociatedPoint(point, surface: surface, app: app, context) }) {
+                guard let rect = try axRect(cursor, context.deadline) else { break }
+                let insetSheet = role == kAXSheetRole && surface.pid == app.pid
+                    && insetSheetGeometry(rect, backing: surface.bounds)
+                let matches: Bool
+                if insetSheet {
+                    matches = try rect.contains(point) && attachedSheetForBacking(surface, app: app, context)
+                        .map { CFEqual($0, cursor) } == true
+                } else {
+                    matches = associatedGeometry(rect, surface.bounds)
+                }
+                if matches, try proofScope.provePixels({ try delegatedAssociatedPoint(point, surface: surface, app: app, context) }) {
                     try context.verify(app)
-                    return cursor
+                    return AssociatedRoot(element: cursor, insetSheet: insetSheet)
                 }
                 break
             }
@@ -3982,7 +4037,7 @@ private final class NativeStore: @unchecked Sendable {
         let sameAssociation: Bool
         if let previous, let association {
             sameAssociation = previous.ownerPID == association.ownerPID && previous.ownerBirth == association.ownerBirth
-                && CFEqual(previous.root, association.root)
+                && previous.client.matches(association.client)
         } else { sameAssociation = previous == nil && association == nil }
         let target = try (sameAssociation ? windows[slot] : nil)
             ?? NativeTarget(app: app, nativeID: record.id, generation: nextGeneration())
@@ -4005,26 +4060,31 @@ private final class NativeStore: @unchecked Sendable {
             throw failure("invalid_request", "Invalid selected window identity")
         }
         let id = CGWindowID(rawID)
+        let insetSheet = request["inset_sheet"] as? Bool == true
         return try readInventorySnapshot(app, context) { current in
             let source = try cgWindowRows(current.deadline, only: id)
-            let selected = try selectedSurfaceCandidate(source, id: id, pid: app.pid,
+            let selected = try selectedSurfaceCandidate(source, id: id, pid: app.pid, requireAssociation: insetSheet,
                 birth: { try current.startStamp($0) },
-                associate: { try associatedClientRoot($0, app: app, current) },
+                associate: { record -> AssociatedRoot? in
+                    guard let root = try associatedClientRoot(record, app: app, current),
+                          !insetSheet || root.insetSheet else { return nil }
+                    return root
+                },
                 refresh: { try cgWindowRows(current.deadline, only: $0) })
             let (_, baseCoverage) = try surfaceInventory(source, pid: app.pid)
             var coverage = baseCoverage
             coverage["scope"] = "selected_surface"
-            coverage["associated_count"] = selected.association == nil ? 0 : 1
+            coverage["associated_count"] = selected.association != nil && selected.record.pid != app.pid ? 1 : 0
             coverage["association_complete"] = false
             coverage["association_probe_failures"] = 0
             coverage["association_error_codes"] = [Int32]()
             try current.verify(app)
             try current.deadline.check()
             var association = selected.association.map {
-                SurfaceAssociation(ownerPID: selected.record.pid, ownerBirth: $0.birth, root: $0.root)
+                SurfaceAssociation(ownerPID: selected.record.pid, ownerBirth: $0.birth, client: $0.root)
             }
             let slot = WindowSlot(app: app, id: id)
-            if selected.record.pid == app.pid, let retained = windows[slot],
+            if association == nil, selected.record.pid == app.pid, let retained = windows[slot],
                let clientMenu = associatedSurfaces[slot] {
                 // A scoped bind must not erase a client menu's proven AX root
                 // merely because its backing surface has the same PID.
@@ -4088,14 +4148,15 @@ private final class NativeStore: @unchecked Sendable {
                       let live = try exactSurfaceRecord(cgWindowRows(context.deadline, only: record.id), expected: record),
                       live.bounds == record.bounds else { continue }
                 let sameProcess = record.pid == app.pid
-                if sameProcess, try axAttribute(root, kAXRoleAttribute, context.deadline) as? String != kAXMenuRole { continue }
+                if sameProcess, !root.insetSheet,
+                   try axAttribute(root.element, kAXRoleAttribute, context.deadline) as? String != kAXMenuRole { continue }
                 let alreadyListed = candidates.contains(where: { $0.0.id == record.id })
                 if sameProcess && !alreadyListed { continue }
                 guard associated[record.id] == nil,
                       !alreadyListed || sameProcess else {
                     throw failure("target_changed", "Associated surface identity duplicated during enumeration; list windows again")
                 }
-                associated[record.id] = SurfaceAssociation(ownerPID: record.pid, ownerBirth: birth, root: root)
+                associated[record.id] = SurfaceAssociation(ownerPID: record.pid, ownerBirth: birth, client: root)
                 if !alreadyListed {
                     candidates.append((live, String((source.first { ($0[kCGWindowNumber as String] as? UInt32) == record.id }?[kCGWindowName as String] as? String ?? "").prefix(512))))
                 }
@@ -4131,6 +4192,9 @@ private final class NativeStore: @unchecked Sendable {
                 if let focused = try nativeFocusedWindow(application, pid: app.pid, deadline: focusDeadline) {
                     let id = try axWindowID(focused, focusDeadline)
                     if candidates.contains(where: { $0.0.id == id }) { keyboardWindow = id }
+                    else if let proxy = associated.first(where: { $0.value.client.insetSheet && CFEqual($0.value.root, focused) }) {
+                        keyboardWindow = proxy.key
+                    }
                     else if !source.contains(where: { ($0[kCGWindowNumber as String] as? UInt32) == id }),
                             try cgWindowRows(context.deadline, only: id).compactMap(cgRecord)
                                 .contains(where: { $0.id == id && $0.pid == app.pid }) {
@@ -4394,12 +4458,12 @@ private final class NativeStore: @unchecked Sendable {
         for candidate in candidates {
             guard let birth = try context.startStamp(candidate.pid),
                   let associatedRoot = try associatedClientRoot(candidate, app: anchor.app, context),
-                  CFEqual(associatedRoot, root),
+                  CFEqual(associatedRoot.element, root),
                   try context.startStamp(candidate.pid) == birth,
                   let live = try exactSurfaceRecord(cgWindowRows(context.deadline, only: candidate.id), expected: candidate),
                   live.bounds == candidate.bounds, live.onscreen else { continue }
             let title = String((rows.first { ($0[kCGWindowNumber as String] as? UInt32) == live.id }?[kCGWindowName as String] as? String ?? "").prefix(512))
-            proven.append((live, title, SurfaceAssociation(ownerPID: live.pid, ownerBirth: birth, root: root)))
+            proven.append((live, title, SurfaceAssociation(ownerPID: live.pid, ownerBirth: birth, client: associatedRoot)))
         }
         return proven.count == 1 ? proven[0] : nil
     }
@@ -4420,10 +4484,10 @@ private final class NativeStore: @unchecked Sendable {
             throw failure("target_changed", "WindowServer no longer proves the requested surface owner")
         }
         if let association {
-            guard try retainedAssociationMatches(association.root, ownerBirth: association.ownerBirth,
+            guard try retainedAssociationMatches(association.client, ownerBirth: association.ownerBirth,
                 birth: { try context.startStamp(association.ownerPID) },
                 root: { try associatedClientRoot(record, app: target.app, context, proofScope: associationScope) },
-                equal: CFEqual) else {
+                equal: { $0.matches($1) }) else {
                 throw failure("stale_window", "Associated surface owner or public AX client relation changed; list windows again")
             }
         }
@@ -4435,6 +4499,10 @@ private final class NativeStore: @unchecked Sendable {
         let associated = associatedSurfaces[WindowSlot(app: target.app, id: target.nativeID)]
         return ["pid": associated?.ownerPID ?? target.app.pid,
                 "generation": associated?.ownerBirth ?? target.app.generation]
+    }
+
+    private func isInsetSheet(_ target: NativeTarget) -> Bool {
+        associatedSurfaces[WindowSlot(app: target.app, id: target.nativeID)]?.client.insetSheet == true
     }
 
     private func inputFramework(_ target: NativeTarget, _ context: RequestContext) throws -> String {
@@ -4537,14 +4605,16 @@ private final class NativeStore: @unchecked Sendable {
         }
         guard matched.count == 1, let element = matched.first else {
             if let candidate = try controlCandidate() { return candidate }
-            throw failure("semantic_window_unavailable", "No unique supported AX window matches this system surface")
+            throw failure("semantic_window_unavailable",
+                          matched.isEmpty ? "No AX window is proven for this system surface" : "Multiple AX windows match this system surface",
+                          details: ["ax_matches": matched.count])
         }
         let ordinary = try readModalSnapshot(phase: phase, scope: .targetRoot, isTarget: true, read: {
             try supportedRoot(element)
         })
         guard ordinary else {
             if let candidate = try controlCandidate() { return candidate }
-            throw failure("semantic_window_unavailable", "No unique supported AX window matches this system surface")
+            throw failure("semantic_window_unavailable", "The matching AX window has an unsupported or unreadable role or owner")
         }
         if let retained = semanticWindows[slot], !CFEqual(retained.element, element) {
             throw failure("stale_observation", "AX window identity changed; observe this surface again")
@@ -6697,21 +6767,21 @@ private final class NativeStore: @unchecked Sendable {
         throw failure("invalid_request", "Missing native menu path")
     }
 
-    private func menuSemanticAction(_ action: String, element: AXUIElement, request: [String: Any],
-                                    target: NativeTarget, context: RequestContext,
-                                    verifyReady: () throws -> Void) throws -> [String: Any] {
-        guard let result = try dtwWithInputAdmission({
+    private func scopedAXAction(_ action: String, element: AXUIElement, request: [String: Any],
+                                target: NativeTarget, context: RequestContext,
+                                verifyReady: () throws -> Void) throws -> [String: Any] {
+        try performSemanticPress(deadline: context.deadline, actionName: action, preflight: {
             try self.requireExecutionForeground(request, target, context)
             try context.verify(target.app)
             try verifyReady()
-            return try performSemanticPress(deadline: context.deadline, actionName: action, setTimeout: {
-                AXUIElementSetMessagingTimeout(element, $0)
-            }, dispatch: {
+        }, setTimeout: {
+            AXUIElementSetMessagingTimeout(element, $0)
+        }, dispatch: {
+            dtwWithInputAdmission {
                 self.executionFocus?.anchor.admitInput()
                 return AXUIElementPerformAction(element, action as CFString)
-            })
-        }) else { throw failure("closed", "Native input admission is closed") }
-        return result
+            }
+        })
     }
 
     private func invokeMenu(_ request: [String: Any]) -> [String: Any] {
@@ -6733,7 +6803,7 @@ private final class NativeStore: @unchecked Sendable {
                 throw failure("target_changed", "The document window or its menu command changed before dispatch")
             }
             observations = observations.filter { $0.value.target != target }
-            return try menuSemanticAction(kAXPressAction, element: item, request: request, target: target, context: context) {
+            return try scopedAXAction(kAXPressAction, element: item, request: request, target: target, context: context) {
                 guard try self.menuDestinationBound(target, deadline: context.deadline) else {
                     throw failure("target_changed", "The document menu context changed before dispatch")
                 }
@@ -6781,7 +6851,7 @@ private final class NativeStore: @unchecked Sendable {
             let context = try RequestContext(request)
             let target = try NativeTarget(request["target"])
             let (element, window) = try windowMenuElement(request, capability: "showMenu", context: context, target: target)
-            return try menuSemanticAction(kAXShowMenuAction, element: element.element,
+            return try scopedAXAction(kAXShowMenuAction, element: element.element,
                                           request: request, target: target, context: context) {
                 guard try actions(element.element, context.deadline).contains(kAXShowMenuAction),
                       try self.focused(target, window.element, context.deadline) else {
@@ -6897,7 +6967,7 @@ private final class NativeStore: @unchecked Sendable {
             guard try actions(menu, work).contains(kAXCancelAction) else {
                 throw failure("unsupported_capability", "The native option menu does not declare AXCancel")
             }
-            result = try menuSemanticAction(kAXPressAction, element: item, request: request,
+            result = try scopedAXAction(kAXPressAction, element: item, request: request,
                                             target: target, context: dispatchContext) {
                 guard try self.owned(popup, by: window, target: target, deadline: work),
                       let current = try self.popupMenu(popup, target: target, deadline: work), CFEqual(current, menu) else {
@@ -6972,71 +7042,123 @@ private final class NativeStore: @unchecked Sendable {
 
     // AppKit menu tracking can commit its highlighted item even when addressed
     // mouse events name another row (a mouseMoved primer does not fix this).
-    // A visible, freshly attributed menu permits the existing AXPress primitive
-    // at the proven pixel. Ordinary/opaque surfaces keep the CUA pointer route.
-    private func tryMenuClick(_ request: [String: Any]) -> [String: Any] {
+    // A menu or an inset sheet with a separate backing window can use AXPress
+    // at a proven point. Addressing that backing window can miss the AX receiver.
+    private func tryNativePointPress(_ request: [String: Any]) -> [String: Any] {
         guard let options = NativeClickOptions(request), options.button == .left,
               options.count == 1, !options.hasModifiers else {
-            return ["native_menu": true, "dispatch": "not_dispatched", "evidence": "unverified",
-                    "error": "unsupported_capability", "message": "AX menu input requires an unmodified left click"]
+            return ["native_point": true, "dispatch": "not_dispatched", "evidence": "unverified",
+                    "error": "unsupported_capability", "message": "Native point press requires an unmodified left click"]
         }
-        var scopeFailure: NativeFailure?
         do {
             let context = try RequestContext(request)
             let target = try NativeTarget(request["target"])
             let surface = try validateSurface(target, context)
-            let root: AXUIElement?
-            do { root = try associatedClientRoot(surface, app: target.app, context) }
-            catch let error as NativeFailure where ["ax_unavailable", "association_unavailable"].contains(error.code) {
-                return ["native_menu": false]
-            }
-            guard let root, try axAttribute(root, kAXRoleAttribute, context.deadline) as? String == kAXMenuRole else {
-                return ["native_menu": false]
-            }
             guard let x = request["screen_x"] as? Double, let y = request["screen_y"] as? Double,
                   x.isFinite, y.isFinite, surface.bounds.contains(CGPoint(x: x, y: y)) else {
-                throw failure("invalid_point", "Menu point is outside its current surface")
+                throw failure("invalid_point", "Point is outside its current surface")
             }
             let point = CGPoint(x: x, y: y)
-            let application = AXUIElementCreateApplication(target.app.pid)
-            try context.deadline.prepare(application)
-            var hit: AXUIElement?
-            let hitResult = AXUIElementCopyElementAtPosition(application, Float(x), Float(y), &hit)
-            try context.deadline.check()
-            guard hitResult == .success, let hit,
-                  try axPID(hit, context.deadline) == target.app.pid,
-                  try axAttribute(hit, kAXRoleAttribute, context.deadline) as? String == kAXMenuItemRole,
-                  try axAncestor(hit, is: root, context.deadline),
-                  let itemBounds = try axRect(hit, context.deadline), itemBounds.contains(point),
-                  try axAttribute(hit, kAXEnabledAttribute, context.deadline) as? Bool == true,
-                  try actions(hit, context.deadline).contains(kAXPressAction) else {
-                throw failure("element_not_pressable", "Menu pixel has no proven enabled item; no input was dispatched")
+            let client: AssociatedRoot?
+            do { client = try associatedClientRoot(surface, app: target.app, context) }
+            catch let error as NativeFailure where ["ax_unavailable", "association_unavailable"].contains(error.code) {
+                client = nil
             }
-            let current = try validateSurface(target, context)
-            guard current.bounds == surface.bounds,
-                  let currentRoot = try associatedClientRoot(current, app: target.app, context), CFEqual(root, currentRoot),
-                  try axAncestor(hit, is: currentRoot, context.deadline),
-                  try axRect(hit, context.deadline) == itemBounds else {
-                throw failure("target_changed", "Menu or item changed before its pixel action")
-            }
-            var result = try performSemanticPress(deadline: context.deadline, setTimeout: {
-                AXUIElementSetMessagingTimeout(hit, $0)
-            }, dispatch: {
-                do { try self.requireExecutionForeground(request, target, context) }
-                catch let error as NativeFailure { scopeFailure = error; return nil }
-                catch { scopeFailure = failure("execution_scope_unavailable", "Execution scope proof failed: \(error)"); return nil }
-                return dtwWithInputAdmission {
-                    self.executionFocus?.anchor.admitInput()
-                    return AXUIElementPerformAction(hit, kAXPressAction as CFString)
+            guard let client else {
+                let sheet = try? focusedInsetSheet(surface, app: target.app, context.deadline)
+                if isInsetSheet(target) || sheet?.bounds.contains(point) == true {
+                    throw failure("semantic_window_unavailable", "The focused sheet's visible backing surface could not be verified; no input was dispatched")
                 }
-            })
-            result["native_menu"] = true
+                return ["native_point": false]
+            }
+            let root = client.element
+            guard try client.insetSheet || axAttribute(root, kAXRoleAttribute, context.deadline) as? String == kAXMenuRole else {
+                return ["native_point": false]
+            }
+            let source = client.insetSheet ? AXUIElementCreateSystemWide() : AXUIElementCreateApplication(target.app.pid)
+            let role = client.insetSheet ? kAXButtonRole : kAXMenuItemRole
+            func hitControl() throws -> (element: AXUIElement, bounds: CGRect)? {
+                try context.deadline.prepare(source)
+                var hit: AXUIElement?
+                let status = AXUIElementCopyElementAtPosition(source, Float(x), Float(y), &hit)
+                try context.deadline.check()
+                guard status == .success, let hit, try axPID(hit, context.deadline) == target.app.pid,
+                      try axAttribute(hit, kAXRoleAttribute, context.deadline) as? String == role,
+                      try axAncestor(hit, is: root, context.deadline),
+                      let bounds = try axRect(hit, context.deadline), bounds.contains(point),
+                      try axAttribute(hit, kAXEnabledAttribute, context.deadline) as? Bool == true,
+                      try actions(hit, context.deadline).contains(kAXPressAction) else { return nil }
+                return (hit, bounds)
+            }
+            guard let hit = try hitControl() else {
+                throw failure("element_not_pressable", "Point has no proven enabled control on this surface; no input was dispatched")
+            }
+            var result = try scopedAXAction(kAXPressAction, element: hit.element, request: request,
+                                            target: target, context: context) {
+                let current = try self.validateSurface(target, context)
+                guard current.bounds == surface.bounds,
+                      let live = try associatedClientRoot(current, app: target.app, context), client.matches(live) else {
+                    throw failure("target_changed", "Surface changed before its point press")
+                }
+                if client.insetSheet {
+                    guard try delegatedAssociatedPoint(point, surface: current, app: target.app, context),
+                          let newHit = try hitControl(), CFEqual(hit.element, newHit.element), hit.bounds == newHit.bounds else {
+                        throw failure("target_changed", "Sheet button or its visible point changed before press")
+                    }
+                } else {
+                    guard try axAncestor(hit.element, is: live.element, context.deadline),
+                          try axRect(hit.element, context.deadline) == hit.bounds else {
+                        throw failure("target_changed", "Menu item changed before its point press")
+                    }
+                }
+                try self.requireExecutionForeground(request, target, context)
+            }
+            result["native_point"] = true
+            result["point_kind"] = client.insetSheet ? "sheet" : "menu"
             return result
         } catch let error as NativeFailure {
-            return (scopeFailure ?? error).json.merging(["native_menu": true, "dispatch": "not_dispatched", "evidence": "unverified"]) { _, new in new }
+            return error.json.merging(["native_point": true, "dispatch": "not_dispatched", "evidence": "unverified"]) { _, new in new }
         } catch {
-            return ["native_menu": true, "dispatch": "not_dispatched", "evidence": "unverified",
+            return ["native_point": true, "dispatch": "not_dispatched", "evidence": "unverified",
                     "error": "native_error", "message": String(describing: error)]
+        }
+    }
+
+    // Escape on an inset sheet uses its native cancel button. Keep acknowledgement
+    // of that press independent of any later observation of the sheet.
+    private func trySheetCancel(_ request: [String: Any]) -> [String: Any] {
+        guard let keys = request["keys"] as? [String], keys.count == 1,
+              dtwKeyCode(keys[0]) == dtwKeyCode("ESC") else { return ["native_cancel": false] }
+        do {
+            let context = try RequestContext(request)
+            let target = try NativeTarget(request["target"])
+            let window = try validate(target, context)
+            guard isInsetSheet(target) else {
+                throw failure("target_changed", "The selected sheet is no longer available")
+            }
+            func cancelButton(_ root: AXUIElement) throws -> AXUIElement? {
+                let deadline = context.deadline
+                guard try windowServerFrontmost(target.app.pid, deadline), try focused(target, root, deadline),
+                      let button = axElement(try axAttribute(root, kAXCancelButtonAttribute, deadline)),
+                      try owned(button, by: root, target: target, deadline: deadline),
+                      try axAttribute(button, kAXRoleAttribute, deadline) as? String == kAXButtonRole,
+                      try axAttribute(button, kAXEnabledAttribute, deadline) as? Bool == true,
+                      try actions(button, deadline).contains(kAXPressAction) else { return nil }
+                return button
+            }
+            guard let button = try cancelButton(window.element) else {
+                throw failure("element_not_pressable", "The focused sheet has no verified enabled Cancel button; Escape was not dispatched")
+            }
+            observations = observations.filter { $0.value.target != target }
+            return try scopedAXAction(kAXPressAction, element: button, request: request, target: target, context: context) {
+                let live = try self.validate(target, context)
+                guard CFEqual(live.element, window.element), let current = try cancelButton(live.element),
+                      CFEqual(current, button) else {
+                    throw failure("target_changed", "Sheet or its Cancel button changed before Escape")
+                }
+            }
+        } catch {
+            return menuRefusal(error)
         }
     }
 
@@ -7206,7 +7328,8 @@ private final class NativeStore: @unchecked Sendable {
             if operation == "end_execution" { return endExecution() }
             if operation == "begin_execution_focus" { return beginExecutionFocus(request) }
             if operation == "press" { return press(request) }
-            if operation == "try_native_menu_click" { return tryMenuClick(request) }
+            if operation == "try_native_point_press" { return tryNativePointPress(request) }
+            if operation == "try_sheet_cancel" { return trySheetCancel(request) }
             if operation == "set_value" { return setValue(request) }
             if operation == "invoke_menu" { return invokeMenu(request) }
             if operation == "show_menu" { return showMenu(request) }
@@ -7322,6 +7445,7 @@ private final class NativeStore: @unchecked Sendable {
                     }
                     return ["target":target.json,"bounds":current.coordinates,"surface_owner":surfaceOwner(target),
                             "input_framework":framework,"native_open_panel":openPanel,
+                            "inset_sheet":isInsetSheet(target),
                             "ordinary_appkit_middle_receiver":middleClickWindow != nil,
                             "pointer_key_window_required":pointerKeyWindow,
                             "chrome_web_hover":hover.map { $0.focused ? "directed" : "needs_focus" } as Any? ?? NSNull(),
@@ -7337,7 +7461,7 @@ private final class NativeStore: @unchecked Sendable {
                     identifier: axAttribute(window, kAXIdentifierAttribute, context.deadline) as? String)
                 let result: [String: Any] = ["target": target.json, "bounds": current.coordinates,
                     "surface_owner": surfaceOwner(target), "input_framework": framework,
-                    "native_open_panel": openPanel,
+                    "native_open_panel": openPanel, "inset_sheet": isInsetSheet(target),
                     "background_requires_foreground": try nativeModalKeyboardReceiver(window,
                         deadline: context.deadline)]
                 if request["consume"] as? Bool == true {
@@ -7407,7 +7531,8 @@ private final class NativeStore: @unchecked Sendable {
             case "validate":
                 let target = try NativeTarget(request["target"])
                 let current = try validateSurface(target, context)
-                return ["target": target.json, "bounds": current.coordinates, "surface_owner": surfaceOwner(target)]
+                return ["target": target.json, "bounds": current.coordinates, "surface_owner": surfaceOwner(target),
+                        "inset_sheet": isInsetSheet(target)]
             default: throw failure("invalid_request", "Unknown native operation")
             }
         } catch let error as NativeFailure {

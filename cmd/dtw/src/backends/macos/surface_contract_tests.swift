@@ -1143,6 +1143,21 @@ private func selectedFailure(_ code: String, _ read: () throws -> Void) {
     catch let error as NativeFailure { surfaceCheck(error.code == code) }
     catch { preconditionFailure("Unexpected selected surface error") }
 }
+private let sheetBounds = CGRect(x: 300, y: 200, width: 260, height: 287)
+private let sheetBackingBounds = sheetBounds.insetBy(dx: -75, dy: -75)
+surfaceCheck(insetSheetGeometry(sheetBounds, backing: sheetBackingBounds))
+surfaceCheck(!insetSheetGeometry(sheetBounds, backing: sheetBounds))
+surfaceCheck(!insetSheetGeometry(sheetBounds, backing: sheetBackingBounds.offsetBy(dx: 20, dy: 0)))
+surfaceCheck(!insetSheetGeometry(sheetBounds, backing: sheetBackingBounds.insetBy(dx: 100, dy: 100)))
+private let selectedSheet = try selectedSurfaceCandidate([surfaceRow(93)], id: 93, pid: 10,
+    requireAssociation: true, birth: { _ in 700 }, associate: { _ in 902 },
+    refresh: { _ in [surfaceRow(93)] })
+surfaceCheck(selectedSheet.association?.root == 902)
+selectedFailure("stale_window") {
+    let _: (CGRecord, String, (UInt64, Int)?) = try selectedSurfaceCandidate([surfaceRow(93)], id: 93, pid: 10,
+        requireAssociation: true, birth: { _ in 700 }, associate: { _ in nil },
+        refresh: { _ in preconditionFailure("Lost sheet proof cannot become a raw same-process target") })
+}
 for (rows, expectedCode) in [([], "target_changed"), ([surfaceRow(92)], "target_changed"),
                            ([surfaceRow(91),surfaceRow(91)], "window_unproven"),
                            ([invalid], "window_unproven")] {

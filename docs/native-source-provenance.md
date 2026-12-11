@@ -175,7 +175,15 @@ replacement based on titles, bounds, focused windows or a different process.
 The current WindowServer surface inventory is bounded to 128 candidates per
 app request. Semantic root discovery separately reads AXWindows, application
 children and attached sheets, with a 128-root bound; it is not a prerequisite
-for listing same-process surfaces. Semantic child discovery uses
+for listing same-process surfaces. A focused attached sheet without a matching
+WindowServer row can use its inset backing surface once DTW verifies the
+same-process parent and sheet ancestry, a system AX hit and a visible pixel on
+the exact backing window. Coordinates on that surface require a fresh hit on
+an enabled AX button. Receipt evidence records the press separately from
+subsequent observation of the sheet. Escape uses the verified focused sheet's
+enabled AX cancel button. Other keyboard input requires exact native focus.
+
+Semantic child discovery uses
 `AXUIElementGetAttributeValueCount` followed by indexed
 [`AXUIElementCopyAttributeValues`](https://developer.apple.com/documentation/applicationservices/1462060-axuielementcopyattributevalues) ranges of at most 17 objects: 16 new children
 and one overlap anchor. An earlier adaptation encountered `illegalArgument`;
