@@ -84,6 +84,10 @@ the same call.
 - macOS searches standard application folders, including stopped bundles, and
   running user bundles elsewhere. Nested helpers and background-only bundles
   are excluded. Duplicate installed bundle identifiers use explicit bundle paths.
+- macOS lists an app as `unknown` (`running:null` in JSON) when a running
+  registration has no proven process identity. These rows appear under
+  `state:"all"`. Execution returns `app_identity_unproven` while that state
+  persists.
 - Windows reads user/common Start Menu links, App Paths and AppsFolder package
   identities, and merges running user applications. Argument-bearing shortcuts,
   unsupported values and native read gaps remain explicit in coverage. Executable

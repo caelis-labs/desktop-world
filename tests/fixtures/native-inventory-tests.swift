@@ -32,7 +32,7 @@ private func checkInventory() throws {
     func bundle(_ path: String = "/Applications/Test.app", agent: Bool = false,
                 background: Bool = false) -> BundleMetadata {
         BundleMetadata(path: path, identifier: "dev.dtw.test", name: "Test",
-                       uiElement: agent, backgroundOnly: background)
+                       executableName: "Test", uiElement: agent, backgroundOnly: background)
     }
     expect(catalogIncludes(bundle(agent: true), knownRoot: true, hasSurface: true),
            "windowed LSUIElement app was excluded")
@@ -49,16 +49,12 @@ private func checkInventory() throws {
     let windowlessAgent = bundle("/private/tmp/MenuOnly.app", agent: true)
     expect(!catalogIncludes(windowlessAgent, knownRoot: false, hasSurface: false),
            "outside-root windowless agent became a default catalog target")
-    let liveRows: [[String: Any]] = [
-        ["bundle_path": windowlessAgent.path, "app": ["pid": 100]],
-        ["bundle_path": windowlessAgent.path, "app": ["pid": 101]],
-    ]
-    let background = bundle("/private/tmp/Background.app", background: true)
-    let nested = bundle("/Applications/Outer.app/Contents/Helpers/Nested.app", agent: true)
-    let cached = [windowlessAgent.path: windowlessAgent, background.path: background, nested.path: nested]
-    let discovered = RequestContext.discoveredApplicationRows(installed: [:],
-        inventory: ["apps": [[String: Any]](), "running_bundles": liveRows], metadata: cached)
-    expect(discovered.count == 1, "live-only agent was lost or excluded cached helpers were discovered")
+    let live = [Int32(100), 101].map {
+        KernelApp(app: NativeApp(identity: "agent", pid: $0, generation: 1),
+                  metadata: windowlessAgent, executable: windowlessAgent.path + "/Contents/MacOS/Test")
+    }
+    let discovered = RequestContext.discoveredApplicationRows(installed: [:], running: live, unproven: [])
+    expect(discovered.count == 1, "live-only agent was lost")
     expect(discovered.first?["app"] as? String == windowlessAgent.identifier,
            "unique live-only bundle did not resolve by identifier")
     expect(discovered.first?["running"] as? Bool == true && discovered.first?["instances"] as? Int == 2,
@@ -66,7 +62,7 @@ private func checkInventory() throws {
     let installed = bundle()
     let merged = RequestContext.discoveredApplicationRows(
         installed: [installed.path: installed, windowlessAgent.path: windowlessAgent],
-        inventory: ["apps": [[String: Any]](), "running_bundles": liveRows], metadata: cached)
+        running: live, unproven: [])
     expect(merged.count == 2, "installed and live rows were not deduplicated by bundle path")
     expect(merged.contains { $0["app"] as? String == windowlessAgent.path
         && $0["running"] as? Bool == true && $0["instances"] as? Int == 2 },
@@ -74,10 +70,17 @@ private func checkInventory() throws {
     expect(merged.contains { $0["app"] as? String == installed.path
         && $0["running"] as? Bool == false && $0["instances"] as? Int == 0 },
         "non-running installed bundle inherited another path's instances")
-    let fallback = RequestContext.discoveredApplicationRows(installed: [:],
-        inventory: ["apps": liveRows], metadata: cached)
-    expect(NSDictionary(dictionary: fallback[0]).isEqual(to: discovered[0]),
-           "catalog-only inventory fallback changed discovery")
+    let unknown = ApplicationRegistration(pid: 100, identifier: installed.identifier, path: installed.path)
+    let proven = ApplicationRegistration(pid: 100, identifier: installed.identifier, path: windowlessAgent.path)
+    expect(!unknown.isProven(by: live[0]), "a different bundle path confirmed an instance")
+    expect(proven.isProven(by: live[0]), "matching PID and bundle were unconfirmed")
+    expect(!proven.isProven(by: live[1]), "a different PID confirmed an instance")
+    let withUnknown = RequestContext.discoveredApplicationRows(installed: [installed.path: installed],
+                                                               running: live, unproven: [unknown])
+    expect(withUnknown.contains { $0["app"] as? String == installed.path && $0["running"] is NSNull
+        && $0["instances"] as? Int == 0 }, "unproven registration was shown as stopped or became an instance")
+    expect(withUnknown.contains { $0["app"] as? String == windowlessAgent.path
+        && $0["running"] as? Bool == true }, "unproven registration leaked across explicit paths")
     var empty = WindowInventoryDiagnostics()
     let (none, excluded) = appCGInventory([], pid: 100, diagnostics: &empty)
     expect(none.isEmpty && excluded.isEmpty, "empty CG inventory changed")

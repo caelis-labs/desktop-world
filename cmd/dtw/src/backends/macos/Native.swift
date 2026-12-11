@@ -196,14 +196,21 @@ private struct BundleMetadata {
     let path: String
     let identifier: String
     let name: String
+    let executableName: String?
     let uiElement: Bool
     let backgroundOnly: Bool
+
+    var userApplication: Bool { !backgroundOnly && !nestedAppBundle(path) }
+}
+
+private func nestedAppBundle(_ path: String) -> Bool {
+    path.contains(".app/Contents/") || path.contains(".app.bundle/Contents/")
 }
 
 // Discovery policy is separate from process identity. In particular, a user
 // agent with a window must pass the same identity checks as an ordinary app.
 private func catalogIncludes(_ bundle: BundleMetadata, knownRoot: Bool, hasSurface: Bool) -> Bool {
-    guard !bundle.backgroundOnly, !bundle.path.contains(".app/Contents/") else { return false }
+    guard bundle.userApplication else { return false }
     if bundle.uiElement { return hasSurface }
     return knownRoot || bundle.identifier == "com.apple.finder" || hasSurface
 }
@@ -216,6 +223,21 @@ private struct KernelApp {
     var json: [String: Any] {
         ["app": app.json, "name": metadata.name, "bundle_id": metadata.identifier,
          "bundle_path": metadata.path, "executable": executable]
+    }
+}
+
+private struct ApplicationRegistration {
+    let pid: Int32
+    let identifier: String
+    let path: String?
+
+    func matches(identifier: String, path: String?) -> Bool {
+        self.identifier == identifier && (path == nil || self.path == nil || self.path == path)
+    }
+
+    func isProven(by app: KernelApp?) -> Bool {
+        guard let app else { return false }
+        return pid == app.app.pid && matches(identifier: app.metadata.identifier, path: app.metadata.path)
     }
 }
 
@@ -250,12 +272,37 @@ private func canonicalAppExecutable(_ kernel: String,
     return candidate.executable
 }
 
-// Per-request metadata cache only. Kernel PID enumeration and birth stamps are
-// authoritative; registered URLs only normalize a proven same-file alias.
+private func codeSignCloneRoot() -> String? {
+    var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    let length = confstr(_CS_DARWIN_USER_DIR, &buffer, buffer.count)
+    guard length > 1, length <= buffer.count else { return nil }
+    let directory = URL(fileURLWithPath: String(cString: buffer), isDirectory: true)
+    // The clone directory is a sibling of the Darwin user directory.
+    return directory.deletingLastPathComponent().appendingPathComponent("X", isDirectory: true)
+        .resolvingSymlinksInPath().standardizedFileURL.path
+}
+
+private func codeSignCloneBundle(_ kernel: String, root: String,
+                                 registeredBundle: String, identifier: String, executableName: String) -> String? {
+    let prefix = root + "/"
+    guard kernel.hasPrefix(prefix) else { return nil }
+    let relative = kernel.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false)
+    let bundleName = URL(fileURLWithPath: registeredBundle).lastPathComponent
+    guard relative.count == 6,
+          relative[0] == identifier + ".code_sign_clone",
+          relative[1].hasPrefix("code_sign_clone."), relative[1].count > "code_sign_clone.".count,
+          relative[2] == bundleName + ".bundle",
+          relative[3] == "Contents", relative[4] == "MacOS", relative[5] == executableName else { return nil }
+    return prefix + relative.prefix(3).joined(separator: "/")
+}
+
+// Cache bundle metadata only. Kernel reads establish process identity on every
+// request. Registrations help classify clone paths and surface incomplete proof.
 private final class RequestContext {
     let deadline: Deadline
     private var metadata: [String: BundleMetadata] = [:]
     private var unreadableBundles: Set<String> = []
+    private lazy var cloneRoot = codeSignCloneRoot()
     private var modalVisits = 0
     private let tracedPIDs: Set<Int32>
 
@@ -338,15 +385,7 @@ private final class RequestContext {
             return nil
         }
         traceCatalog(pid, "executable_format", ["valid": true])
-        let kernel = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
-        let canonical = canonicalAppExecutable(kernel) {
-            guard let application = NSRunningApplication(processIdentifier: pid),
-                  let bundle = application.bundleURL, let executable = application.executableURL else { return nil }
-            return (bundle.resolvingSymlinksInPath().standardizedFileURL.path,
-                    executable.resolvingSymlinksInPath().standardizedFileURL.path)
-        }
-        traceCatalog(pid, "executable_alias", ["normalized_same_file": canonical != kernel])
-        return canonical
+        return URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     private func bundle(_ executable: String, pid: Int32) throws -> BundleMetadata? {
@@ -356,6 +395,10 @@ private final class RequestContext {
             traceCatalog(pid, "bundle_path", ["valid": false])
             return nil
         }
+        return try bundle(at: path, pid: pid)
+    }
+
+    private func bundle(at path: String, pid: Int32) throws -> BundleMetadata? {
         if let cached = metadata[path] {
             traceCatalog(pid, "bundle_cache", ["readable": true])
             return cached
@@ -397,14 +440,49 @@ private final class RequestContext {
         let name = (plist["CFBundleDisplayName"] as? String) ?? (plist["CFBundleName"] as? String)
             ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
         let result = BundleMetadata(path: path, identifier: identifier, name: name,
+                                    executableName: plist["CFBundleExecutable"] as? String,
                                     uiElement: flag("LSUIElement"), backgroundOnly: flag("LSBackgroundOnly"))
         metadata[path] = result
         return result
     }
 
+    private func appBundle(_ kernel: String, pid: Int32) throws -> (BundleMetadata, String)? {
+        if let path = appBundlePath(kernel) {
+            return try bundle(at: path, pid: pid).map { ($0, kernel) }
+        }
+        guard kernel.contains("/Contents/MacOS/"),
+              let application = NSRunningApplication(processIdentifier: pid), !application.isTerminated,
+              let bundleURL = application.bundleURL, let executableURL = application.executableURL else { return nil }
+        let registered = (bundle: bundleURL.resolvingSymlinksInPath().standardizedFileURL.path,
+                          executable: executableURL.resolvingSymlinksInPath().standardizedFileURL.path)
+        let canonical = canonicalAppExecutable(kernel) { registered }
+        traceCatalog(pid, "executable_alias", ["normalized_same_file": canonical != kernel])
+        if canonical != kernel {
+            return try bundle(canonical, pid: pid).map { ($0, canonical) }
+        }
+        // After an update the running code-sign clone and installed executable
+        // can be different files. Keep the kernel executable in the identity.
+        guard kernel.contains(".app.bundle/Contents/MacOS/"),
+              appBundlePath(registered.executable) == registered.bundle,
+              let identifier = application.bundleIdentifier, let cloneRoot,
+              let installed = try bundle(at: registered.bundle, pid: pid),
+              installed.userApplication, installed.identifier == identifier,
+              let executableName = installed.executableName,
+              executableName == executableURL.lastPathComponent,
+              let clonePath = codeSignCloneBundle(kernel, root: cloneRoot, registeredBundle: installed.path,
+                                                  identifier: identifier, executableName: executableName),
+              let clone = try bundle(at: clonePath, pid: pid),
+              clone.userApplication, clone.identifier == identifier, clone.executableName == executableName else {
+            traceCatalog(pid, "code_sign_clone", ["matched": false])
+            return nil
+        }
+        traceCatalog(pid, "code_sign_clone", ["matched": true])
+        return (installed, kernel)
+    }
+
     func app(_ pid: Int32) throws -> KernelApp? {
-        guard let before = try startStamp(pid, stage: "stamp_before"), let path = try executable(pid),
-              let bundle = try bundle(path, pid: pid) else { return nil }
+        guard let before = try startStamp(pid, stage: "stamp_before"), let kernel = try executable(pid),
+              let (bundle, path) = try appBundle(kernel, pid: pid) else { return nil }
         traceCatalog(pid, "bundle_classification", ["ui_element": bundle.uiElement,
                                                     "background_only": bundle.backgroundOnly])
         let sameGeneration = try startStamp(pid, stage: "stamp_after") == before
@@ -439,7 +517,29 @@ private final class RequestContext {
         return kill(expected.pid, 0) == -1 && errno == ESRCH
     }
 
-    func runningApplications(_ identifier: String, path: String? = nil) throws -> [KernelApp] {
+    private func unprovenRegistrations(_ running: [KernelApp], identifier: String? = nil,
+                                       path: String? = nil) throws -> [ApplicationRegistration] {
+        try deadline.check()
+        let proven = Dictionary(uniqueKeysWithValues: running.map { ($0.app.pid, $0) })
+        var unproven: [ApplicationRegistration] = []
+        for application in NSWorkspace.shared.runningApplications {
+            try deadline.check()
+            let pid = application.processIdentifier
+            guard pid > 0, !application.isTerminated,
+                  let bundleID = application.bundleIdentifier,
+                  identifier == nil || bundleID == identifier else { continue }
+            let bundlePath = application.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path
+            if let bundlePath, nestedAppBundle(bundlePath) || metadata[bundlePath]?.userApplication == false { continue }
+            let registration = ApplicationRegistration(pid: pid, identifier: bundleID, path: bundlePath)
+            guard registration.matches(identifier: bundleID, path: path),
+                  !registration.isProven(by: proven[pid]),
+                  kill(pid, 0) != -1 || errno != ESRCH else { continue }
+            unproven.append(registration)
+        }
+        return unproven
+    }
+
+    private func runningApplications(_ identifier: String, path: String? = nil) throws -> [KernelApp] {
         try deadline.check()
         let count = proc_listallpids(nil, 0)
         guard count > 0, count < 1_000_000 else { throw failure("catalog_unavailable", "Cannot enumerate application instances") }
@@ -450,9 +550,12 @@ private final class RequestContext {
         for pid in Set(pids.prefix(Int(written))).sorted() where pid > 0 {
             try deadline.check()
             guard let candidate = try app(pid), candidate.metadata.identifier == identifier,
-                  !candidate.metadata.backgroundOnly, !candidate.metadata.path.contains(".app/Contents/"),
+                  candidate.metadata.userApplication,
                   path == nil || candidate.metadata.path == path else { continue }
             matches.append(candidate)
+        }
+        guard try unprovenRegistrations(matches, identifier: identifier, path: path).isEmpty else {
+            throw failure("app_identity_unproven", "macOS reports a running application whose process identity could not be established")
         }
         return matches
     }
@@ -467,7 +570,7 @@ private final class RequestContext {
             if let first = running.first { return (first.metadata, running) }
             let candidates = Set(NSWorkspace.shared.urlsForApplications(withBundleIdentifier: identifier)
                 .map { $0.resolvingSymlinksInPath().standardizedFileURL })
-                .filter { !$0.path.contains(".app/Contents/") }
+                .filter { !nestedAppBundle($0.path) }
             guard candidates.count == 1, let candidate = candidates.first else {
                 throw failure(candidates.isEmpty ? "app_unavailable" : "ambiguous_app",
                               "Resolve one installed application by bundle ID or an explicit .app path")
@@ -477,8 +580,7 @@ private final class RequestContext {
         guard url.pathExtension == "app", let installed = Bundle(url: url),
               let executable = installed.executableURL,
               let metadata = try bundle(executable.resolvingSymlinksInPath().path, pid: 0),
-              metadata.path == url.path, !metadata.backgroundOnly,
-              !metadata.path.contains(".app/Contents/"),
+              metadata.path == url.path, metadata.userApplication,
               explicitPath || metadata.identifier == identifier else {
             throw failure("app_unavailable", "Target is not an installed user application bundle")
         }
@@ -492,7 +594,7 @@ private final class RequestContext {
     }
 
     func discoverApplications() throws -> [String: Any] {
-        let inventory = try catalog()
+        let inventory = try runningCatalog()
         let roots = ["/Applications", "/System/Applications", "/System/Library/CoreServices/Applications",
                      "/Users/Shared/Applications", NSHomeDirectory() + "/Applications"]
         var found: [String: BundleMetadata] = [:]
@@ -514,35 +616,38 @@ private final class RequestContext {
                 enumerator.skipDescendants()
                 guard let executable = Bundle(url: url)?.executableURL,
                       let entry = try bundle(executable.resolvingSymlinksInPath().path, pid: 0),
-                      !entry.backgroundOnly, !entry.path.contains(".app/Contents/") else { continue }
+                      entry.userApplication else { continue }
                 found[entry.path] = entry
             }
         }
-        let rows = Self.discoveredApplicationRows(installed: found, inventory: inventory, metadata: metadata)
+        let rows = Self.discoveredApplicationRows(installed: found, running: inventory.live,
+                                                 unproven: try unprovenRegistrations(inventory.live))
         return ["apps": rows, "coverage": ["scope":"installed_application_folders_and_running_user_bundles",
                 "complete":false, "installed":true, "unreadable":unreadable,
                 "excludes":["unregistered_locations_not_running", "nested_helpers", "background_only_bundles", "unreadable_bundles"]]]
     }
 
-    static func discoveredApplicationRows(installed: [String: BundleMetadata], inventory: [String: Any],
-                                          metadata: [String: BundleMetadata]) -> [[String: Any]] {
-        let running = inventory["apps"] as? [[String: Any]] ?? []
-        let live = inventory["running_bundles"] as? [[String: Any]] ?? running
+    static func discoveredApplicationRows(installed: [String: BundleMetadata], running: [KernelApp],
+                                          unproven: [ApplicationRegistration]) -> [[String: Any]] {
         var found = installed
         // Default catalog targets omit windowless agents; discovery still lists
         // their proven running bundles, including those outside installed roots.
-        for row in live {
-            if let path = row["bundle_path"] as? String, let entry = metadata[path] { found[path] = entry }
-        }
+        for app in running { found[app.metadata.path] = app.metadata }
         let counts = Dictionary(grouping: Array(found.values), by: \.identifier).mapValues(\.count)
+        let instancesByPath = Dictionary(grouping: running, by: \.metadata.path).mapValues(\.count)
+        let unprovenByID = Dictionary(grouping: unproven, by: \.identifier)
         return found.values.sorted { ($0.name, $0.path) < ($1.name, $1.path) }.map { entry in
-            let instances = live.filter { $0["bundle_path"] as? String == entry.path }.count
+            let instances = instancesByPath[entry.path, default: 0]
+            let unresolved = unprovenByID[entry.identifier, default: []].contains {
+                $0.matches(identifier: entry.identifier, path: entry.path)
+            }
             return ["app": counts[entry.identifier] == 1 ? entry.identifier : entry.path,
-                    "name": entry.name, "running": instances > 0, "instances": instances]
+                    "name": entry.name, "running": unresolved ? NSNull() as Any : instances > 0,
+                    "instances": instances]
         }
     }
 
-    func catalog() throws -> [String: Any] {
+    private func runningCatalog() throws -> (apps: [KernelApp], live: [KernelApp]) {
         try deadline.check()
         let count = proc_listallpids(nil, 0)
         guard count > 0, count < 1_000_000 else {
@@ -569,7 +674,7 @@ private final class RequestContext {
         for pid in enumeratedPIDs.sorted() where pid > 0 {
             try deadline.check()
             guard let candidate = try app(pid) else { continue }
-            if !candidate.metadata.backgroundOnly && !candidate.metadata.path.contains(".app/Contents/") { liveBundles.append(candidate) }
+            if candidate.metadata.userApplication { liveBundles.append(candidate) }
             let knownRoot = roots.contains { candidate.metadata.path.hasPrefix($0) }
             let included = catalogIncludes(candidate.metadata, knownRoot: knownRoot,
                                            hasSurface: windowed.contains(pid))
@@ -583,7 +688,12 @@ private final class RequestContext {
         }
         try deadline.check()
         apps.sort { ($0.metadata.name, $0.app.pid) < ($1.metadata.name, $1.app.pid) }
-        return ["apps": apps.map(\.json), "running_bundles": liveBundles.map(\.json), "permissions": dtwPermissionStatus(), "coverage": [
+        return (apps, liveBundles)
+    }
+
+    func catalog() throws -> [String: Any] {
+        let inventory = try runningCatalog()
+        return ["apps": inventory.apps.map(\.json), "permissions": dtwPermissionStatus(), "coverage": [
             "scope": "kernel_running_user_app_bundles", "complete": false,
             "excludes": ["unreadable_processes", "background_only_bundles", "nested_helpers",
                          "windowless_ui_agents", "non_bundle_executables"],
