@@ -10,6 +10,7 @@ use std::{
 #[path = "../../scene_lease.rs"]
 pub(super) mod scene_lease;
 unsafe extern "C" {
+    fn dtw_desktop_state() -> i32;
     fn dtw_native_call(request: *const std::ffi::c_char) -> *mut std::ffi::c_char;
     fn dtw_native_free(reply: *mut std::ffi::c_char);
     fn dtw_set_pointer_presenter(callback: Option<extern "C" fn(f64, f64, i32)>);
@@ -88,7 +89,57 @@ fn shutdown_worker() -> ! {
     });
 }
 
+fn desktop_read(operation: &str) -> bool {
+    matches!(
+        operation,
+        "windows"
+            | "bind_window"
+            | "observe"
+            | "observe_next"
+            | "read_text"
+            | "probe_window_state"
+            | "capture"
+            | "prove_associated_surface"
+    )
+}
+
+fn desktop_refusal(operation: &str, get_state: impl FnOnce() -> i32) -> Option<Value> {
+    // Metadata discovery, owner checks for paired releases and teardown
+    // must stay usable even when a lock occurs halfway through a gesture.
+    if !(desktop_read(operation)
+        || input_operation(operation)
+        || matches!(
+            operation,
+            "launch_app"
+                | "prepare_foreground"
+                | "validate_background"
+                | "validate_directed_point"
+                | "try_native_point_press"
+                | "try_sheet_cancel"
+                | "try_native_window_move"
+                | "resolve_scroll_anchor"
+                | "validate_scroll_anchor"
+        ))
+    {
+        return None;
+    }
+    let state = get_state();
+    if state == 0 {
+        return None;
+    }
+    let error = if state == 1 {
+        json!({"error":"screen_locked","message":"macOS is locked. Wait for the user to unlock, then inspect the app before continuing. Do not replay input."})
+    } else {
+        json!({"error":"desktop_unavailable","message":"No active macOS console session. Inspect the app when the user session is active again."})
+    };
+    Some(rejected(error, operation))
+}
+
 pub(super) fn native(request: &Value, scene: bool) -> Value {
+    let op = request["operation"].as_str().unwrap_or("");
+    if let Some(error) = desktop_refusal(op, || unsafe { dtw_desktop_state() }) {
+        return error;
+    }
     let input = CString::new(request.to_string()).expect("JSON has no literal NUL");
     unsafe {
         let ptr = if scene {
@@ -106,6 +157,13 @@ pub(super) fn native(request: &Value, scene: bool) -> Value {
             dtw_scene_free(ptr);
         } else {
             dtw_native_free(ptr);
+        }
+        // A lock during a slow read can look like a complete empty AX tree.
+        // Never replace an input receipt once dispatch may have occurred.
+        if desktop_read(op) {
+            if let Some(error) = desktop_refusal(op, || dtw_desktop_state()) {
+                return error;
+            }
         }
         result
     }
@@ -230,7 +288,10 @@ impl BackgroundValidationFailures {
                 if result[field].is_object() {
                     // Focus loss has a stable public stop condition even when
                     // the addressed-event callback carries it through a C ABI.
-                    if cause["error"] == "focus_changed" {
+                    if matches!(
+                        cause["error"].as_str(),
+                        Some("focus_changed" | "screen_locked" | "desktop_unavailable")
+                    ) {
                         result[field]["code"] = cause["error"].clone();
                     }
                     result[field]["message"] = json!(format!(
@@ -442,12 +503,19 @@ fn background(
     {
         return BackgroundAttempt::Declined("owned_foreground_keyboard".into());
     }
-    let check = json!({"operation":"validate_background","target":request["target"],
+    let mut check = json!({"operation":"validate_background","target":request["target"],
         "keyboard":keyboard,"consume":true,"_execution_foreground":request["_execution_foreground"] == true,
         "pointer_operation":op,"pointer_button":request["button"],
         "pointer_point":if op == "drag" { json!([request["path"][0]["x"],request["path"][0]["y"]]) }
             else { json!([request["screen_x"],request["screen_y"]]) },
         "deadline_unix_ms":request["deadline_unix_ms"]});
+    if op == "type_text" && (request.get("binding").is_some() || request.get("element").is_some()) {
+        check["binding"] = request["binding"].clone();
+        check["element"] = request["element"].clone();
+    }
+    if keyboard && request["_use_confirmed_editor"] == true {
+        check["_use_confirmed_editor"] = json!(true);
+    }
     let before = native(&check, false);
     if let Err(error) = validate_reply(&before, &request["target"]) {
         return BackgroundAttempt::Completed(rejected(error, &op));
@@ -1145,7 +1213,12 @@ fn admit_scene(request: &Value, leased: &mut bool) -> Result<(), Value> {
     Ok(())
 }
 fn rejected(mut result: Value, operation: &str) -> Value {
-    if input_operation(operation) {
+    if input_operation(operation)
+        || matches!(
+            operation,
+            "launch_app" | "try_native_point_press" | "try_sheet_cancel" | "try_native_window_move"
+        )
+    {
         result["dispatch"] = json!("not_dispatched");
         result["evidence"] = json!("unverified");
     }
@@ -1206,6 +1279,79 @@ pub(super) fn validate_reply(reply: &Value, target: &Value) -> Result<(), Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_blocks_new_work_without_stranding_cleanup_or_reporting_empty_views() {
+        for op in [
+            "windows",
+            "observe",
+            "observe_next",
+            "read_text",
+            "capture",
+            "launch_app",
+            "focus",
+            "press",
+            "type_text",
+            "click",
+            "begin_execution_focus",
+            "validate_background",
+            "drag",
+        ] {
+            assert!(desktop_refusal(op, || 0).is_none());
+            let refused = desktop_refusal(op, || 1).unwrap();
+            assert_eq!(refused["error"], "screen_locked");
+            if input_operation(op) || op == "launch_app" {
+                assert_eq!(refused["dispatch"], "not_dispatched");
+            }
+            assert_eq!(
+                desktop_refusal(op, || -1).unwrap()["error"],
+                "desktop_unavailable"
+            );
+        }
+        for op in [
+            "validate_input_owner",
+            "validate",
+            "release",
+            "end_input_scope",
+            "end_execution",
+            "catalog",
+            "discover_apps",
+        ] {
+            assert!(desktop_refusal(op, || panic!("unnecessary session read for {op}")).is_none());
+        }
+    }
+
+    #[test]
+    fn automatic_editor_preflight_checks_select_all_and_typing_before_any_payload() {
+        for operation in ["keypress", "type_text"] {
+            let request = json!({"operation":operation,"_use_confirmed_editor":true,
+                "target":{"app":{"pid":std::process::id(),"generation":700}},
+                "deadline_unix_ms":now_ms()+3000});
+            let result = dispatch_request(request, &mut false, false, |check, _| {
+                assert_eq!(check["operation"], "validate_background");
+                assert_eq!(check["_use_confirmed_editor"], true);
+                assert!(check.get("binding").is_none());
+                json!({"error":"focus_changed","message":"field changed"})
+            });
+            assert_eq!(result["dispatch"], "not_dispatched");
+            assert_eq!(result["error"], "focus_changed");
+        }
+    }
+
+    #[test]
+    fn targeted_typing_passes_the_exact_binding_without_payload_to_preflight() {
+        let request = json!({"operation":"type_text","binding":"bound","element":8,"text":"test",
+            "target":{"app":{"pid":23,"generation":456}},"deadline_unix_ms":now_ms()+3000});
+        let reply = dispatch_request(request, &mut false, false, |check, _| {
+            assert_eq!(check["operation"], "validate_background");
+            assert_eq!(check["binding"], "bound");
+            assert_eq!(check["element"], 8);
+            assert!(check.get("text").is_none());
+            json!({"error":"focus_changed","message":"field changed"})
+        });
+        assert_eq!(reply["dispatch"], "not_dispatched");
+        assert_eq!(reply["error"], "focus_changed");
+    }
 
     #[test]
     fn middle_click_uses_exact_visible_input_or_stops_before_payload() {

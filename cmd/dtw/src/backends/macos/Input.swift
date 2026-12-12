@@ -1,4 +1,47 @@
 import Foundation
+import ApplicationServices
+import IOKit.pwr_mgt
+
+// Read afresh. A normal unlocked session can omit both the lock marker
+// (undocumented WindowServer key) and LoginDone. No session is not a desktop.
+func desktopState(_ session: [String: Any]?) -> Int32 {
+    guard let session else { return -1 }
+    if let lock = session["CGSSessionScreenIsLocked"] {
+        guard let flag = lock as? NSNumber else { return -1 }
+        if flag.boolValue { return 1 }
+    }
+    guard session["kCGSSessionOnConsoleKey"] as? Bool == true else { return -1 }
+    if let login = session["kCGSSessionLoginDoneKey"], login as? Bool != true { return -1 }
+    return 0
+}
+
+@_cdecl("dtw_desktop_state")
+func dtwDesktopState() -> Int32 {
+    desktopState(CGSessionCopyCurrentDictionary() as? [String: Any])
+}
+
+// One short, best-effort assertion during an input script. The worker
+// releases it on settlement. The system timeout also bounds a stalled worker.
+// Never declare user activity, change settings or wake a locked display.
+final class IdleDisplayGuard {
+    private var assertion: IOPMAssertionID?
+
+    func begin() {
+        guard assertion == nil, dtwDesktopState() == 0 else { return }
+        var next = IOPMAssertionID()
+        if IOPMAssertionCreateWithDescription(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+            "DTW active input" as CFString, nil, nil, nil, 120, nil, &next) == kIOReturnSuccess {
+            assertion = next
+        }
+    }
+
+    func finish() {
+        if let assertion { IOPMAssertionRelease(assertion) }
+        assertion = nil
+    }
+
+    deinit { finish() }
+}
 
 // Presentation observes posted pointer work; it never creates or retries input.
 // Registration is per worker. Invoke outside the lock so a presenter can retire
@@ -203,12 +246,15 @@ private let nativeInputGate = NativeInputGate()
 // nil means admission was refused before the closure ran. Once admitted, an
 // AX call may already have effects; quiescing cannot cancel or replay it.
 func dtwWithInputAdmission<T>(_ operation: () throws -> T) rethrows -> T? {
-    try nativeInputGate.withAdmission(operation)
+    guard dtwDesktopState() == 0 else { return nil }
+    return try nativeInputGate.withAdmission(operation)
 }
 
 func dtwWithPairedInput(press: () -> Void, release: () -> Void,
                        between: () -> Void) -> Bool {
-    nativeInputGate.withPair(press: press, release: release) {
+    // A lock transition may stop the next down, never its paired release.
+    guard dtwDesktopState() == 0 else { return false }
+    return nativeInputGate.withPair(press: press, release: release) {
         between()
         return true
     } ?? false
@@ -223,8 +269,6 @@ public func dtwInputQuiesce(_ timeoutMilliseconds: UInt32) -> Bool {
 
 // Narrow keyboard donor: CUA 0.38.0 input/keyboard.rs (85e2b1318bd77ccf3cfa88ccdf875a4bb7eaed19).
 // Only key names, Unicode CGEvents and reverse modifier release are carried over.
-import ApplicationServices
-
 struct NativeKeyPair {
     let down: CGEvent
     let up: CGEvent

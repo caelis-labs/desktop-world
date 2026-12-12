@@ -187,7 +187,7 @@ the shorthand forms noted below.
 
 | Method | Arguments | Behavior |
 | --- | --- | --- |
-| `await app.look(options?)` | `{full?:boolean,role?:string,text?:string,scope?:'window'\|'menu',target?:string} or {cursor:string}` | Start/reuse the app where supported (nonactivating by default on macOS); observe visible window layering and up to 80 semantic elements in the top surface. Optional role (1–64 characters) and text (1–256) filter the native traversal, so relevant content beyond the default preview can be reached. `scope:'menu'` reads the selected window's app menu through the native menu scope without activating it; the default is window content. It requires a proven app window and does not expose Dock roots or menu extras. `target` observes the exact retained subtree of a previously observed ID (for example, File from a menu look); it cannot be combined with `scope`. Linux supports window scope alone, without subtree queries. It does not activate or expand menus. Unsupported/stale subtree reads fail without broadening to the window or a screenshot. `semantics.query` identifies the filtered scope; completeness and absence apply only within it. JavaScript always receives the full snapshot. Tool output compares with the previous published view. Window metadata is bounded to 32 entries. `full:true` forces a tool-output baseline. When `semantics.next` is present, pass it alone as `cursor` for the next page. |
+| `await app.look(options?)` | `{full?:boolean,interactive?:boolean,limit?:number,role?:string,text?:string,scope?:'window'\|'menu',target?:string} or {cursor:string}` | Start/reuse the app where supported (nonactivating by default on macOS); observe visible window layering and up to 80 semantic elements in the top surface. Use `interactive:true` for controls and `limit` (1–80) for a smaller page. Optional role (1–64 characters) and text (1–256) filter the native traversal, so relevant content beyond the default preview can be reached. `scope:'menu'` reads the selected window's app menu through the native menu scope without activating it; the default is window content. It requires a proven app window and does not expose Dock roots or menu extras. `target` observes the exact retained subtree of a previously observed ID (for example, File from a menu look); it cannot be combined with `scope`. Linux supports window scope alone, without subtree queries. It does not activate or expand menus. Unsupported/stale subtree reads fail without broadening to the window or a screenshot. `semantics.query` identifies the filtered scope; completeness and absence apply only within it. JavaScript always receives the full snapshot. Tool output compares with the previous published view. Window metadata is bounded to 32 entries. `full:true` forces a tool-output baseline. When `semantics.next` is present, pass it alone as `cursor` for the next page. |
 | `await app.wait(options)` | `{ms:number}` (1–10000) OR `{window?:'stable',title?:string,role?:string,text?:string,timeout_ms?:number}` | `{ms}` pauses without reading, launching or focusing; do not combine it with condition fields or `timeout_ms`. A numeric JS argument is supported shorthand. A title (case-insensitive substring) selects a visible window. The matching window is first in `windows`, and `elements` comes from that window. Role/text also requires a matching element. `window:'stable'` requires the same window metadata on consecutive samples at least 150 ms apart. Supply at least one condition. Default timeout is 2000 ms, maximum 10000 ms. Use the expected destination title or control after navigation. |
 | `await app.waitForNewWindow(options?)` | `{timeout_ms?:number}` (default 2000, max 10000) | Wait for a newly observed content window or menu surface of the same app instance, relative to a baseline taken before the last dispatched or possibly dispatched input, even from the preceding exec. A new surface does not prove the input caused it. This includes `quit` opening a save-confirmation dialog. Returns a full snapshot when that new surface appears; throws `wait_timeout` if it does not. A timeout retains that baseline for another wait without repeating input; success consumes it. `input_required` means there is no usable input baseline. Waiting never resends the triggering action or upgrades an unknown receipt to success. Use after New/Open or opening a popup. After Save/Cancel/Close dismisses a surface, use `look()` to verify the resulting view instead. |
 | `await app.capture(options?)` | `{full?:boolean,semantics?:boolean,region?:{x:number,y:number,width:number,height:number}}` | Return a PNG and its coordinate metadata. Windows captures the foreground window's on-screen region. Use `look()` for native elements, or opt into both with `semantics:true`. Windows chooses a size based on local image detail. Use `region` to inspect a small area. Pointer coordinates are relative to the resulting PNG. |
@@ -200,7 +200,7 @@ the shorthand forms noted below.
 | `await app.move(point)` | `{x:number,y:number,unit?:'fraction'}` | Hover over a visible point in the current app image, enabling hover UI. |
 | `await app.drag(options)` | `{path:[{x:number,y:number},...],unit?:'fraction'}` | Content drag uses one left-button press, bounded path and paired release. 2–64 supplied points with movement, internally at most 256 samples. The entire path must stay within one observed window. A proven standard macOS or Windows title bar moves its window via native position, with the destination fully on one display. Other paths drag content. Unsupported provider/display boundaries are explicit. No held button survives a call. |
 | `await app.setValue(options)` | `{target:string,value:string}` OR `{selector:{role?:string,text?:string,scope?:'window'\|'menu'},value:string}` | Replace the complete native value of an editable text control advertising `setValue`, including clearing with an empty string. At most 16 KiB UTF-8 and 48 KiB after JSON encoding, with no NUL. Uses the existing native setter without clicking or selecting text first. DTW prepares and verifies the intended control internally; an extra `click` or `focus` is not required. It may not emit keyboard/DOM input events; use `typeText` for application typing behavior. `element_value_set` confirms immediate native readback when available. A proven different value yields `value_mismatch`; inspect before another input. Verify saves and submissions separately. |
-| `await app.typeText(options)` | `{text:string,target?:string}` (JS also accepts a string) | Send text into the active editing control. Text must be nonempty, at most 16 KiB UTF-8 and 48 KiB after JSON encoding, with no NUL. macOS and Windows support Unicode keyboard input. Linux can type only characters mapped by the active group-zero keymap. Windows alone accepts `target` to require an observed editable field to remain focused. Typing may invoke application editing behavior. Use `setValue` for complete native replacement where advertised. |
+| `await app.typeText(options)` | `{text:string,target?:string}` (JS also accepts a string) | Send text into the active editing control. Text must be nonempty, at most 16 KiB UTF-8 and 48 KiB after JSON encoding, with no NUL. macOS and Windows support Unicode keyboard input. Linux can type only characters mapped by the active group-zero keymap. On macOS, a confirmed semantic editor click pins the next typed text in the same script, including after `META+A`. On macOS and Windows, explicit `target` requires the exact observed editable field to hold focus. It does not click the field. A mismatch can stop a partially delivered sequence. Inspect the field and dispatch evidence before continuing. Typing may invoke application editing behavior. Use `setValue` for complete native replacement where advertised. |
 | `await app.keypress(options)` | `{keys:string[]}` (JS also accepts a chord string or string array) | One press/release chord with 1–8 key names, at most 32 printable ASCII characters per name; on macOS this also works for a running app with no window (e.g. New). Native app/window focus is verified before key downs. E.g. `{keys:['META','A']}` or `{keys:['ESC']}`. JS shorthand also accepts `'META+A'` and arrays. Use an array/object for key names containing a literal `+`. `META` maps to Command on macOS, the Windows key on Windows and Super on X11. Choose the app’s shortcut for that OS. |
 | `await app.scroll(options)` | `{delta_y:number,delta_x?:number,target?:string,x?:number,y?:number,unit?:'fraction'}` | Integer wheel steps in [-100,100] per axis, positive down/right. At least one delta must be nonzero; `delta_y` is required. Choose one anchor: an observed element ID (macOS/Windows), both x/y from the current screenshot, or neither for the active surface's center. An element anchors a wheel event at its verified geometry; this does not mean scroll-into-view or guarantee a changed offset. Do not mix `target` with x/y or `unit`. |
 | `await app.focus(options?)` | `{}` | Request focus for the authorized app/current window. On Windows, an already-focused window can report `not_dispatched` with confirmed `window_focused`. If activation was sent and focus cannot be confirmed, inspect the returned error and dispatch receipt. A supported windowless app can create its first window within that script. Normal input prepares its destination automatically. |
@@ -233,14 +233,15 @@ not implement DOM visibility, stability or a generic selected-state predicate.
 The wait condition budget stops new probes. An in-flight bounded read
 can finish within the script deadline. A condition timeout does not retire the connection.
 Control values, including sliders and checkboxes, are in `look().elements[].value`.
-When Windows confirms keyboard focus on a returned editable element it adds
+When macOS or Windows observes the focused element it can include
 `focused:true`. This is a fact about the sampled scene.
 `readText()` reads native text content, not numeric control values or element labels.
 
 Scene reads and successful condition waits return full snapshots to the method
 caller; a duration wait returns `null`.
 After a click or keypress, the next scene read or untargeted typing allows up to
-1.2 seconds for UI updates, including time already spent in the script. When
+1.2 seconds for UI updates, including time already spent in the script. A confirmed
+editor click already waited for focus and skips that delay. When
 the destination is known, use a condition wait. A numeric wait can give slower
 UI more time.
 Semantic completeness applies to the queried tree. A stable window sample covers
@@ -349,6 +350,18 @@ input is never replayed. Read errors/partial semantics remain explicit.
 
 ### Native elements and text
 
+Use `await app.look({interactive:true,limit:20})` to find controls in a noisy
+view. Rows need an advertised action beyond `showMenu`. This can hide headings,
+labels, explanations, confirmation text and context-menu targets. Check the
+actions and enabled state of each row. An empty control page never requests
+an automatic screenshot. Use a regular text query for content or explicit
+`capture()` for pixels. A previous explicit image in this script may still appear.
+
+`limit` caps returned elements per page (default 80). It does not make a match
+unique. Native traversal and byte limits still apply. `semantics.next` retains
+the filters and page size. Pass only `cursor` to continue, including after
+an empty page with more results.
+
 DTW prioritizes actionable controls, readable values and named content over empty
 structural nodes, with bounded internal continuation. Stable native identities
 keep target IDs across consecutive reads. A bounded cache keeps exact native object handles usable across filtered reads. Before input or a historical subtree read, DTW obtains fresh native evidence for the same app, window, object and relevant state; cached IDs alone never authorize input. Removed/replaced objects or changed role/name/actions/enabled state fail before payload, without a label-based fallback. Weak identities require continuous observation. Text pagination stays on its original read-only content observation and may expire; labels and traversal positions never establish identity. Changing the observation query publishes a new compact baseline instead of a large removed-ID list.
@@ -449,6 +462,20 @@ buttons/keys and clipboard are not public capabilities. On X11, drag covers clie
 content only.
 
 ## Provider boundaries
+
+On macOS, DTW selects a background route when available and can use the
+foreground when necessary. A second DTW connection writing the same app instance during
+a script may get `native_input_busy`. Read back state when the other operation
+settles. If `screen_locked` or `desktop_unavailable` appears, suspend work
+until the desktop is available and refresh the view before further input.
+
+On macOS, `focused:true` is a best-effort observation. After a semantic
+click confirms `element_focused`, `app.typeText(text)` checks that exact
+editor. A select-all chord keeps this association. Another intervening input,
+a coordinate click or a new script does not carry it forward. An explicit
+`target` still selects its own observed receiver. Targeted typing checks
+the retained control and live keyboard receiver again before posting. A
+`focus_changed` error can follow earlier successful input. Verify the value.
 
 On macOS, editable semantic clicks confirm the exact retained native text receiver
 before sequential script input continues. Web text controls can require direct

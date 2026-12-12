@@ -1524,3 +1524,116 @@ fn an_expired_look_cursor_clears_the_old_view_and_input_handles() {
     assert_eq!(old.data["error"]["code"], "target_changed", "{}", old.data);
     assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn interactive_pages_keep_the_filter_and_budget_across_buffer_and_native_cursor() {
+    let (server, catalog) = agent();
+    let button = |id| Element {
+        id: ElementId(id),
+        name: Some(format!("Control {id}")),
+        ..deep_button()
+    };
+    {
+        let mut model = catalog.backend.0.model.lock().unwrap();
+        model.filtered_observation = true;
+        model.semantic_pages.extend([
+            controlled_page(
+                3,
+                vec![content(1, "noise"), button(2), button(3), button(4)],
+                true,
+            ),
+            controlled_page(5, vec![content(5, "more noise"), button(6)], false),
+        ]);
+    }
+    let first = exec(
+        &server,
+        "first",
+        "await app.look({interactive:true,limit:2});",
+    );
+    let view = &first.data["value"]["view"];
+    let cursor = &view["semantics"]["next"];
+    assert!(cursor.is_string(), "{}", first.data);
+    let last = exec(
+        &server,
+        "second",
+        &format!("await app.look({{cursor:{cursor}}});"),
+    );
+    let tail = &last.data["value"]["view"];
+    for (page, names) in [
+        (view, ["Control 2", "Control 3"]),
+        (tail, ["Control 4", "Control 6"]),
+    ] {
+        assert_eq!(
+            page["semantics"]["query"],
+            json!({"interactive":true,"limit":2})
+        );
+        assert_eq!(page["elements"].as_array().unwrap().len(), 2);
+        assert_eq!(page["elements"][0]["name"], names[0]);
+        assert_eq!(page["elements"][1]["name"], names[1]);
+    }
+    assert_eq!(tail["semantics"]["traversal_complete"], true);
+    assert_eq!(tail["semantics"]["complete"], false);
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn interactive_reads_skip_noise_keep_real_ids_and_reset_the_default_view() {
+    let (server, catalog) = agent();
+    let mut set_only = content(91, "draft");
+    set_only.role = "text_field".into();
+    set_only.actions = vec!["setValue".into()];
+    let mut rows: Vec<_> = (1..=60)
+        .map(|i| content(i, &format!("Receipt {i}")))
+        .collect();
+    rows.extend([deep_button(), set_only]);
+    catalog.backend.0.model.lock().unwrap().semantic_elements = Some(rows);
+    let controls = exec(&server, "controls", "await app.look({interactive:true});");
+    let view = &controls.data["value"]["view"];
+    assert_eq!(view["elements"].as_array().unwrap().len(), 2, "{view}");
+    assert_eq!(view["elements"][1]["actions"], json!(["setValue"]));
+    let id = &view["elements"][0]["id"];
+    let all = exec(&server, "all", "await app.look();");
+    let all = &all.data["value"]["view"];
+    assert_eq!(all["kind"], "full");
+    assert_eq!(all["elements"][0]["id"], *id);
+    assert_eq!(all["elements"].as_array().unwrap().len(), 62);
+    let click = exec(&server, "target", &format!("await app.click({id});"));
+    assert!(!click.is_error, "{}", click.data);
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn filtering_a_passive_duplicate_cannot_make_a_display_id_renewable() {
+    let (server, catalog) = agent();
+    let button = deep_button();
+    let mut passive = button.clone();
+    passive.id = ElementId(138);
+    passive.can_press = false;
+    passive.actions.clear();
+    catalog.backend.0.model.lock().unwrap().semantic_elements = Some(vec![button.clone()]);
+    let source = "await app.look({interactive:true,limit:1,full:true});";
+    let first = exec(&server, "unique", source);
+    let old = &first.data["value"]["view"]["elements"][0]["id"];
+    assert!(old.is_string(), "{}", first.data);
+    catalog.backend.0.model.lock().unwrap().semantic_elements = Some(vec![passive, button]);
+    let next = exec(&server, "duplicate", source);
+    let rows = next.data["value"]["view"]["elements"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_ne!(rows[0]["id"], *old);
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn empty_interactive_query_has_no_automatic_pixel_cost() {
+    let (server, catalog) = agent();
+    let mut heading = content(2, "Menu only");
+    heading.actions.push("showMenu".into());
+    catalog.backend.0.model.lock().unwrap().semantic_elements =
+        Some(vec![content(1, "passive"), heading]);
+    let reply = exec(&server, "sparse", "await app.look({interactive:true});");
+    let view = &reply.data["value"]["view"];
+    assert_eq!(view["elements"], json!([]), "{}", reply.data);
+    assert_eq!(view["semantics"]["query"]["interactive"], true);
+    assert!(view.get("image").is_none());
+    assert!(reply.image.is_none());
+}

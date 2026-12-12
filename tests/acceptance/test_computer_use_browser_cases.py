@@ -417,6 +417,7 @@ class ChromeBusinessTests(unittest.TestCase):
                 typing = [s for s in sources if 'typeText' in s]
                 self.assertEqual(len(typing), 1)
                 self.assertIn('"target": "w1.e1"' if pressable else '"x": 30', typing[0])
+                self.assertIn("await app.keypress('META+A'); await app.typeText(" + json.dumps('中文🙂') + ")", typing[0])
                 if pressable:
                     case._chrome_pointer.assert_not_called()
                 else:

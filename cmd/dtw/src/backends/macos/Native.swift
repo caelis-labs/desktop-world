@@ -3467,11 +3467,14 @@ private final class BackgroundInputValidation {
     let context: RequestContext
     let window: AXUIElement?
     let chromeHover: ChromeWebHover?
+    let textTarget: NativeElement?
     private var children: [(element: AXUIElement, isWindow: Bool)] = []
 
     init(target: NativeTarget, deadlineMilliseconds: UInt64, keyboard: Bool,
-         context: RequestContext, window: AXUIElement?, chromeHover: ChromeWebHover? = nil) {
+         context: RequestContext, window: AXUIElement?, chromeHover: ChromeWebHover? = nil,
+         textTarget: NativeElement? = nil) {
         self.chromeHover = chromeHover
+        self.textTarget = textTarget
         self.target = target; self.deadlineMilliseconds = deadlineMilliseconds
         self.keyboard = keyboard; self.context = context; self.window = window
     }
@@ -3851,6 +3854,8 @@ private final class LaunchDesktopGuard: @unchecked Sendable {
 
 private final class NativeStore: @unchecked Sendable {
     let lock = NSLock()
+    private let displayGuard = IdleDisplayGuard()
+    private var confirmedEditor: (target: NativeTarget, root: AXUIElement, field: NativeElement)?
     private struct ForegroundInput {
         let activationEpoch: UInt64
         var target: NativeTarget
@@ -4837,7 +4842,9 @@ private final class NativeStore: @unchecked Sendable {
         // A stuck AX provider is still terminated by the parent worker owner.
         let pageDeadline = context.deadline.limited(to: ProcessInfo.processInfo.systemUptime + 0.75)
         var rows: [NativeElement] = []
-        var bytes = 2
+        // Reserve the array delimiters and one optional focus hint before
+        // packing rows. Rust enforces the same 12 KiB cap on the final page.
+        var bytes = 2 + #","focused":true"#.utf8.count
         var work = 0
         func rowBytes(_ row: NativeElement) throws -> Int {
             try JSONSerialization.data(withJSONObject: row.json).count + 1
@@ -5042,7 +5049,16 @@ private final class NativeStore: @unchecked Sendable {
         }
         try context.deadline.check()
         let hasMore = !observation.pending.isEmpty || observation.buffered != nil
-        return ["target": observation.target.json, "binding": binding, "elements": rows.map(\.json),
+        // One optional focus sample per page, never a per-row AX query.
+        // This is a hint for the model. Typing requires a fresh exact match.
+        let focused = rows.isEmpty ? nil : try? axElement(axAttribute(
+            AXUIElementCreateApplication(observation.target.app.pid), kAXFocusedUIElementAttribute,
+            context.deadline.limited(to: ProcessInfo.processInfo.systemUptime + 0.05)))
+        var elements = rows.map(\.json)
+        if let focused, let index = rows.firstIndex(where: { CFEqual($0.element, focused) }) {
+            elements[index]["focused"] = true
+        }
+        return ["target": observation.target.json, "binding": binding, "elements": elements,
                 "discovery": ["has_more": hasMore, "complete": !hasMore && observation.reason == nil,
                               "reason": observation.reason as Any? ?? NSNull(), "visited": observation.visits]]
     }
@@ -6015,6 +6031,8 @@ private final class NativeStore: @unchecked Sendable {
     }
 
     fileprivate func endExecution() -> [String: Any] {
+        displayGuard.finish()
+        confirmedEditor = nil
         endInputScope()
         if let scope = executionFocus { executionFocusObserver.end(scope.activationEpoch) }
         executionFocus = nil
@@ -6120,6 +6138,7 @@ private final class NativeStore: @unchecked Sendable {
             let surface = try window?.cg ?? establishVisualFocus(target, context,
                 allowActivation: allowActivation, changed: &changed)
             if executionScoped { foregroundInput?.executionScoped = true }
+            let receiver = try textTarget(request, target: target, window: window, context: context)
             observations = observations.filter { $0.value.target != target }
             func check(focus: Bool = true) throws {
                 try context.deadline.check()
@@ -6130,6 +6149,9 @@ private final class NativeStore: @unchecked Sendable {
                     if visual {
                         try validateVisualInput(target, context)
                     } else if let window {
+                        if let receiver {
+                            try checkTextTarget(receiver, target: target, root: window.element, deadline: context.deadline)
+                        }
                         if associatedSurfaces[WindowSlot(app: target.app, id: target.nativeID)] != nil {
                             _ = try validateSurface(target, context)
                         }
@@ -6372,6 +6394,56 @@ private final class NativeStore: @unchecked Sendable {
         let application = AXUIElementCreateApplication(target.app.pid)
         guard let receiver = axElement(try axAttribute(application, kAXFocusedUIElementAttribute, deadline)) else { return false }
         return try axPID(receiver, deadline) == target.app.pid && CFEqual(receiver, element)
+    }
+
+    // Targeted typing pins an already focused editor. It must never acquire
+    // another field by clicking, moving focus or following a name match.
+    private func textTarget(_ request: [String: Any], target: NativeTarget,
+                            window: CandidateWindow?, context: RequestContext) throws -> NativeElement? {
+        let implicit = request["_use_confirmed_editor"] as? Bool == true
+        guard implicit || request["binding"] != nil || request["element"] != nil else { return nil }
+        guard let window else {
+            throw failure("focus_changed", "The editor's window is unavailable. Inspect the app before typing")
+        }
+        let field: NativeElement
+        if implicit {
+            guard let last = confirmedEditor, last.target == target, CFEqual(last.root, window.element) else {
+                throw failure("focus_changed", "The editor's window changed after the click. Inspect the app before typing")
+            }
+            field = last.field
+        } else {
+            guard let binding = request["binding"] as? String,
+                  let observation = observations[binding], observation.target == target,
+                  CFEqual(observation.root, window.element) else {
+                throw failure("stale_observation", "The text target lost its retained window binding")
+            }
+            let id = try integer(request["element"], "element")
+            guard let observed = observation.elements.first(where: { $0.id == id }),
+                  case .focus? = observed.pressCapability, observed.enabled != false else {
+                throw failure("element_not_editable", "Targeted typing needs a focusable text control")
+            }
+            field = observed
+        }
+        let role = try axAttribute(field.element, kAXRoleAttribute, context.deadline) as? String ?? ""
+        guard try textInputReceiver(role: role, editableValue: {
+            try settable(field.element, role: role, enabled: field.enabled == true,
+                         window: window.element, target: target, deadline: context.deadline)
+        }) else { throw failure("element_not_editable", "Text editing capability changed") }
+        try validateRegionElement(field, root: window.element, target: target,
+                                  bounds: window.cg.bounds, deadline: context.deadline)
+        try validateEditableMeaning(field, role: role, deadline: context.deadline)
+        try checkTextTarget(field, target: target, root: window.element, deadline: context.deadline)
+        return field
+    }
+
+    private func checkTextTarget(_ field: NativeElement, target: NativeTarget, root: AXUIElement,
+                                 deadline: Deadline) throws {
+        try validateRetainedName(field, deadline: deadline)
+        guard try owned(field.element, by: root, target: target, deadline: deadline),
+              try axAttribute(field.element, kAXEnabledAttribute, deadline) as? Bool != false,
+              try valueReceiverMatches(field.element, target: target, deadline: deadline) else {
+            throw failure("focus_changed", "The exact text target is not focused. Inspect the field before further input")
+        }
     }
 
     private struct SemanticCueAnchor {
@@ -7276,6 +7348,7 @@ private final class NativeStore: @unchecked Sendable {
                     }, wait: { CFRunLoopRunInMode(.defaultMode, $0, false) })
                     result["evidence"] = "confirmed"
                     result["postcondition"] = "element_focused"
+                    confirmedEditor = (target, observation.root, element)
                 } catch {
                     // A positive AX reply already proved dispatch. A missing
                     // receiver postcondition cannot erase that provider receipt.
@@ -7326,6 +7399,12 @@ private final class NativeStore: @unchecked Sendable {
                 return ["ended": true]
             }
             if operation == "end_execution" { return endExecution() }
+            // Only active input gets a bounded assertion. Observations,
+            // waits and idle MCP connections never acquire or renew one.
+            if request["_defer_foreground"] as? Bool == true || operation == "begin_execution_focus" ||
+                (operation == "validate_background" && request["consume"] as? Bool == true) {
+                displayGuard.begin()
+            }
             if operation == "begin_execution_focus" { return beginExecutionFocus(request) }
             if operation == "press" { return press(request) }
             if operation == "try_native_point_press" { return tryNativePointPress(request) }
@@ -7374,6 +7453,9 @@ private final class NativeStore: @unchecked Sendable {
                         }
                     }
                     try validation.checkModalState { _ = try self.validateSurface(target, validation.context) }
+                    if let field = validation.textTarget, let root = validation.window {
+                        try checkTextTarget(field, target: target, root: root, deadline: validation.context.deadline)
+                    }
                     try validation.context.verify(target.app)
                     try requireExecutionForeground(request, target, validation.context)
                     let modal = try nativeModalKeyboardReceiver(validation.window, deadline: validation.context.deadline)
@@ -7454,7 +7536,8 @@ private final class NativeStore: @unchecked Sendable {
                 // Missing or unreadable AX/modal proof stays an error. It cannot
                 // grant activation or replace the exact keyboard destination.
                 let current = try validateSurface(target, context)
-                let window = try validate(target, context).element
+                let candidate = try validate(target, context)
+                let window = candidate.element
                 let framework = try inputFramework(target, context)
                 let openPanel = try framework == "appkit" && nativeRemoteFilePanel(
                     role: axAttribute(window, kAXRoleAttribute, context.deadline) as? String,
@@ -7465,10 +7548,14 @@ private final class NativeStore: @unchecked Sendable {
                     "background_requires_foreground": try nativeModalKeyboardReceiver(window,
                         deadline: context.deadline)]
                 if request["consume"] as? Bool == true {
+                    let field = try textTarget(request, target: target, window: candidate, context: context)
                     let validation = BackgroundInputValidation(target: target, deadlineMilliseconds: milliseconds,
-                        keyboard: keyboard, context: context, window: window)
+                        keyboard: keyboard, context: context, window: window, textTarget: field)
                     try validation.checkModalState { _ = try self.validateSurface(target, validation.context) }
-                    observations = observations.filter { $0.value.target != target }
+                    // A clean capability decline may still take the foreground
+                    // route. Preserve only this credential for its live check.
+                    let retained = request["binding"] as? String
+                    observations = observations.filter { $0.value.target != target || $0.key == retained }
                     try context.verify(target.app)
                     backgroundValidation = validation
                 }

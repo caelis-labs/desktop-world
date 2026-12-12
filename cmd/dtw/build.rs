@@ -49,6 +49,7 @@ fn main() {
             "ImageIO",
             "UniformTypeIdentifiers",
             "ApplicationServices",
+            "IOKit",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

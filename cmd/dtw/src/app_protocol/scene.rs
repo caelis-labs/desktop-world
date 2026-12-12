@@ -40,6 +40,8 @@ struct SemanticContinuation {
     query: serde_json::Map<String, Value>,
     target: Option<Value>,
     page_number: u32,
+    interactive: bool,
+    limit: usize,
     // Unpublished rows and the native frontier belong to one retained observation.
     page: Value,
 }
@@ -192,6 +194,8 @@ fn terminal_read_error(code: &str) -> bool {
             | "closed"
             | "deadline_exceeded"
             | "native_stopping"
+            | "screen_locked"
+            | "desktop_unavailable"
             | "permission_required"
             | "permission_denied"
             | "app_changed"
@@ -388,6 +392,13 @@ fn element_context(element: &Value) -> &str {
 
 fn useful_element(row: &Value) -> bool {
     element_priority(row) < 3
+}
+fn interactive_element(row: &Value) -> bool {
+    // WebKit advertises a context menu even on passive headings, groups
+    // and text. Only a primary action makes such a row a control.
+    row["actions"]
+        .as_array()
+        .is_some_and(|actions| actions.iter().any(|action| action != "showMenu"))
 }
 fn element_priority(row: &Value) -> u8 {
     if row["actions"].as_array().is_some_and(|v| !v.is_empty()) {
@@ -986,7 +997,19 @@ impl<B: Backend + 'static> Coordinator<B> {
         // Keep the scene mapping for the next requested action. Its native
         // binding is consumed; preflight renews it without replaying this input.
         let mut state = self.state.lock().unwrap();
-        if matches!(method.as_str(), "press" | "click" | "keypress")
+        let editor_ready = matches!(method.as_str(), "press" | "keypress")
+            && work.completed.error.is_none()
+            && work.completed.receipt.as_ref().is_some_and(|r| {
+                r.interruption.is_none()
+                    && r.outcome.dispatch == DispatchState::Dispatched
+                    && r.outcome.error.is_none()
+            })
+            && self.runtime.has_confirmed_editor();
+        if editor_ready {
+            // Focus readback already waited for this editor. Select-all
+            // preserves it. Other shortcuts still need the settling delay.
+            state.scene.read_after = None;
+        } else if matches!(method.as_str(), "press" | "click" | "keypress")
             && work
                 .completed
                 .receipt
@@ -1817,6 +1840,17 @@ impl<B: Backend + 'static> Coordinator<B> {
         };
         let continuing = continuation.is_some();
         let page_number = continuation.as_ref().map_or(1, |page| page.page_number);
+        // These are presentation choices. Keep the provider query, exact-object
+        // renewal and native cursor independent of the requested output size.
+        let (interactive, limit) = continuation.as_ref().map_or_else(
+            || {
+                (
+                    args["interactive"] == true,
+                    args["limit"].as_u64().unwrap_or(80) as usize,
+                )
+            },
+            |page| (page.interactive, page.limit),
+        );
         let query_target = continuation
             .as_ref()
             .and_then(|page| page.target.clone())
@@ -2144,11 +2178,23 @@ impl<B: Backend + 'static> Coordinator<B> {
                 semantic = json!({"complete":false,"reason":e.code});
             } else if let Some(mut page) = work.completed.value {
                 let mut candidates = Vec::new();
+                let mut identities = HashMap::<String, usize>::new();
+                let mut rebinds = HashMap::<String, usize>::new();
                 let max_pages = semantic_page_limit(&query);
                 for page_index in 0..max_pages {
                     if let Some(rows) = page["elements"].as_array() {
                         for row in rows {
-                            if !query.is_empty() || useful_element(row) {
+                            if query.is_empty() && !useful_element(row) {
+                                continue;
+                            }
+                            // A hidden duplicate must not make a credential unique.
+                            if let Some(identity) = row["identity"].as_str() {
+                                *identities.entry(identity.into()).or_default() += 1;
+                            }
+                            if let Some(credential) = row["rebind_identity"].as_str() {
+                                *rebinds.entry(credential.into()).or_default() += 1;
+                            }
+                            if !interactive || interactive_element(row) {
                                 candidates.push(row.clone());
                             }
                         }
@@ -2156,7 +2202,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                     semantic = json!({"complete":page["coverage"]["complete"]==true && page["next"].is_null(),
                         "reason":page["coverage"]["reason"],"has_more":!page["next"].is_null()});
                     if page["next"].is_null()
-                        || candidates.len() >= 80
+                        || candidates.len() >= limit
                         || page_index + 1 == max_pages
                     {
                         break;
@@ -2178,16 +2224,6 @@ impl<B: Backend + 'static> Coordinator<B> {
                 // Core carries the same observation and cumulative element-ref map across its native pages.
                 let observation = &page["observation_ref"];
                 candidates.sort_by_key(element_priority);
-                let mut identities = HashMap::<String, usize>::new();
-                let mut rebinds = HashMap::<String, usize>::new();
-                for element in &candidates {
-                    if let Some(identity) = element["identity"].as_str() {
-                        *identities.entry(identity.into()).or_default() += 1;
-                    }
-                    if let Some(credential) = element["rebind_identity"].as_str() {
-                        *rebinds.entry(credential.into()).or_default() += 1;
-                    }
-                }
 
                 let mut state = self.state.lock().unwrap();
                 if state.scene.retained_ids.len() > 4096 {
@@ -2270,7 +2306,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                         semantic["has_more"] = json!(false);
                         break;
                     }
-                    if elements.len() >= 80
+                    if elements.len() >= limit
                         || semantic_bytes.saturating_add(entry_bytes) > SEMANTIC_OUTPUT_BYTES
                     {
                         semantic["complete"] = json!(false);
@@ -2350,6 +2386,8 @@ impl<B: Backend + 'static> Coordinator<B> {
                         query: query.clone(),
                         target: query_target.clone(),
                         page_number: page_number + 1,
+                        interactive,
+                        limit,
                         page,
                     });
                 }
@@ -2395,8 +2433,14 @@ impl<B: Backend + 'static> Coordinator<B> {
         }
         let semantic_empty =
             elements.is_empty() && (query.is_empty() || semantic["complete"] != true);
-        if !query.is_empty() || query_target.is_some() {
+        if interactive || limit < 80 || !query.is_empty() || query_target.is_some() {
             let mut public_query = query;
+            if interactive {
+                public_query.insert("interactive".into(), json!(true));
+            }
+            if limit < 80 {
+                public_query.insert("limit".into(), json!(limit));
+            }
             if let Some(target) = query_target {
                 public_query.insert("target".into(), target);
             }
@@ -2418,7 +2462,8 @@ impl<B: Backend + 'static> Coordinator<B> {
         let pixel_mode = pending.is_none()
             && (explicit_pixels
                 || visual_followup
-                || (!continuing
+                || (!interactive
+                    && !continuing
                     && subtree.is_none()
                     && !visible.is_empty()
                     && semantic_empty

@@ -1076,6 +1076,11 @@ pub trait Backend: Send + Sync {
     fn supports_type_text_target(&self) -> bool {
         false
     }
+    /// The last input left a verified editor that this backend will recheck
+    /// before typing. Only a settling hint, never permission to send input.
+    fn has_confirmed_editor(&self) -> bool {
+        false
+    }
     fn type_text_at(
         &self,
         _target: &WindowTarget,

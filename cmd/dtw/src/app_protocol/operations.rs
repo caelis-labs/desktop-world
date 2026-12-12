@@ -45,7 +45,18 @@ pub(super) const ALL: &[Operation] = &[
     Operation {
         name: "look",
         action: false,
-        schema: || json!({"properties":{"full":{"type":"boolean"},"role":{"type":"string","minLength":1,"maxLength":64},"text":{"type":"string","minLength":1,"maxLength":256},"scope":{"enum":["window","menu"]},"target":{"type":"string","minLength":1},"cursor":{"type":"string","minLength":1,"maxLength":128}},"not":{"required":["target","scope"]},"if":{"required":["cursor"]},"then":{"maxProperties":1}}),
+        schema: || {
+            json!({"properties":{
+            "full":{"type":"boolean"},
+            "interactive":{"type":"boolean","description":"Only controls with actions beyond showMenu. No automatic screenshot."},
+            "limit":{"type":"integer","minimum":1,"maximum":80,"description":"Maximum rows per page. Continue with semantics.next."},
+            "role":{"type":"string","minLength":1,"maxLength":64},
+            "text":{"type":"string","minLength":1,"maxLength":256},
+            "scope":{"enum":["window","menu"]},
+            "target":{"type":"string","minLength":1},
+            "cursor":{"type":"string","minLength":1,"maxLength":128}
+        },"not":{"required":["target","scope"]},"if":{"required":["cursor"]},"then":{"maxProperties":1}})
+        },
         required: &[],
     },
     Operation {
@@ -212,17 +223,21 @@ pub(super) fn validate(op: &str, args: &Value) -> Result<Value, wire::WireError>
         .ok_or_else(|| error("invalid_arguments", "Expected one argument object"))?;
     let properties = schema["properties"].as_object().unwrap();
     if object.keys().any(|key| !properties.contains_key(key)) {
+        let allowed = properties.keys().cloned().collect::<Vec<_>>().join(", ");
         return Err(error(
             "invalid_arguments",
-            "Unknown app argument; see Skill API.md",
+            &format!("Unknown argument for app.{op}. Allowed fields: {allowed}"),
         ));
     }
-    if operation
+    if let Some(key) = operation
         .required
         .iter()
-        .any(|key| !object.contains_key(*key))
+        .find(|key| !object.contains_key(**key))
     {
-        return Err(error("invalid_arguments", "Missing required app argument"));
+        return Err(error(
+            "invalid_arguments",
+            &format!("Missing required app.{op} argument: {key}"),
+        ));
     }
     if args.get("unit").is_some_and(|unit| {
         unit != "fraction" || (op != "drag" && !(args["x"].is_number() && args["y"].is_number()))
@@ -322,7 +337,7 @@ pub(super) fn validate(op: &str, args: &Value) -> Result<Value, wire::WireError>
             "timeout_ms must be an integer from 1 to 10000",
         ));
     }
-    for key in ["full"] {
+    for key in ["full", "interactive"] {
         if args.get(key).is_some_and(|v| !v.is_boolean()) {
             return Err(error(
                 "invalid_arguments",
@@ -350,6 +365,15 @@ pub(super) fn validate(op: &str, args: &Value) -> Result<Value, wire::WireError>
         }
     }
     if op == "look" {
+        if args
+            .get("limit")
+            .is_some_and(|limit| limit.as_u64().is_none_or(|n| !(1..=80).contains(&n)))
+        {
+            return Err(error(
+                "invalid_arguments",
+                "look limit must be an integer from 1 to 80",
+            ));
+        }
         if let Some(cursor) = args.get("cursor") {
             if object.len() != 1
                 || cursor
@@ -591,7 +615,10 @@ mod tests {
                     validate(operation.name, &Value::Object(args))
                         .unwrap_err()
                         .message,
-                    "Missing required app argument"
+                    format!(
+                        "Missing required app.{} argument: {required}",
+                        operation.name
+                    )
                 );
             }
         }
@@ -602,6 +629,11 @@ mod tests {
     #[test]
     fn rejects_invalid_canonical_shapes_before_routing() {
         for (name, args) in [
+            ("look", json!({"interactive":1})),
+            ("look", json!({"limit":0})),
+            ("look", json!({"limit":81})),
+            ("look", json!({"limit":1.2})),
+            ("look", json!({"cursor":"p","interactive":true})),
             ("capture", json!({"region":null})),
             ("capture", json!({"semantics":"false"})),
             ("capture", json!({"max_dimension":255})),
