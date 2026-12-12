@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.2](https://github.com/caelis-labs/desktop-world/compare/v0.7.1...v0.7.2) (2026-12-12)
+
+
+### Features
+
+* **macos:** pin editor input and coordinate scripts on shared desktops ([#158](https://github.com/caelis-labs/desktop-world/issues/158)) ([ce6720e](https://github.com/caelis-labs/desktop-world/commit/ce6720eac918898982daa35d1e072ae2a05cb525))
+
 ## [0.7.1](https://github.com/caelis-labs/desktop-world/compare/v0.7.0...v0.7.1) (2026-12-11)
 
 
