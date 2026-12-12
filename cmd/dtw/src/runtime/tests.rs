@@ -2825,7 +2825,19 @@ fn multi_instance_reconciliation_holds_admission_through_binding_cleanup_and_can
 
 #[test]
 fn multi_instance_fatal_context_errors_never_become_partial_inventory() {
-    for error in [Error::Closed, Error::Cancelled, Error::WrongProvider] {
+    for error in [
+        Error::Closed,
+        Error::Cancelled,
+        Error::WrongProvider,
+        Error::NativeFailure {
+            code: "screen_locked".into(),
+            message: "locked".into(),
+        },
+        Error::NativeFailure {
+            code: "desktop_unavailable".into(),
+            message: "no console".into(),
+        },
+    ] {
         let backend = MultiInstanceBackend::new();
         let second = second_instance();
         let runtime = Runtime::with_apps(

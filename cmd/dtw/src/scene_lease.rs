@@ -49,6 +49,18 @@ pub(crate) fn lock_instance(pid: u32, generation: u64, timeout: Duration) -> Res
         timeout,
     )
 }
+/// Held by the MCP process from the first mutation through script settlement.
+/// Separate from the worker's atomic lock: a script never waits here while
+/// holding another reservation, and crash cleanup retains the worker fence.
+pub(crate) fn reserve_script(pid: u32, generation: u64) -> Result<File, String> {
+    let uid = unsafe { libc::geteuid() };
+    lock_scene_at(
+        std::path::Path::new(&format!(
+            "/private/tmp/dev.caelis.dtw-script-{uid}-{pid}-{generation}.lock"
+        )),
+        Duration::ZERO,
+    )
+}
 /// Directed and semantic mutations can overlap across applications. A foreground
 /// transaction excludes them until its inline return finishes, because return
 /// can mutate a different application's focused window. Standalone return and

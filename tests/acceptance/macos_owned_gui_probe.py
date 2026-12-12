@@ -10,9 +10,10 @@ Focused cue proof (quiet unlocked desktop, Accessibility and Screen Recording):
   cargo build --release --manifest-path cmd/dtw/Cargo.toml
   python3 tests/acceptance/macos_owned_gui_probe.py --case semantic_target_cues \
       --dtw cmd/dtw/target/release/dtw --output /tmp/dtw-semantic-cue-UNIQUE
-Use --case addressed_middle with a different fresh --output for the background
-middle-click proof. It launches a second owned foreground bundle at OUTPUT/decoy/Owned GUI.app.
-Both cases build OUTPUT/fixture/Owned GUI.app/Contents/MacOS/OwnedGUI and
+Use --case addressed_middle for a background middle click or --case shared_desktop
+for two MCP clients and a foreground witness. Both launch a second owned bundle.
+Use --case idle_display separately for automatic display assertion lifetime.
+The observer cases build OUTPUT/fixture/Owned GUI.app/Contents/MacOS/OwnedGUI and
 OUTPUT/cursor-overlay-observer. Park the physical cursor away from the centered
 fixture before starting and do not move it during the run.
 """
@@ -141,7 +142,7 @@ class Probe:
         self.entry = None
         self.execution_ids = set()
 
-    def execute(self, source, *, dispatched=0, error=None, observe=None):
+    def execute(self, source, *, dispatched=0, unknown=0, error=None, observe=None):
         step = {'source': source, 'expected_dispatches': dispatched, 'expected_error': error,
                 'before': self.fixture.state()}
         self.entry['steps'].append(step)
@@ -163,7 +164,7 @@ class Probe:
         self.execution_ids.add(identity)
         require(not (data.get('shutdown_error') or data.get('shutdown_errors')), data)
         effects = data.get('effects', {}).get('dispatch', {})
-        require(effects.get('dispatched', 0) == dispatched and effects.get('unknown', 0) == 0, data)
+        require(effects.get('dispatched', 0) == dispatched and effects.get('unknown', 0) == unknown, data)
         require(step['is_error'] == (error is not None), step)
         if error is None:
             require(data.get('status') == 'completed', data)
@@ -525,6 +526,176 @@ def addressed_middle(probe, observer, trace, decoy):
             == (window, 'addressed', 'pid_window_event'), routes)
 
 
+def idle_display(probe):
+    """Only inspect the assertion of this server's native child."""
+    from standard_agent_probe import process_table, wait_until
+
+    server = probe.client.transport.child
+    probe.execute('await app.look({interactive:true,limit:2});')
+
+    def active():
+        children = {pid for pid, (parent, _) in process_table().items() if parent == server.pid}
+        rows = subprocess.check_output(['/usr/bin/pmset', '-g', 'assertions'], text=True).splitlines()
+        return [pid for pid in children if any(f'pid {pid}(' in row and 'DTW active input' in row
+                and 'PreventUserIdleDisplaySleep' in row for row in rows)]
+
+    def finish(request):
+        response = probe.client.transport.receive(request)
+        require(response['result']['structuredContent'].get('result') is True, response)
+        wait_until(lambda: not active())
+
+    require(not active(), 'idle connection kept a display assertion')
+    read = probe.client.begin_execute(probe.fixture.bundle,
+        'await app.look({interactive:true}); await app.wait(1600); return true;')
+    time.sleep(.8)
+    require(not active(), 'read acquired a display assertion')
+    finish(read)
+    for cancel in (False, True):
+        value = 'cancel' if cancel else 'settle'
+        change = probe.client.begin_execute(probe.fixture.bundle,
+            f"await {locator('text_field', 'Native note')}.setValue('{value}');"
+            "await app.wait(3000); return true;")
+        wait_until(lambda: probe.fixture.state()['note'] == value)
+        owners = probe.entry[value + '_active'] = active()
+        require(len(owners) == 1, owners)
+        if cancel:
+            probe.client.cancel(change)
+            # A cancelled MCP call may suppress its reply. Check resource
+            # release before the normal wait elapses and read independently.
+            wait_until(lambda: not active(), timeout=2)
+            check = probe.execute("await app.look({role:'text_field'});")
+            require(check['after']['note'] == value, check)
+        else:
+            finish(change)
+        after = probe.entry[value + '_after'] = active()
+        # Cancellation may retire the worker. A fresh read proves the
+        # original connection remains usable in either case.
+        alive = probe.entry[value + '_worker_alive'] = owners[0] in process_table()
+        require(not after and server.poll() is None and (cancel or alive), probe.entry)
+
+
+def targeted_text(probe):
+    """An explicit foreground scope must also enforce the retained receiver."""
+    step = probe.execute("await app.focus();" + observed('Native note', """
+        await app.click(target);
+        await app.keypress('META+A');
+        await app.typeText({target,text:'Pinned'});
+        await app.look({role:'text_field'});""", 'text_field'), dispatched=4)
+    require(step['after']['note'] == 'Pinned' and step['after']['note_archive'] == 'neighbor', step)
+    fields = step['response']['view']['elements']
+    require([e['name'] for e in fields if e.get('focused')] == ['Native note'], fields)
+    mismatch = probe.execute("await app.focus();" + observed('Native note archive',
+        "await app.typeText({target,text:'forbidden'});", 'text_field'), dispatched=1, error='focus_changed')
+    require(mismatch['after']['note_archive'] == 'neighbor' and mismatch['after']['note'] == 'Pinned'
+            and not any(row['kind'] == 'key' for row in mismatch['events']), mismatch)
+    # The fixture changes first responder in its Command-down event handler.
+    # The posted prefix counts as unknown, even though A must never be sent.
+    (probe.fixture.root / 'transfer-on-command').touch()
+    chord = probe.execute(f"await app.focus(); await {locator('text_field', 'Native note')}.click();"
+        "await app.keypress('META+A');", dispatched=2, unknown=1, error='focus_changed')
+    failure = chord['response']['failure']
+    require(failure['operation'] == 'scene.keypress' and failure['dispatch'] == 'unknown'
+            and 'Only modifiers were posted' in failure['message'], chord)
+    require(event_rows(chord) == [{'kind': 'key', 'type': 12, 'code': 55},
+                                  {'kind': 'chord_focus_transfer', 'archive': True},
+                                  {'kind': 'key', 'type': 12, 'code': 55}], chord)
+    require(not chord['after']['session_modifiers'] and not chord['after']['keyboard_modifiers'], chord)
+    # An output slice of the same native read must keep its exact object ID.
+    buffered = probe.execute("""
+        const first = await app.look({role:'text_field',text:'Native note',limit:1});
+        const next = await app.look({cursor:first.semantics.next});
+        const field = next.elements[0];
+        await app.click(field.id);
+        return [field.name, (await app.readText(field.id)).text];""", dispatched=1)
+    require(buffered['response']['result'] == ['Native note archive', 'neighbor'], buffered)
+    # The fixture itself transfers focus after a confirmed click. The script
+    # uses no field ID and must not send any text to the new receiver.
+    (probe.fixture.root / 'transfer-focus').touch()
+    changed = probe.execute(f"await {locator('text_field', 'Native note')}.click();"
+        "await app.wait(1400); await app.typeText('forbidden');", dispatched=1, error='focus_changed')
+    require(event_rows(changed) == [{'kind': 'focus_transfer', 'archive': True}], changed)
+    require(changed['after']['note_archive'] == 'neighbor' and changed['after']['note'] == 'Pinned', changed)
+
+
+def shared_desktop(probe, observer, binary, decoy):
+    """Two real MCP servers, one target and an independent foreground witness."""
+    from standard_agent_probe import wait_until
+    fixture = probe.fixture
+    owner_client = AppClient(binary, observer.root / 'owner')
+    try:
+        isolated = Probe(fixture, owner_client, probe.report)
+        isolated.entry = probe.entry
+        decoy.build(compiled=fixture.executable)
+        decoy.start(oracle='--addressed-middle-decoy')
+        wait_until(lambda: decoy.state()['active'] and not fixture.state()['active'])
+        witness = decoy.state()
+        metrics = probe.entry['model'] = {}
+        with desktop_watch(observer, 'shared-desktop') as samples:
+            for name, source in [('full', 'await app.look({full:true});'),
+                                 ('controls', 'await app.look({interactive:true});'),
+                                 ('fields', "await app.look({role:'text_field'});")]:
+                result = owner_client.transport.rpc('tools/call', {'name': 'exec', 'arguments': {
+                    'app': str(fixture.bundle), 'source': source}})
+                require(not result.get('isError') and [c['type'] for c in result['content']] == ['text'], result)
+                text = result['content'][0]['text']
+                require('"Native note"' in text and '"Native note archive"' in text, text)
+                metrics[name] = {'source_bytes': len(source.encode()), 'model_bytes': len(text.encode())}
+            require(metrics['fields']['model_bytes'] < metrics['controls']['model_bytes']
+                    < metrics['full']['model_bytes'], metrics)
+            step = isolated.execute("""
+                const note = app.getByRole('text_field',{name:'Native note',exact:true});
+                await note.setValue('');
+                await note.click();
+                await app.typeText('Desk中文');
+                await note.waitFor({value:'Desk中文'});
+                await app.getByRole('button',{name:'Commit native note',exact:true}).click();
+                return 'sent';""", dispatched=4)
+            require({'call': 2, 'operation': 'scene.click', 'confirmed': 'element_focused'}
+                    in step['response']['effects']['acknowledgements'], step)
+            probe.entry['edit_source_bytes'] = len(step['source'].encode())
+            commits = [row for row in event_rows(step) if row['kind'] == 'native_commit']
+            require(commits == [{'kind':'native_commit', 'value':'Desk中文', 'neighbor':'neighbor'}], step)
+            mismatch = isolated.execute(observed('Native note archive',
+                "await app.typeText({target,text:'forbidden'});", 'text_field'), error='focus_changed')
+            require(mismatch['after']['note_archive'] == 'neighbor' and mismatch['after']['note'] == 'Desk中文'
+                    and not any(row['kind'] == 'key' for row in mismatch['events']), mismatch)
+            # Observe the first mutation before attempting a competing write.
+            # No timing-based assumption about when the owner was admitted.
+            owner = owner_client.begin_execute(fixture.bundle,
+                "await app.getByRole('text_field',{name:'Native note',exact:true}).setValue('reserved');"
+                "await app.wait(3500); return true;")
+            wait_until(lambda: fixture.state()['note'] == 'reserved')
+            blocked = probe.execute("await app.getByRole('text_field',{name:'Native note',exact:true})"
+                                    ".setValue('conflicting');", error='native_input_busy')
+            require(blocked['response']['effects']['dispatch']['not_dispatched'] == 1, blocked)
+            finished = owner_client.transport.receive(owner)
+            require(finished['result']['structuredContent'].get('result') is True, finished)
+            require(fixture.state()['note'] == 'reserved', fixture.state())
+            released = probe.execute("await app.getByRole('text_field',{name:'Native note',exact:true})"
+                                     ".setValue('released');", dispatched=1)
+            require(released['after']['note'] == 'released', released)
+            (fixture.root / 'close-on-focus').touch()
+            closed = isolated.execute(f"await {locator('text_field', 'Native note archive')}.click();"
+                "await app.wait(1400); await app.keypress('META+A');", dispatched=1, error='focus_changed')
+            require(event_rows(closed) == [{'kind': 'window_closed'}] and not closed['after']['active'], closed)
+            require({'call': 1, 'operation': 'scene.click', 'confirmed': 'element_focused'}
+                    in closed['response']['effects']['acknowledgements'], closed)
+            failure = closed['response']['failure']
+            require(failure['operation'] == 'scene.keypress' and failure['dispatch'] == 'not_dispatched', closed)
+            time.sleep(.1)
+        rows = read_samples(samples)
+        watch = probe.entry['watch'] = {'samples': len(rows),
+            'max_gap': max(b['uptime'] - a['uptime'] for a, b in zip(rows, rows[1:])),
+            'front_changes': sum(row['front_pid'] != witness['pid'] for row in rows),
+            'cursor_changes': sum(row['cursor'] != rows[0]['cursor'] for row in rows),
+            'decoy_events': decoy.events(witness, decoy.state())}
+        require(watch['max_gap'] <= .2 and not watch['front_changes'] and not watch['cursor_changes']
+                and not watch['decoy_events'], watch)
+    finally:
+        cleanup = probe.entry['owner_client_cleanup'] = owner_client.close()
+        require(cleanup['returncode'] == 0 and not cleanup['forced'] and cleanup['native_workers_reaped'], cleanup)
+
+
 def marker_point(snapshot):
     bounds = snapshot['windows'][0]['bounds']
     dx, dy = snapshot['capture']['reticle']['ink_center']
@@ -692,7 +863,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dtw', type=Path, required=True, help='Candidate DTW executable')
     parser.add_argument('--output', type=Path, required=True, help='Fresh evidence directory')
-    focused_cases = {'semantic_target_cues': '--semantic-cue-oracle', 'addressed_middle': '--addressed-middle-oracle'}
+    focused_cases = {'semantic_target_cues': '--semantic-cue-oracle', 'addressed_middle': '--addressed-middle-oracle',
+                     'shared_desktop': '--semantic-cue-oracle', 'idle_display': '--semantic-cue-oracle',
+                     'targeted_text': '--semantic-cue-oracle'}
     parser.add_argument('--case', action='append', choices=[case.__name__ for case in CASES] + list(focused_cases),
                         help='Run only the named case(s) in a fresh fixture')
     args = parser.parse_args()
@@ -704,13 +877,13 @@ def main():
     output = args.output.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     fixture = Fixture(output / 'fixture')
-    decoy = Fixture(output / 'decoy') if focused == 'addressed_middle' else None
+    decoy = Fixture(output / 'decoy') if focused in ('addressed_middle', 'shared_desktop') else None
     report = {'artifact': artifact_identity(binary), 'binary': str(binary), 'fixture': str(fixture.bundle),
               'cases': [], 'passed': False}
     client = None
     observer = None
     try:
-        if focused:
+        if focused in ('semantic_target_cues', 'addressed_middle', 'shared_desktop'):
             from cursor_overlay_probe import Observer
 
             observer_source = SOURCE.parents[1] / 'cursor-overlay-observer.swift'
@@ -749,6 +922,12 @@ def main():
                 probe.case(focused, lambda: semantic_target_cues(probe, observer, binary))
             elif focused == 'addressed_middle':
                 probe.case(focused, lambda: addressed_middle(probe, observer, trace, decoy))
+            elif focused == 'shared_desktop':
+                probe.case(focused, lambda: shared_desktop(probe, observer, binary, decoy))
+            elif focused == 'idle_display':
+                probe.case(focused, lambda: idle_display(probe))
+            elif focused == 'targeted_text':
+                probe.case(focused, lambda: targeted_text(probe))
             else:
                 for case in CASES:
                     if args.case is None or case.__name__ in args.case:

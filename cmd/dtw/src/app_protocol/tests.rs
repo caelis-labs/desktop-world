@@ -80,6 +80,7 @@ struct Model {
     window_errors: std::collections::VecDeque<Error>,
     window_error_after_action: Option<Error>,
     application_input: bool,
+    confirmed_editor: bool,
     inventory: Option<WindowInventory>,
     instance_inventories: HashMap<(u32, u64), WindowInventory>,
     semantics_after_action: Option<Vec<Element>>,
@@ -140,6 +141,7 @@ impl MockBackend {
                 window_errors: std::collections::VecDeque::new(),
                 window_error_after_action: None,
                 application_input: false,
+                confirmed_editor: false,
                 inventory: None,
                 instance_inventories: HashMap::new(),
                 semantics_after_action: None,
@@ -317,6 +319,9 @@ impl Backend for MockBackend {
             .shutdown_error
             .clone()
             .map_or(Ok(()), Err)
+    }
+    fn has_confirmed_editor(&self) -> bool {
+        self.0.model.lock().unwrap().confirmed_editor
     }
     fn keypress_application(
         &self,
@@ -536,7 +541,9 @@ impl Backend for MockBackend {
     ) -> ActionOutcome {
         self.0.press_targets.lock().unwrap().push(target.clone());
         self.0.pressed_elements.lock().unwrap().push(element);
-        self.act(call)
+        let outcome = self.act(call);
+        self.0.model.lock().unwrap().confirmed_editor = matches!(&outcome.evidence, EffectEvidence::Confirmed(code) if code == "element_focused");
+        outcome
     }
     fn input(
         &self,

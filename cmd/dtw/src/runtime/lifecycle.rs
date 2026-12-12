@@ -165,6 +165,15 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
             if state.busy {
                 return Err(Error::Busy);
             }
+            // A windowless shortcut may activate the app. Losing the window
+            // cannot turn a pinned edit into permission to choose a new receiver.
+            if keys.is_some() && self.backend.has_confirmed_editor() {
+                return Err(Error::NativeFailure {
+                    code: "focus_changed".into(),
+                    message: "The editor's window is gone. Inspect the app before further input"
+                        .into(),
+                });
+            }
             if state.apps.len() != 1 {
                 return Err(Error::NativeFailure {
                     code: "ambiguous_app".into(),

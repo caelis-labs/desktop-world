@@ -446,4 +446,14 @@ do {
           "normal completion allowance does not extend the shutdown budget")
     check(clock == 0.4 && closing.isClosing, "unproven shutdown remains bounded and closes admission")
 }
+
+// A fresh sample for each decision, including a lock between two admissions.
+let activeConsole: [String:Any] = ["kCGSSessionOnConsoleKey": true]
+check(desktopState(activeConsole) == 0, "Unlocked sessions can omit the lock key")
+check(desktopState(["kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": NSNumber(value: 1)]) == 1, "WindowServer lock")
+check(desktopState(["kCGSSessionOnConsoleKey": false, "CGSSessionScreenIsLocked": true]) == 1, "Explicit lock takes precedence")
+check(desktopState(["kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": false]) == 0, "Unlock")
+check(desktopState(["kCGSSessionOnConsoleKey": true, "kCGSSessionLoginDoneKey": false]) == -1, "Login in progress")
+check(desktopState(nil) == -1 && desktopState([:]) == -1 && desktopState(["kCGSSessionOnConsoleKey":false]) == -1, "Not on console")
+check(desktopState(["kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked":"1"]) == -1, "Malformed lock")
 print("Native input contracts passed: \(inputContractAssertions) assertions; dual-stage progress, lifetime, cancellation, mouse and bounded shutdown; no input posted")

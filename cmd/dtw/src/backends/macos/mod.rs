@@ -90,9 +90,44 @@ pub struct NativeBackend {
     stamp: ProviderStamp,
     cleanup_failure: Mutex<Option<Error>>,
     foreground_active: AtomicBool,
+    script_input: Mutex<ScriptInput>,
     permissions: Mutex<Option<Value>>,
     cursor: Arc<CursorSession>,
     cursor_operation: AtomicU64,
+}
+
+#[derive(Default)]
+struct ScriptInput {
+    leases: std::collections::HashMap<(u32, u64), std::fs::File>,
+    // The AX worker retains the actual editor. This bit tracks continuity
+    // across all routes, including pointer actions in a different worker.
+    editor_confirmed: bool,
+}
+
+impl ScriptInput {
+    fn selects_all(keys: &Value) -> bool {
+        let Some([modifier, key]) = keys.as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        modifier.as_str().is_some_and(|s| {
+            ["meta", "cmd", "command", "super", "win"]
+                .iter()
+                .any(|m| s.eq_ignore_ascii_case(m))
+        }) && key.as_str().is_some_and(|s| s.eq_ignore_ascii_case("a"))
+    }
+
+    fn prepare(&mut self, request: &mut Value) {
+        if !self.editor_confirmed {
+            return;
+        }
+        let select_all = request["operation"] == "keypress" && Self::selects_all(&request["keys"]);
+        if select_all || (request["operation"] == "type_text" && request.get("binding").is_none()) {
+            request["_use_confirmed_editor"] = json!(true);
+        }
+        // A pointer action, Tab or another shortcut can deliberately move
+        // focus. Never carry the previous field across such an action.
+        self.editor_confirmed = select_all;
+    }
 }
 
 #[derive(Default)]
@@ -321,6 +356,7 @@ impl NativeBackend {
             worker: Arc::new(worker),
             scene: SceneOwner::default(),
             cleanup_failure: Mutex::new(None),
+            script_input: Mutex::default(),
             foreground_active: AtomicBool::new(false),
             permissions: Mutex::new(None),
             cursor,
@@ -622,6 +658,30 @@ impl NativeBackend {
         // operations, begin_execution_focus receives no key/text/pointer payload.
         let preparation_is_action = operation == "focus";
         let target = request["target"].clone();
+        // Keep another MCP connection from inserting a focus change between
+        // this script's click and typing. Reads do not require a reservation.
+        let app = &target["app"];
+        let key = (
+            app["pid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .ok_or((Error::InvalidObservation, false))?,
+            app["generation"]
+                .as_u64()
+                .ok_or((Error::InvalidObservation, false))?,
+        );
+        {
+            let mut script = self.script_input.lock().unwrap();
+            if let std::collections::hash_map::Entry::Vacant(slot) = script.leases.entry(key) {
+                let lease = worker::scene_lease::reserve_script(key.0, key.1)
+                    .map_err(|message| (Error::NativeFailure {
+                        code: "native_input_busy".into(),
+                        message: format!("Could not reserve this app for input. Inspect the app after the other operation settles. {message}"),
+                    }, false))?;
+                slot.insert(lease);
+            }
+            script.prepare(&mut request);
+        }
         let mut scope = if self.foreground_active.load(Ordering::Acquire) {
             match self.validate_execution_focus(&target, call, false, Some(&operation)) {
                 Ok(scope) => Some(scope),
@@ -724,6 +784,12 @@ impl NativeBackend {
         let mut outcome = confirmation
             .map(|expected| confirmed_action_reply(&reply, expected))
             .unwrap_or_else(|| action_reply(&reply));
+        if outcome.dispatch == DispatchState::Dispatched
+            && outcome.error.is_none()
+            && matches!(&outcome.evidence, EffectEvidence::Confirmed(code) if code == "element_focused")
+        {
+            self.script_input.lock().unwrap().editor_confirmed = true;
+        }
         if outcome.error == Some(Error::InvalidObservation) {
             outcome.error = Some(self.retire(Error::InvalidObservation));
         } else if let Some(cue) = cue_target.and_then(|target| {
@@ -1004,6 +1070,9 @@ impl Backend for NativeBackend {
             Ok(bytes) => bytes,
             Err(error) if error.kind == TransportErrorKind::Stopped => {
                 self.foreground_active.store(false, Ordering::Release);
+                if self.is_reaped() && self.cleanup_error().is_none() {
+                    *self.script_input.lock().unwrap() = ScriptInput::default();
+                }
                 return self
                     .worker
                     .cleanup_error()
@@ -1020,6 +1089,7 @@ impl Backend for NativeBackend {
             return Err(Error::InvalidObservation);
         }
         self.foreground_active.store(false, Ordering::Release);
+        *self.script_input.lock().unwrap() = ScriptInput::default();
         Ok(())
     }
     fn cleanup_error(&self) -> Option<Error> {
@@ -1033,6 +1103,9 @@ impl Backend for NativeBackend {
     fn shutdown(&self) -> Result<(), Error> {
         let scene = self.scene.close();
         let native = self.worker.stop().map_err(transport_error);
+        if scene.is_ok() && native.is_ok() {
+            *self.script_input.lock().unwrap() = ScriptInput::default();
+        }
         self.cursor
             .hide(self.cursor_operation.swap(0, Ordering::AcqRel));
         match (scene, native) {
@@ -1290,6 +1363,29 @@ impl Backend for NativeBackend {
             return ActionOutcome::rejected(Error::InvalidObservation);
         };
         self.action(json!({"operation":"press","target":target_json(target),"binding":token,"element":element.0}),call)
+    }
+    fn supports_type_text_target(&self) -> bool {
+        true
+    }
+    fn has_confirmed_editor(&self) -> bool {
+        self.script_input.lock().unwrap().editor_confirmed
+    }
+    fn type_text_at(
+        &self,
+        target: &WindowTarget,
+        binding: &NativeBinding,
+        element: ElementId,
+        text: &str,
+        call: &CallContext<'_>,
+    ) -> ActionOutcome {
+        let Some(token) = &binding.semantic else {
+            return ActionOutcome::rejected(Error::InvalidObservation);
+        };
+        self.action(
+            json!({"operation":"type_text","target":target_json(target),
+            "binding":token,"element":element.0,"text":text}),
+            call,
+        )
     }
     fn capture(
         &self,
@@ -2142,6 +2238,7 @@ for line in sys.stdin:
                     generation: 1,
                 },
                 cleanup_failure: Mutex::new(None),
+                script_input: Mutex::default(),
                 foreground_active: AtomicBool::new(true),
                 permissions: Mutex::new(None),
                 cursor: Arc::new(CursorSession::default()),
@@ -2214,6 +2311,7 @@ for line in sys.stdin:
             cleanup_failure: Mutex::new(None),
             cursor: Arc::new(CursorSession::default()),
             cursor_operation: AtomicU64::new(0),
+            script_input: Mutex::default(),
             foreground_active: AtomicBool::new(true),
             permissions: Mutex::new(None),
         };
@@ -2245,12 +2343,13 @@ for line in sys.stdin:
             cleanup_failure: Mutex::new(None),
             cursor: Arc::new(CursorSession::default()),
             cursor_operation: AtomicU64::new(0),
+            script_input: Mutex::default(),
             foreground_active: AtomicBool::new(true),
             permissions: Mutex::new(None),
         };
         let poll = || Ok(Duration::from_secs(2));
         let call = CallContext { poll: &poll };
-        let original = backend.action(json!({"operation":"keypress"}), &call);
+        let original = backend.action(json!({"operation":"keypress","target":{"app":{"pid":std::process::id(),"generation":unique_generation()}}}), &call);
         assert_eq!(original.dispatch, DispatchState::Unknown);
         assert_eq!(
             original.error,
@@ -2296,12 +2395,13 @@ for line in sys.stdin:
             cleanup_failure: Mutex::new(None),
             cursor: Arc::new(CursorSession::default()),
             cursor_operation: AtomicU64::new(0),
+            script_input: Mutex::default(),
             foreground_active: AtomicBool::new(false),
             permissions: Mutex::new(None),
         };
         let poll = || Ok(Duration::from_secs(2));
         let call = CallContext { poll: &poll };
-        let outcome = backend.action(json!({"operation":"press"}), &call);
+        let outcome = backend.action(json!({"operation":"press","target":{"app":{"pid":std::process::id(),"generation":unique_generation()}}}), &call);
         assert_eq!(outcome.dispatch, DispatchState::Dispatched);
         assert_eq!(outcome.evidence, EffectEvidence::Unverified);
         assert_eq!(
@@ -2396,13 +2496,14 @@ for line in sys.stdin:
             cleanup_failure: Mutex::new(None),
             cursor: Arc::new(CursorSession::default()),
             cursor_operation: AtomicU64::new(0),
+            script_input: Mutex::default(),
             foreground_active: AtomicBool::new(false),
             permissions: Mutex::new(None),
             stamp: ProviderStamp { id:"cleanup-test".into(),generation:1 },
         };
         let poll = || Ok(Duration::from_secs(2));
         let outcome = backend.action(
-            json!({"operation":"keypress"}),
+            json!({"operation":"keypress","target":{"app":{"pid":std::process::id(),"generation":unique_generation()}}}),
             &CallContext { poll: &poll },
         );
         assert_eq!(
@@ -2540,6 +2641,7 @@ for line in sys.stdin:
             cleanup_failure: Mutex::new(None),
             cursor: Arc::new(CursorSession::default()),
             cursor_operation: AtomicU64::new(0),
+            script_input: Mutex::default(),
             foreground_active: AtomicBool::new(false),
             permissions: Mutex::new(None),
             stamp: ProviderStamp {
@@ -2562,6 +2664,7 @@ for line in sys.stdin:
             cleanup_failure: Mutex::new(None),
             cursor: Arc::new(CursorSession::default()),
             cursor_operation: AtomicU64::new(0),
+            script_input: Mutex::default(),
             foreground_active: AtomicBool::new(false),
             permissions: Mutex::new(None),
             stamp: ProviderStamp {
@@ -3321,7 +3424,7 @@ fn parse_element(value: &Value) -> Result<Element, Error> {
             .iter()
             .map(|action| action.as_str().unwrap().into())
             .collect(),
-        focused: false,
+        focused: value["focused"] == true,
         can_press,
     })
 }

@@ -402,10 +402,17 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                 }
                 Err(error) => Err(error),
             };
-            if let Err(error @ (Error::Closed | Error::Cancelled | Error::WrongProvider)) = &report
-            {
-                fatal = Some(error.clone());
-                break;
+            if let Err(error) = &report {
+                // A session transition invalidates even the members already read.
+                if matches!(
+                    error,
+                    Error::Closed | Error::Cancelled | Error::WrongProvider
+                ) || matches!(error, Error::NativeFailure { code, .. }
+                        if matches!(code.as_str(), "screen_locked" | "desktop_unavailable"))
+                {
+                    fatal = Some(error.clone());
+                    break;
+                }
             }
             inventory.instances.push(InstanceInventory { app, report });
         }
@@ -512,6 +519,10 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
 
     pub fn uses_foreground_capture(&self) -> bool {
         self.backend.uses_foreground_capture()
+    }
+
+    pub fn has_confirmed_editor(&self) -> bool {
+        self.backend.has_confirmed_editor()
     }
 
     pub fn capture_foreground_until(

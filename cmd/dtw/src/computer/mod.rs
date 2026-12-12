@@ -1076,6 +1076,11 @@ pub trait Backend: Send + Sync {
     fn supports_type_text_target(&self) -> bool {
         false
     }
+    /// The last input pinned an editor. Skip settling and refuse windowless
+    /// shortcuts while pinned. The backend must still recheck the receiver.
+    fn has_confirmed_editor(&self) -> bool {
+        false
+    }
     fn type_text_at(
         &self,
         _target: &WindowTarget,

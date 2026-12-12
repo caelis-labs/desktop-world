@@ -48,3 +48,25 @@ host's `registerMcpServer` API and declare the canonical Skill in `package.json`
 Grok Build consumes the existing compatible plugin, while OpenCode uses its
 native MCP/Skill configuration. The [new-host acceptance](agent-install-acceptance-2026-11-17.md)
 records the tested package and platform boundaries.
+
+## Sharing a Mac
+
+Use a separate MCP connection per agent. Keep each dependent sequence of
+edits and readbacks in one `exec`. From the first attempted window or app
+mutation through script cleanup, DTW reserves that process instance against
+competing DTW writers under the same macOS user. A competing write can return
+`native_input_busy` before dispatch. Reads can see intermediate state. Different
+applications still share the physical desktop and any foreground resources.
+This does not coordinate older builds, other automation or human input.
+
+The standard `dtw mcp` launch needs no desktop policy settings. DTW prefers
+native and window-directed input. It can prepare the foreground or use the
+physical pointer when necessary. A script can therefore affect the shared
+desktop. Applications can also raise windows themselves.
+
+On macOS a worker can temporarily prevent idle display sleep during input.
+The request ends at script settlement or worker exit, with a system timeout
+of 120 seconds per worker as a backstop. Idle connections and read-only
+observations do not keep the display awake. No request spans model turns.
+DTW never wakes or unlocks the Mac. On `screen_locked` or `desktop_unavailable`,
+suspend work and refresh the view once the session is active again.

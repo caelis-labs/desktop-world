@@ -20,6 +20,16 @@ Use `look()` for native elements or `capture()` for pixels when choosing unknown
 actions or verifying effects. App context persists across exec calls. Input
 normally gets an automatic readback in the outer `view`.
 
+During navigation the first window may still be untitled. Wait for the
+expected title in one call and check for any extra windows before editing.
+
+```javascript
+await app.wait({title:'Report',window:'stable',timeout_ms:10000});
+```
+
+For discovery use `await app.look({interactive:true,limit:20})`. If the view
+omits a status message, read it with `await app.look({text:'Saved'})`.
+
 Each action is sent once. DTW handles short native readiness checks and routes
 within the authorized app; script completion returns the latest view. UI work
 can settle asynchronously: perform another look when the expected change has
@@ -29,7 +39,7 @@ was incomplete. Check `effects.dispatch` and the readable parts of the view.
 Observe again if the requested effect is still unclear.
 
 `click({target:id})` can focus an editable text control when it advertises `press`.
-On Windows a field with `focused:true` can take keyboard input. To focus a field
+On macOS and Windows `focused:true` is a hint about the current receiver. To focus a field
 without `press`, use a coordinate click from the current capture.
 A proven undelivered semantic rejection can return an image for this fallback.
 Check dispatch before choosing another action.
@@ -64,13 +74,20 @@ await app.look(field);
 Compare the control's `value` in the outer `view` with the requested value.
 Verify a save from the application's confirmation or persisted content.
 
-For a search field, Go to Folder path completion, or a Web form whose Submit
-button reacts to input events, click the proven editable receiver and type:
+For typing events on macOS, click an editor and type in one script. To
+replace the existing selection with a full-field edit, select all first.
 
 ```javascript
-await app.click({target:'w1.e12'}); // Requires advertised press; otherwise capture/click.
-await app.typeText({text:'example'});
+const field = app.getByRole('text_field',{name:'Search',exact:true});
+await field.click();
+await app.keypress('META+A');
+await app.typeText('example');
+await field.waitFor({value:'example'});
 ```
+
+When the click confirms editor focus, DTW checks the same editor during
+select-all and typing. For an already focused field on macOS or Windows
+you can also pass its observed ID to `app.typeText({target,text})`.
 
 Inspect completion/results or the Submit state before continuing. A setter can
 read back the correct value while those application behaviors never ran.
@@ -182,9 +199,9 @@ the foreground/real mouse directly. Windows and X11 use foreground input.
 Foreground, focus and pointer changes stay in place. Verify menu and receiver state
 before further input.
 
-On Windows, after a click opens a form, observe the intended field and pass its
-ID as `target` in `typeText({target,text})`. The script stops on a focus mismatch
-before it can submit to the wrong field.
+On a shared Mac, prefer `setValue` and native actions. Keep a field edit and
+its verification in one script. DTW handles routing automatically.
+After opening a new form, observe its own controls before typing.
 
 DTW checks identity, destination and input cleanup internally. If the user
 switches the selected app/window during a script, further input stops. Inspect
@@ -205,6 +222,9 @@ new action. A new MCP request executes new work.
 | `view.image.error` | The read produced no usable coordinate binding. Resolve the reported capture problem, or use a proven native control from `look()`. |
 | `target_changed`, `selector_ambiguous`, `selector_unproven` | Use a targeted `look()` to find the current control. Inspect role, name, and scope before choosing an ID or locator. |
 | `text_delivery_unconfirmed` | Inspect the intended field by value or screenshot before typing again or submitting. |
+| `focus_changed`, `element_not_editable` | Read the intended field, focus and value. Account for any partial text before deciding how to continue. |
+| `native_input_busy` | Let the other operation settle. Read the app again before deciding whether the change is still needed. |
+| `screen_locked`, `desktop_unavailable` | Stop until the desktop is available. Inspect the current app and outstanding effects before resuming. |
 | `wait_timeout` after New/Open | Continue observing for the destination without repeating the action. |
 | `observation.status` is `partial` or `failed` | Check dispatch evidence. Read again if the returned view cannot verify the requested effect. |
 

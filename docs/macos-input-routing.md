@@ -44,6 +44,16 @@ AX 完整性只覆盖已查询的原生树。`complete` 且 `elements:[]` 不证
 
 语义 `AXPress` 的 reply 预算为剩余请求 deadline 与 2 秒的较小值。原生动作返回 success 证明已派发；receiver、value 等后置条件需单独读回。读回失败可同时保留 `dispatched` 与错误；缺少确定原生回执时仍是 `unknown`。MCP `status:completed` 只表示执行结算，仍须检查 `isError`／`error`、`effects` 和 observation。
 
+## 共享桌面与锁屏
+
+标准 `dtw mcp` 连接自动优先使用可用的后台路线，必要时准备前台或使用真实鼠标。应用仍可能自行置前或改变焦点。若用户正在编辑同一窗口，应等用户完成。
+
+同一 macOS 用户下，每次 `exec` 从首次尝试修改目标实例起，按进程及其启动代次保留写入权，直到脚本收尾。其他新版 DTW 连接可观察该实例，尝试写入时会收到 `native_input_busy`。建议把同一字段的编辑与核验放在一次调用内。同一脚本中，语义点击确认编辑框获得焦点后，紧接的 `typeText(text)` 自动核对原生接收者，允许中间执行全选。切换控件、坐标输入和跨脚本操作不继承这个关联。也可显式使用 `typeText({target,text})` 要求目标已聚焦。发生 `focus_changed` 后先检查已输入的内容。
+
+窗口观察、截图和新输入检查当前控制台会话。明确锁定时返回 `screen_locked`，会话缺失、非当前控制台或登录未完成时返回 `desktop_unavailable`。锁屏标志 `CGSSessionScreenIsLocked` 属于未公开字段，字段缺失时无法保证识别所有锁屏或屏保状态。已派发操作保留原回执，已按下的键鼠仍执行配对释放。恢复后应重新观察。
+
+输入期间由工作进程自动短暂延后空闲息屏。脚本结束或进程退出时释放，单进程请求最长 120 秒。空闲连接、只读观察和模型思考期间不续期。详见[宿主集成](harness-integration.md#sharing-a-mac)和[实测范围](macos-cua-optimization-2026-12-12.md)。
+
 ## 验证范围
 
 `DTW_INPUT_TRACE=1` 提供开发诊断 route / reason，不扩大 Agent schema。验证应分别记录功能读回、目标与接收者证明、用户切走停止、无重放、配对释放，以及实际前台／光标影响。发生真实鼠标移动就不能声称全程后台独立；终点恰好回到原位也不能抹去中间移动。

@@ -62,6 +62,7 @@ final class Fixture: NSObject, NSApplicationDelegate, NSMenuDelegate, WKScriptMe
     var window: NSWindow!
     var secondDocument: NSWindow?
     var documentScheduled = false
+    var focusTransferScheduled = false
     var web: WKWebView!
     var panes: [String: WheelPane] = [:]
     var journal: FileHandle!
@@ -325,8 +326,10 @@ final class Fixture: NSObject, NSApplicationDelegate, NSMenuDelegate, WKScriptMe
         label.frame = CGRect(x: 18, y: 48, width: 185, height: 24)
         window.contentView!.addSubview(label)
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp,
-            .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]) { [weak self] event in
-            self?.record("raw_pointer", ["type": event.type.rawValue])
+            .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp,
+            .keyDown, .keyUp, .flagsChanged]) { [weak self] event in
+            let key = [NSEvent.EventType.keyDown, .keyUp, .flagsChanged].contains(event.type)
+            self?.record(key ? "key" : "raw_pointer", ["type": event.type.rawValue])
             return event
         }
         showWindow()
@@ -393,6 +396,25 @@ final class Fixture: NSObject, NSApplicationDelegate, NSMenuDelegate, WKScriptMe
                FileManager.default.fileExists(atPath: output.appendingPathComponent("detach-gate").path) {
                 self.releaseGate(self.readyButton)
             }
+            if let self, self.cueOracle, !self.focusTransferScheduled,
+               self.noteArchive.currentEditor() != nil,
+               FileManager.default.fileExists(atPath: output.appendingPathComponent("close-on-focus").path) {
+                self.focusTransferScheduled = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self.window.isReleasedWhenClosed = false
+                    self.window.close()
+                    self.record("window_closed")
+                }
+            }
+            if let self, self.cueOracle, !self.focusTransferScheduled,
+               self.note.currentEditor() != nil,
+               FileManager.default.fileExists(atPath: output.appendingPathComponent("transfer-focus").path) {
+                self.focusTransferScheduled = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self.window.makeFirstResponder(self.noteArchive)
+                    self.record("focus_transfer", ["archive": self.noteArchive.currentEditor() != nil])
+                }
+            }
             self?.showScheduledDocument()
             self?.publish()
         }
@@ -444,6 +466,12 @@ final class Fixture: NSObject, NSApplicationDelegate, NSMenuDelegate, WKScriptMe
         }
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
             self?.record("key", ["type": event.type.rawValue, "code": event.keyCode])
+            if let self, self.cueOracle, event.type == .flagsChanged, event.keyCode == 55,
+               event.modifierFlags.contains(.command), self.note.currentEditor() != nil,
+               FileManager.default.fileExists(atPath: output.appendingPathComponent("transfer-on-command").path) {
+                self.window.makeFirstResponder(self.noteArchive)
+                self.record("chord_focus_transfer", ["archive": self.noteArchive.currentEditor() != nil])
+            }
             return event
         }
         if cueOracle {

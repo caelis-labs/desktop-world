@@ -103,7 +103,12 @@ class BrowserExtendedCases:
                 return receipt, response
 
             def window_ready():
-                initial, _ = execute('const v=await app.look(); return {running:v.running,windows:v.windows,coverage:v.coverage};')
+                # A new Chrome profile can briefly expose an untitled window
+                # before navigation and a separate translation popup. Wait on
+                # the owned document title in DTW, without repeating input.
+                read = ("app.wait({title:'Release operations desk',window:'stable',timeout_ms:10000})"
+                        if identifier == 'B01' else "app.look()")
+                initial, _ = execute('const v=await ' + read + '; return {running:v.running,windows:v.windows,coverage:v.coverage};')
                 view = initial.get('result', {})
                 # Exact instance uniqueness is independently established by
                 # chrome.verify(); the public view coverage counts surfaces.
@@ -153,6 +158,8 @@ class BrowserExtendedCases:
             target = self._chrome_pointer(chrome, result, capture_name=name, target_label=label)
             if target is None:
                 raise ChromeImageAnswerTimeout('External image point deadline elapsed for ' + label)
+        # Exercise the ordinary model script. A confirmed semantic click
+        # pins the receiver across select-all without passing its ID again.
         execute('await app.click(' + json.dumps(target) + "); await app.keypress('META+A');"
                 ' await app.typeText(' + json.dumps(value) + ');')
         data, _ = execute(source)

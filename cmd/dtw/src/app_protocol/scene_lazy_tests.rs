@@ -376,6 +376,37 @@ fn explicit_focus_can_start_without_look_and_keeps_the_public_app_scope() {
 }
 
 #[test]
+fn windowless_shortcut_cannot_escape_a_confirmed_editor() {
+    let (server, catalog) = agent();
+    {
+        let mut model = catalog.backend.0.model.lock().unwrap();
+        model.filtered_observation = true;
+        model.application_input = true;
+        model.outcome.evidence = EffectEvidence::Confirmed("element_focused".into());
+        model.semantic_elements = Some(vec![Element {
+            role: "text_field".into(),
+            name: Some("Note".into()),
+            ..super::scene_reading_tests::deep_button()
+        }]);
+    }
+    let gate = catalog.backend.action_gate();
+    let worker = std::thread::spawn(move || {
+        exec(&server, "lost_editor",
+             "await app.getByRole('text_field',{name:'Note'}).click(); await app.keypress('META+A');")
+    });
+    gate.entered();
+    catalog.backend.0.model.lock().unwrap().inventory = Some(test_inventory(vec![]));
+    gate.release();
+    let reply = worker.join().unwrap();
+    assert_code(&reply, "focus_changed");
+    let steps = &reply.data["script"]["steps"];
+    assert_eq!(steps[0]["receipt"]["outcome"]["dispatch"], "dispatched");
+    assert_eq!(steps[1]["receipt"]["outcome"]["dispatch"], "not_dispatched");
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 1);
+    assert!(catalog.backend.0.input_targets.lock().unwrap().is_empty());
+}
+
+#[test]
 fn windowless_shortcut_waits_for_its_new_surface_before_following_text_without_replay() {
     windowless_shortcut_waits_for_surface(false);
 }

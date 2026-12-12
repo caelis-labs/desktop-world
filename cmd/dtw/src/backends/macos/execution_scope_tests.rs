@@ -12,6 +12,7 @@ fn backend(code: &str) -> NativeBackend {
             generation: 1,
         },
         cleanup_failure: Mutex::new(None),
+        script_input: Mutex::default(),
         foreground_active: AtomicBool::new(false),
         permissions: Mutex::new(None),
         cursor: Arc::new(CursorSession::default()),
@@ -53,7 +54,8 @@ for line in sys.stdin:
 "#;
 
 fn input(need_foreground: bool) -> Value {
-    json!({"operation":"keypress", "target":{"app":{"pid":7,"generation":8},"native_id":9},
+    thread_local! { static GENERATION: u64 = unique_generation(); }
+    json!({"operation":"keypress", "target":{"app":{"pid":std::process::id(),"generation":GENERATION.with(|v|*v)},"native_id":9},
         "need_foreground":need_foreground})
 }
 
@@ -413,17 +415,51 @@ for line in sys.stdin:
             json!(postcondition)
         ));
         let poll = || Ok(Duration::from_secs(3));
-        let outcome = backend.action(json!({"operation":"press"}), &CallContext { poll: &poll });
+        let outcome = backend.action(
+            json!({"operation":"press","target":input(false)["target"]}),
+            &CallContext { poll: &poll },
+        );
         if ["element_selected", "element_focused"].contains(&postcondition) {
             assert_eq!(outcome.dispatch, DispatchState::Dispatched);
             assert_eq!(
                 outcome.evidence,
                 EffectEvidence::Confirmed(postcondition.into())
             );
+            assert_eq!(
+                backend.script_input.lock().unwrap().editor_confirmed,
+                postcondition == "element_focused"
+            );
         } else {
             assert_eq!(outcome.dispatch, DispatchState::Unknown);
             assert_eq!(outcome.error, Some(Error::InvalidObservation));
         }
+    }
+}
+
+#[test]
+fn only_contiguous_editor_input_uses_the_confirmed_receiver() {
+    let mut script = ScriptInput::default();
+    for mut request in [
+        json!({"operation":"click"}),
+        json!({"operation":"keypress","keys":["TAB"]}),
+        json!({"operation":"keypress","keys":["META","L"]}),
+        json!({"operation":"type_text","binding":"explicit","element":1}),
+        json!({"operation":"set_value"}),
+    ] {
+        script.editor_confirmed = true;
+        script.prepare(&mut request);
+        assert!(request.get("_use_confirmed_editor").is_none());
+        assert!(!script.editor_confirmed);
+    }
+    for keys in [json!(["META", "A"]), json!(["cmd", "a"])] {
+        script.editor_confirmed = true;
+        let mut chord = json!({"operation":"keypress","keys":keys});
+        script.prepare(&mut chord);
+        assert_eq!(chord["_use_confirmed_editor"], true);
+        let mut text = json!({"operation":"type_text","text":"test"});
+        script.prepare(&mut text);
+        assert_eq!(text["_use_confirmed_editor"], true);
+        assert!(!script.editor_confirmed);
     }
 }
 
@@ -446,7 +482,11 @@ for line in sys.stdin:
             json!(response.to_string())
         ));
         backend.foreground_active.store(true, Ordering::Release);
+        backend.script_input.lock().unwrap().editor_confirmed = true;
         let result = backend.finish_execution();
+        if result.is_ok() {
+            assert!(!backend.script_input.lock().unwrap().editor_confirmed);
+        }
         assert_eq!(
             result,
             if response["ended"] == true {
@@ -460,4 +500,44 @@ for line in sys.stdin:
             result.is_err()
         );
     }
+}
+
+#[test]
+fn concurrent_sessions_cannot_insert_a_mutation_between_script_steps() {
+    let first = backend(CONTROL);
+    let peer = backend(CONTROL);
+    let poll = || Ok(Duration::from_secs(3));
+    let call = CallContext { poll: &poll };
+    assert_eq!(
+        first.action(input(false), &call).dispatch,
+        DispatchState::Dispatched
+    );
+    let blocked = peer.action(input(false), &call);
+    assert_eq!(blocked.dispatch, DispatchState::NotDispatched);
+    assert!(
+        matches!(blocked.error, Some(Error::NativeFailure{code,..}) if code == "native_input_busy")
+    );
+    assert_eq!(
+        peer.read_rpc(json!({"operation":"stats"}), &call).unwrap()["payloads"],
+        0
+    );
+    let mut other = input(false);
+    other["target"]["app"]["generation"] = json!(unique_generation());
+    assert_eq!(
+        peer.action(other, &call).dispatch,
+        DispatchState::Dispatched
+    );
+    peer.finish_execution().unwrap();
+    assert_eq!(
+        first.action(input(false), &call).dispatch,
+        DispatchState::Dispatched
+    );
+    first.finish_execution().unwrap();
+    assert_eq!(
+        peer.action(input(false), &call).dispatch,
+        DispatchState::Dispatched
+    );
+    peer.finish_execution().unwrap();
+    first.shutdown().unwrap();
+    peer.shutdown().unwrap();
 }
