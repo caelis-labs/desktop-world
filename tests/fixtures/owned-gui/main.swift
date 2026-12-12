@@ -397,6 +397,16 @@ final class Fixture: NSObject, NSApplicationDelegate, NSMenuDelegate, WKScriptMe
                 self.releaseGate(self.readyButton)
             }
             if let self, self.cueOracle, !self.focusTransferScheduled,
+               self.noteArchive.currentEditor() != nil,
+               FileManager.default.fileExists(atPath: output.appendingPathComponent("close-on-focus").path) {
+                self.focusTransferScheduled = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self.window.isReleasedWhenClosed = false
+                    self.window.close()
+                    self.record("window_closed")
+                }
+            }
+            if let self, self.cueOracle, !self.focusTransferScheduled,
                self.note.currentEditor() != nil,
                FileManager.default.fileExists(atPath: output.appendingPathComponent("transfer-focus").path) {
                 self.focusTransferScheduled = true
@@ -456,6 +466,12 @@ final class Fixture: NSObject, NSApplicationDelegate, NSMenuDelegate, WKScriptMe
         }
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
             self?.record("key", ["type": event.type.rawValue, "code": event.keyCode])
+            if let self, self.cueOracle, event.type == .flagsChanged, event.keyCode == 55,
+               event.modifierFlags.contains(.command), self.note.currentEditor() != nil,
+               FileManager.default.fileExists(atPath: output.appendingPathComponent("transfer-on-command").path) {
+                self.window.makeFirstResponder(self.noteArchive)
+                self.record("chord_focus_transfer", ["archive": self.noteArchive.currentEditor() != nil])
+            }
             return event
         }
         if cueOracle {

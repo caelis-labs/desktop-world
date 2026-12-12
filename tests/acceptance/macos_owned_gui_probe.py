@@ -142,7 +142,7 @@ class Probe:
         self.entry = None
         self.execution_ids = set()
 
-    def execute(self, source, *, dispatched=0, error=None, observe=None):
+    def execute(self, source, *, dispatched=0, unknown=0, error=None, observe=None):
         step = {'source': source, 'expected_dispatches': dispatched, 'expected_error': error,
                 'before': self.fixture.state()}
         self.entry['steps'].append(step)
@@ -164,7 +164,7 @@ class Probe:
         self.execution_ids.add(identity)
         require(not (data.get('shutdown_error') or data.get('shutdown_errors')), data)
         effects = data.get('effects', {}).get('dispatch', {})
-        require(effects.get('dispatched', 0) == dispatched and effects.get('unknown', 0) == 0, data)
+        require(effects.get('dispatched', 0) == dispatched and effects.get('unknown', 0) == unknown, data)
         require(step['is_error'] == (error is not None), step)
         if error is None:
             require(data.get('status') == 'completed', data)
@@ -577,8 +577,8 @@ def idle_display(probe):
 def targeted_text(probe):
     """An explicit foreground scope must also enforce the retained receiver."""
     step = probe.execute("await app.focus();" + observed('Native note', """
-        await app.setValue({target,value:''});
         await app.click(target);
+        await app.keypress('META+A');
         await app.typeText({target,text:'Pinned'});
         await app.look({role:'text_field'});""", 'text_field'), dispatched=4)
     require(step['after']['note'] == 'Pinned' and step['after']['note_archive'] == 'neighbor', step)
@@ -588,9 +588,28 @@ def targeted_text(probe):
         "await app.typeText({target,text:'forbidden'});", 'text_field'), dispatched=1, error='focus_changed')
     require(mismatch['after']['note_archive'] == 'neighbor' and mismatch['after']['note'] == 'Pinned'
             and not any(row['kind'] == 'key' for row in mismatch['events']), mismatch)
+    # The fixture changes first responder in its Command-down event handler.
+    # The posted prefix counts as unknown, even though A must never be sent.
+    (probe.fixture.root / 'transfer-on-command').touch()
+    chord = probe.execute(f"await app.focus(); await {locator('text_field', 'Native note')}.click();"
+        "await app.keypress('META+A');", dispatched=2, unknown=1, error='focus_changed')
+    failure = chord['response']['failure']
+    require(failure['operation'] == 'scene.keypress' and failure['dispatch'] == 'unknown'
+            and 'Only modifiers were posted' in failure['message'], chord)
+    require(event_rows(chord) == [{'kind': 'key', 'type': 12, 'code': 55},
+                                  {'kind': 'chord_focus_transfer', 'archive': True},
+                                  {'kind': 'key', 'type': 12, 'code': 55}], chord)
+    require(not chord['after']['session_modifiers'] and not chord['after']['keyboard_modifiers'], chord)
+    # An output slice of the same native read must keep its exact object ID.
+    buffered = probe.execute("""
+        const first = await app.look({role:'text_field',text:'Native note',limit:1});
+        const next = await app.look({cursor:first.semantics.next});
+        const field = next.elements[0];
+        await app.click(field.id);
+        return [field.name, (await app.readText(field.id)).text];""", dispatched=1)
+    require(buffered['response']['result'] == ['Native note archive', 'neighbor'], buffered)
     # The fixture itself transfers focus after a confirmed click. The script
     # uses no field ID and must not send any text to the new receiver.
-    probe.execute(f"await {locator('text_field', 'Native note archive')}.click();", dispatched=1)
     (probe.fixture.root / 'transfer-focus').touch()
     changed = probe.execute(f"await {locator('text_field', 'Native note')}.click();"
         "await app.wait(1400); await app.typeText('forbidden');", dispatched=1, error='focus_changed')
@@ -655,6 +674,14 @@ def shared_desktop(probe, observer, binary, decoy):
             released = probe.execute("await app.getByRole('text_field',{name:'Native note',exact:true})"
                                      ".setValue('released');", dispatched=1)
             require(released['after']['note'] == 'released', released)
+            (fixture.root / 'close-on-focus').touch()
+            closed = isolated.execute(f"await {locator('text_field', 'Native note archive')}.click();"
+                "await app.wait(1400); await app.keypress('META+A');", dispatched=1, error='focus_changed')
+            require(event_rows(closed) == [{'kind': 'window_closed'}] and not closed['after']['active'], closed)
+            require({'call': 1, 'operation': 'scene.click', 'confirmed': 'element_focused'}
+                    in closed['response']['effects']['acknowledgements'], closed)
+            failure = closed['response']['failure']
+            require(failure['operation'] == 'scene.keypress' and failure['dispatch'] == 'not_dispatched', closed)
             time.sleep(.1)
         rows = read_samples(samples)
         watch = probe.entry['watch'] = {'samples': len(rows),

@@ -44,6 +44,15 @@ struct SemanticContinuation {
     limit: usize,
     // Unpublished rows and the native frontier belong to one retained observation.
     page: Value,
+    renewal: RenewalCounts,
+}
+
+// Only the original read can establish uniqueness. Preserve that proof
+// across output slices. Newly fetched native rows can only revoke it.
+#[derive(Default)]
+struct RenewalCounts {
+    identities: HashMap<String, usize>,
+    rebinds: HashMap<String, usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -2125,6 +2134,7 @@ impl<B: Backend + 'static> Coordinator<B> {
             "skipped"
         }});
         let mut observation = None;
+        let mut renewal = RenewalCounts::default();
         if let Some(page) = continuation.take() {
             let Some(row) = rows.iter().find(|r| r["window_ref"] == page.window) else {
                 return failed(error(
@@ -2133,6 +2143,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                 ));
             };
             active = Some(row.clone());
+            renewal = page.renewal;
             observation = Some(data(page.page));
         }
         for row in semantic_windows
@@ -2182,7 +2193,12 @@ impl<B: Backend + 'static> Coordinator<B> {
                 let mut rebinds = HashMap::<String, usize>::new();
                 let max_pages = semantic_page_limit(&query);
                 for page_index in 0..max_pages {
-                    if let Some(rows) = page["elements"].as_array() {
+                    if continuing && page_index == 0 {
+                        // The output buffer has already been filtered and counted.
+                        if let Value::Array(buffer) = page["elements"].take() {
+                            candidates = buffer;
+                        }
+                    } else if let Some(rows) = page["elements"].as_array() {
                         for row in rows {
                             if query.is_empty() && !useful_element(row) {
                                 continue;
@@ -2230,7 +2246,18 @@ impl<B: Backend + 'static> Coordinator<B> {
                     state.scene.retained_ids.clear();
                 }
                 let window_ref = row["window_ref"].as_str().unwrap();
-                if continuing {
+                if !continuing {
+                    renewal = RenewalCounts {
+                        identities,
+                        rebinds,
+                    };
+                } else if !identities.is_empty() || !rebinds.is_empty() {
+                    for key in identities.keys() {
+                        renewal.identities.remove(key);
+                    }
+                    for key in rebinds.keys() {
+                        renewal.rebinds.remove(key);
+                    }
                     // A credential duplicated across pages cannot renew an earlier
                     // display ID. The new row can still use its exact native element ref.
                     let mut ambiguous = std::collections::HashSet::new();
@@ -2261,16 +2288,17 @@ impl<B: Backend + 'static> Coordinator<B> {
                         public_element(element, query.get("text").and_then(Value::as_str));
                     let metadata_incomplete =
                         entry.get("role_preview").is_some() || entry["actions_incomplete"] == true;
-                    let renewable = !continuing && !metadata_incomplete;
-                    let retained = element["rebind_identity"]
-                        .as_str()
-                        .filter(|credential| renewable && rebinds.get(*credential) == Some(&1));
+                    let retained = element["rebind_identity"].as_str().filter(|credential| {
+                        !metadata_incomplete && renewal.rebinds.get(*credential) == Some(&1)
+                    });
                     let retained_key = retained.map(|credential| {
                         format!("{}\0{}\0{}", window_ref, credential, element["role"])
                     });
                     let key = element["identity"]
                         .as_str()
-                        .filter(|identity| renewable && identities.get(*identity) == Some(&1))
+                        .filter(|identity| {
+                            !metadata_incomplete && renewal.identities.get(*identity) == Some(&1)
+                        })
                         .map(|identity| {
                             format!("{}\0{}\0{}", window_ref, identity, element["role"])
                         });
@@ -2389,6 +2417,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                         interactive,
                         limit,
                         page,
+                        renewal,
                     });
                 }
                 if continuing {

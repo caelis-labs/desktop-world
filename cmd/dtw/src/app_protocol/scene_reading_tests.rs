@@ -329,7 +329,7 @@ fn queue_deep_target(model: &mut Model, last: ControlledSemanticPage) {
     model.semantic_pages.push_back(last);
 }
 
-fn deep_button() -> Element {
+pub(super) fn deep_button() -> Element {
     let mut target = content(137, "Audit checkpoint 137");
     target.role = "button".into();
     target.can_press = true;
@@ -1523,6 +1523,99 @@ fn an_expired_look_cursor_clears_the_old_view_and_input_handles() {
     let old = exec(&server, "expired_id", "return await app.readText('w1.e1');");
     assert_eq!(old.data["error"]["code"], "target_changed", "{}", old.data);
     assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn buffered_control_can_be_verified_after_press_without_renewing_duplicates() {
+    for duplicate in [false, true] {
+        let (server, catalog) = agent();
+        let first = deep_button();
+        let mut second = Element {
+            role: "button".into(),
+            actions: vec!["press".into()],
+            can_press: true,
+            ..content(138, "Second")
+        };
+        if duplicate {
+            second.identity = first.identity.clone();
+            second.rebind_identity = first.rebind_identity.clone();
+        }
+        let mut changed = second.clone();
+        changed.value = Some("Pressed".into());
+        {
+            let mut model = catalog.backend.0.model.lock().unwrap();
+            model.semantic_elements = Some(vec![first.clone(), second]);
+            model.semantics_after_action = Some(vec![first, changed]);
+        }
+        let reply = exec(
+            &server,
+            "verify_buffered",
+            r#"
+            const first = await app.look({limit:1});
+            const last = await app.look({cursor:first.semantics.next});
+            const target = last.elements[0].id;
+            await app.click(target);
+            return (await app.readText({target})).text;
+        "#,
+        );
+        assert_eq!(
+            *catalog.backend.0.pressed_elements.lock().unwrap(),
+            [ElementId(138)],
+            "{}",
+            reply.data
+        );
+        if duplicate {
+            assert_code(&reply, "target_changed");
+        } else {
+            assert!(!reply.is_error, "{}", reply.data);
+            assert_eq!(reply.data["value"]["result"], "Pressed");
+        }
+    }
+}
+
+#[test]
+fn native_cursor_can_revoke_but_not_grant_renewal_on_a_mixed_output_page() {
+    for (collision, index) in [(false, 0), (true, 0), (false, 1)] {
+        let (server, catalog) = agent();
+        let buffered = content(3, "Buffered");
+        let mut next = content(4, "New");
+        if collision {
+            next.rebind_identity = buffered.rebind_identity.clone();
+        }
+        {
+            let mut model = catalog.backend.0.model.lock().unwrap();
+            model.semantic_pages.extend([
+                controlled_page(
+                    2,
+                    vec![content(1, "One"), content(2, "Two"), buffered.clone()],
+                    true,
+                ),
+                controlled_page(3, vec![next.clone()], false),
+            ]);
+            // After consumption, the requested row appears on its own. A
+            // later unique match must not promote an unproven credential.
+            model.semantic_elements = Some(vec![if index == 0 { buffered } else { next }]);
+        }
+        let reply = exec(
+            &server,
+            "mixed_page",
+            &format!(
+                r#"
+            const first = await app.look({{limit:2}});
+            const last = await app.look({{cursor:first.semantics.next}});
+            const target = last.elements[{index}].id;
+            await app.keypress('ESC');
+            return (await app.readText(target)).text;
+        "#
+            ),
+        );
+        assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 1);
+        if !collision && index == 0 {
+            assert_eq!(reply.data["value"]["result"], "Buffered", "{}", reply.data);
+        } else {
+            assert_code(&reply, "target_changed");
+        }
+    }
 }
 
 #[test]

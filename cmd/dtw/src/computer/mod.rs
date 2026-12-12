@@ -1076,8 +1076,8 @@ pub trait Backend: Send + Sync {
     fn supports_type_text_target(&self) -> bool {
         false
     }
-    /// The last input left a verified editor that this backend will recheck
-    /// before typing. Only a settling hint, never permission to send input.
+    /// The last input pinned an editor. Skip settling and refuse windowless
+    /// shortcuts while pinned. The backend must still recheck the receiver.
     fn has_confirmed_editor(&self) -> bool {
         false
     }

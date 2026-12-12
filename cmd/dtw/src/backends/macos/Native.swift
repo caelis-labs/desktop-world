@@ -6140,7 +6140,7 @@ private final class NativeStore: @unchecked Sendable {
             if executionScoped { foregroundInput?.executionScoped = true }
             let receiver = try textTarget(request, target: target, window: window, context: context)
             observations = observations.filter { $0.value.target != target }
-            func check(focus: Bool = true) throws {
+            func check(focus: Bool = true, context: RequestContext = context) throws {
                 try context.deadline.check()
                 if dtwInputStopping() { throw failure("native_stopping", "Input stopped after releasing admitted keys") }
                 try requireExecutionForeground(request, target, context)
@@ -6149,16 +6149,16 @@ private final class NativeStore: @unchecked Sendable {
                     if visual {
                         try validateVisualInput(target, context)
                     } else if let window {
-                        if let receiver {
-                            try checkTextTarget(receiver, target: target, root: window.element, deadline: context.deadline)
-                        }
                         if associatedSurfaces[WindowSlot(app: target.app, id: target.nativeID)] != nil {
                             _ = try validateSurface(target, context)
                         }
                         guard try focused(target, window.element, context.deadline) else {
                             throw failure("focus_changed", "Exact focused window changed before the next input event. Re-observe the target window before continuing; earlier input may have partial effects, so do not replay the entire text or chord")
                         }
-                        if keyboardSource != nil,
+                        if let receiver {
+                            // Make exact editor identity the last AX read before dispatch.
+                            try checkTextTarget(receiver, target: target, root: window.element, deadline: context.deadline)
+                        } else if keyboardSource != nil,
                            let destination = axElement(try axAttribute(AXUIElementCreateApplication(target.app.pid),
                                                                        kAXFocusedUIElementAttribute, context.deadline)),
                            try !owned(destination, by: window.element, target: target, deadline: context.deadline) {
@@ -6188,8 +6188,7 @@ private final class NativeStore: @unchecked Sendable {
                     }) else { throw failure("native_stopping", "Native input admission is closed") }
                 }
             } else if operation == "keypress", let chord, let input = pendingInput {
-                // The chord is one admitted held-key interval. Its cheap budget
-                // checks do not perform AX work; release only the pressed prefix.
+                // Hold admission through release of exactly the posted prefix.
                 guard let _: Bool = try dtwWithInputAdmission({
                     self.executionFocus?.anchor.admitInput()
                     var pressed: [NativeKeyPair] = []
@@ -6197,7 +6196,23 @@ private final class NativeStore: @unchecked Sendable {
                         for pair in pressed.reversed() { dtwPostKey(pair.up, input: input) }
                     }
                     for pair in chord {
-                        try check(focus: false); changed = true
+                        let code = CGKeyCode(pair.down.getIntegerValueField(.keyboardEventKeycode))
+                        if receiver != nil, dtwModifierFlag(code: code) == nil {
+                            // A modifier can change first responder within this window.
+                            // Bound the live proof while held and leave time for release.
+                            let deadline = context.deadline.limited(to: ProcessInfo.processInfo.systemUptime + 0.1)
+                            do {
+                                try check(context: RequestContext(deadline: deadline))
+                                try deadline.check()
+                                if dtwInputStopping() { throw failure("native_stopping", "Input admission closed") }
+                            } catch let error as NativeFailure where !pressed.isEmpty {
+                                throw failure(error.code, "Only modifiers were posted. The main key was not sent. " + error.message,
+                                              details: error.details)
+                            }
+                        } else {
+                            try check(focus: false)
+                        }
+                        changed = true
                         dtwPostKey(pair.down, input: input); pressed.append(pair)
                         Thread.sleep(forTimeInterval: 0.005)
                     }
