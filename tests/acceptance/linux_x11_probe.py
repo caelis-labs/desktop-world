@@ -374,7 +374,7 @@ def real_session(binary, session, artifacts, tty_parent):
     env = dict(os.environ)
     if not session.removeprefix("c").isdecimal() or env.get("WAYLAND_DISPLAY") or env.get("XDG_SESSION_TYPE") == "wayland":
         raise RuntimeError("a specific native X11 login is required")
-    session_info = command(["loginctl", "show-session", session, "-p", "Display", "-p", "Type",
+    session_info = command(["loginctl", "show-session", session, "-p", "Display", "-p", "Seat", "-p", "Type",
                             "-p", "Active", "-p", "LockedHint", "-p", "Remote", "-p", "User", "-p", "Class"])
     required = {f"User={os.geteuid()}", "Class=user", "Remote=no", "Type=x11", "Active=yes", "LockedHint=no", f"Display={env.get('DISPLAY')}"}
     if session_info["status"] != 0 or not required.issubset(session_info["stdout"].splitlines()):
@@ -382,6 +382,15 @@ def real_session(binary, session, artifacts, tty_parent):
     emit("real_session", **session_info)
     server_env = None
     if tty_parent:
+        # Avoid testing against a different desktop from the one hosting
+        # the fixture. These checks do not supply any hints to the server.
+        seat = dict(line.split("=", 1) for line in session_info["stdout"].splitlines()).get("Seat")
+        primary = command(["loginctl", "show-user", str(os.geteuid()), "-p", "Display", "--value"])
+        if not seat or primary["status"] or primary["stdout"].strip() != session:
+            raise RuntimeError("fixture is not on the default desktop")
+        active = command(["loginctl", "show-seat", seat, "-p", "ActiveSession", "--value"])
+        if active["status"] or active["stdout"].strip() != session:
+            raise RuntimeError("fixture session is not active on its seat")
         # The fixture stays on its verified desktop. Launch the actual stdio
         # server from a terminal with only the Host's clean TTY environment.
         server_env = {k: env[k] for k in ("PATH", "HOME", "USER", "LANG") if k in env}

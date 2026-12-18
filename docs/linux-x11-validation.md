@@ -35,18 +35,24 @@ when launched by a background worker. Keep that desktop unlocked and idle
 during input. Pointer, keyboard and focus are shared with its user.
 Discovery does not approve applications or expand an app's scope.
 
-DTW keeps an inherited local X11 display. With no display, it checks
-logind for one active, unlocked, local native X11 user session with the
-same UID and a seat. It uses the existing X11 authority only when the
-user manager's login ID, session type and display agree. A TTY login ID
-does not identify a desktop. Catalog and app workers stay on the same login.
+With an inherited native X11 display, DTW verifies that exact local
+display independently of the user's default. Without a display, DTW
+follows logind's `User.Display` for its own UID. This is a session ID
+and object path. DTW gets the X11 address separately from the session's
+`Display` property. It checks that the session is local, active, unlocked,
+belongs to the user and matches its own seat's `ActiveSession`.
+
+Even with multiple desktops, only a verified default is used for a clean
+launch. The user manager's login ID, native type and display must agree
+before DTW uses the existing X11 authority. A TTY login ID does not identify
+a desktop. Catalog and app workers stay on the same login.
 
 ### Diagnosing a failed launch
 
 - For `display_unavailable`, sign in or unlock X11 on the DTW machine.
-  If several desktops qualify, start the owning process from the intended
-  graphical terminal. Forwarded displays are refused. Reconnect without X
-  forwarding. A clean, non-graphical caller cannot choose between desktops.
+  A missing, locked, stale or unauthorized default stops discovery. DTW
+  never tries a secondary login. Start from a native graphical terminal
+  to use its display directly. Reconnect SSH without X forwarding.
 - Check local system and user bus access, the manager's matching desktop
   metadata and the private, user-owned authority file. A matching X11
   record must be accepted by the local server. Never guess a display,
@@ -55,8 +61,10 @@ does not identify a desktop. Catalog and app workers stay on the same login.
 - Restart the owning Host or MCP and start a new Session after an initial
   discovery failure, login change or authorization replacement. Reconnecting
   to an existing Host can reuse its old process. DTW pins login start,
-  display and authority file and rechecks them at native request, input
-  and capture boundaries. Lock detection relies on logind's `LockedHint`.
+  display and authority file. At native request, input and capture
+  boundaries it rechecks these, seat activity and the default reference
+  for automatically attached workers. Lock detection relies on logind's
+  `LockedHint`.
   X11 cannot make a lock transition atomic with input. Inspect the outcome
   of interrupted actions before trying again.
 - For `wayland_unsupported`, use native X11. Both session metadata and
@@ -110,8 +118,8 @@ variables. The test harness alone checks the ID to protect the fixture.
 Use a fresh artifacts directory for each run. This exercises the
 TTY handoff on the physical desktop without creating an SSH login.
 
-For a physical display, run the
-probe in the same PID namespace as the X server. A mismatched namespace fails
+For a physical display, run the probe in the same PID namespace as the
+X server. A mismatched namespace fails
 XRes identity proof even when `xdpyinfo` can read the display.
 
 Both runs check the authorized window title and screenshot geometry, reject

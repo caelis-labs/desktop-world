@@ -19,6 +19,7 @@ const LOGIN: &str = "org.freedesktop.login1";
 const SESSION: &str = "org.freedesktop.login1.Session";
 const SYSTEM: &str = "unix:path=/run/dbus/system_bus_socket";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
+type SessionRef = (String, OwnedObjectPath);
 type SessionRow = (String, u32, String, String, OwnedObjectPath);
 type Properties = HashMap<String, OwnedValue>;
 
@@ -40,13 +41,15 @@ fn wayland() -> Error {
     }
 }
 fn invalid() -> Error {
-    unavailable("Cannot verify an active, unlocked local X11 desktop for this user. Sign in or unlock it on the DTW machine, check system bus access and restart the MCP server")
+    unavailable(
+        "No verified local X11 desktop. Sign in or unlock the default desktop and restart MCP",
+    )
 }
 fn mismatch() -> Error {
-    unavailable("The display or user manager does not match the local X11 login. Start from the intended desktop or a clean shell without display forwarding, then restart the MCP server")
+    unavailable("X11 login mismatch. Restart MCP on the desktop or without display forwarding")
 }
 fn authorization() -> Error {
-    unavailable("X11 authorization missing, stale or rejected. Check the selected login's private XAUTHORITY file and local X server, then restart the host/MCP from that desktop")
+    unavailable("X11 authorization unavailable or changed. Check the desktop login and restart MCP")
 }
 
 fn check_type(kind: &str, wayland_display: &str) -> Result<(), Error> {
@@ -102,10 +105,31 @@ fn bus(address: &str) -> Result<Connection, Error> {
         .map_err(|_| invalid())
 }
 
+fn session_ref(
+    system: &Connection,
+    path: &OwnedObjectPath,
+    interface: &str,
+    key: &str,
+) -> Result<SessionRef, Error> {
+    Proxy::new(system, LOGIN, path, "org.freedesktop.DBus.Properties")
+        .and_then(|p| p.call::<_, _, OwnedValue>("Get", &(interface, key)))
+        .and_then(|v| Ok(v.try_into()?))
+        .map_err(|_| invalid())
+}
+
+// User.Display is a login reference (ID and object path), never an X display.
+// Follow this one reference directly. An unavailable primary never promotes a
+// secondary login, even if it is active and has a working cookie.
+fn primary(system: &Connection, uid: u32) -> Result<SessionRef, Error> {
+    let user: OwnedObjectPath = Proxy::new(system, LOGIN, "/org/freedesktop/login1", MANAGER)
+        .and_then(|p| p.call("GetUser", &(uid,)))
+        .map_err(|_| invalid())?;
+    session_ref(system, &user, "org.freedesktop.login1.User", "Display")
+}
+
 struct Login {
     system: Connection,
-    path: OwnedObjectPath,
-    id: String,
+    session: SessionRef,
 }
 
 impl Login {
@@ -114,7 +138,32 @@ impl Login {
         let path = Proxy::new(&system, LOGIN, "/org/freedesktop/login1", MANAGER)
             .and_then(|p| p.call("GetSession", &(id.as_str(),)))
             .map_err(|_| invalid())?;
-        Ok(Self { system, path, id })
+        Ok(Self {
+            system,
+            session: (id, path),
+        })
+    }
+
+    fn verified(&self, snapshot: Properties, default: bool) -> Result<Desktop, Error> {
+        let desktop = inspect(snapshot, &self.session.0, unsafe { libc::geteuid() })?;
+        let active = session_ref(
+            &self.system,
+            &desktop.seat,
+            "org.freedesktop.login1.Seat",
+            "ActiveSession",
+        )?;
+        let current = default
+            .then(|| {
+                session_ref(
+                    &self.system,
+                    &desktop.user,
+                    "org.freedesktop.login1.User",
+                    "Display",
+                )
+            })
+            .transpose()?;
+        confirm(&self.session, &active, current.as_ref())?;
+        Ok(desktop)
     }
 
     fn read(&self) -> Result<Properties, Error> {
@@ -123,7 +172,7 @@ impl Login {
         Proxy::new(
             &self.system,
             LOGIN,
-            &self.path,
+            &self.session.1,
             "org.freedesktop.DBus.Properties",
         )
         .and_then(|p| p.call("GetAll", &(SESSION,)))
@@ -136,98 +185,102 @@ struct Desktop {
     id: String,
     display: String,
     start: u64,
+    seat: OwnedObjectPath,
+    user: OwnedObjectPath,
 }
 
-// Distinguish known ineligible sessions from incomplete observations. Never
-// turn a failed query into evidence that the remaining login is unique.
-fn inspect(mut p: Properties, id: &str, uid: u32) -> Result<Option<Desktop>, Error> {
+fn confirm(
+    login: &SessionRef,
+    active: &SessionRef,
+    primary: Option<&SessionRef>,
+) -> Result<(), Error> {
+    if login.0.is_empty()
+        || login.1.as_str() == "/"
+        || login != active
+        || primary.is_some_and(|p| p != login)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn inspect(mut p: Properties, id: &str, uid: u32) -> Result<Desktop, Error> {
     let mut take = |key: &str| p.remove(key).ok_or_else(invalid);
-    let (owner, _): (u32, OwnedObjectPath) = take("User")?.try_into().map_err(|_| invalid())?;
-    let (seat, _): (String, OwnedObjectPath) = take("Seat")?.try_into().map_err(|_| invalid())?;
+    let (owner, user): (u32, OwnedObjectPath) = take("User")?.try_into().map_err(|_| invalid())?;
+    let (seat, seat_path): (String, OwnedObjectPath) =
+        take("Seat")?.try_into().map_err(|_| invalid())?;
     if owner != uid || String::try_from(take("Id")?).as_deref() != Ok(id) {
         return Err(invalid());
     }
     if seat.is_empty()
+        || seat_path.as_str() == "/"
+        || user.as_str() == "/"
         || String::try_from(take("Class")?).map_err(|_| invalid())? != "user"
         || String::try_from(take("State")?).map_err(|_| invalid())? != "active"
         || bool::try_from(take("Remote")?).map_err(|_| invalid())?
         || !bool::try_from(take("Active")?).map_err(|_| invalid())?
         || bool::try_from(take("LockedHint")?).map_err(|_| invalid())?
     {
-        return Ok(None);
+        return Err(invalid());
     }
     let kind = String::try_from(take("Type")?).map_err(|_| invalid())?;
     check_type(&kind, "")?;
-    if kind != "x11" {
-        return Ok(None);
-    }
     let display = String::try_from(take("Display")?).map_err(|_| invalid())?;
     let start = u64::try_from(take("TimestampMonotonic")?).map_err(|_| invalid())?;
-    number(&display)?;
-    if start == 0 {
+    if kind != "x11" || start == 0 {
         return Err(invalid());
     }
-    Ok(Some(Desktop {
+    number(&display)?;
+    Ok(Desktop {
         id: id.into(),
         display,
         start,
-    }))
-}
-
-fn select(
-    candidates: Vec<Desktop>,
-    display: Option<&str>,
-    id: Option<&str>,
-) -> Result<Option<Desktop>, Error> {
-    let mut matches = candidates
-        .into_iter()
-        .filter(|d| display.is_none_or(|v| v == d.display) && id.is_none_or(|v| v == d.id));
-    let first = matches.next();
-    if matches.next().is_some() {
-        return Err(unavailable("Several local X11 desktops are active. Start the host or MCP in the intended graphical terminal to choose one"));
-    }
-    if first.is_none() && id.is_some() {
-        return Err(mismatch());
-    }
-    Ok(first)
+        user,
+        seat: seat_path,
+    })
 }
 
 fn discover(uid: u32, display: Option<&str>, id: Option<&str>) -> Result<Option<Desktop>, Error> {
     let system = bus(SYSTEM)?;
+    let Some(display) = display else {
+        let session = primary(&system, uid)?;
+        if session.0.is_empty() || session.1.as_str() == "/" || id.is_some_and(|v| v != session.0) {
+            return Err(invalid());
+        }
+        let login = Login { system, session };
+        return login.verified(login.read()?, true).map(Some);
+    };
+    // An inherited native display is independent of the user manager's
+    // default. Only look up the exact local display. Never switch it.
     let rows: Vec<SessionRow> = Proxy::new(&system, LOGIN, "/org/freedesktop/login1", MANAGER)
         .and_then(|p| p.call("ListSessions", &()))
         .map_err(|_| invalid())?;
-    let mut candidates = Vec::new();
-    let mut wayland_seen = false;
+    let mut found = None;
     for (login_id, owner, _, seat, path) in rows {
-        if owner != uid || seat.is_empty() {
+        if owner != uid || seat.is_empty() || id.is_some_and(|v| v != login_id) {
             continue;
         }
         let login = Login {
             system: system.clone(),
-            path,
-            id: login_id,
+            session: (login_id, path),
         };
         let snapshot = login.read()?;
-        let claimed = display.is_some_and(|want| {
-            snapshot
-                .get("Display")
-                .and_then(|v| <&str>::try_from(v).ok())
-                == Some(want)
-        });
-        match inspect(snapshot, &login.id, uid) {
-            Ok(None) if claimed => return Err(invalid()),
-            Ok(Some(d)) => candidates.push(d),
-            Ok(None) => (),
-            Err(e) if e == wayland() => wayland_seen = true,
-            Err(e) => return Err(e),
+        let value = snapshot
+            .get("Display")
+            .and_then(|v| <&str>::try_from(v).ok())
+            .ok_or_else(invalid)?;
+        if value != display {
+            continue;
         }
+        if found.is_some() {
+            return Err(mismatch());
+        }
+        found = Some(login.verified(snapshot, false)?);
     }
-    let selected = select(candidates, display, id)?;
-    if selected.is_none() && wayland_seen {
-        return Err(wayland());
+    if found.is_none() && id.is_some() {
+        return Err(mismatch());
     }
-    Ok(selected)
+    Ok(found)
 }
 
 fn manager_auth(vars: &[String], id: &str, display: &str) -> Result<String, Error> {
@@ -316,6 +369,7 @@ fn resolve() -> Result<Launch, Error> {
     let runtime = format!("/run/user/{uid}");
     let address = format!("unix:path={runtime}/bus");
     let supplied = env::var_os("XAUTHORITY").filter(|v| !v.is_empty());
+    let default = local.is_none();
     let auth = match (local, supplied) {
         (Some(_), Some(path)) => path.into_string().map_err(|_| authorization())?,
         (_, inherited) => {
@@ -336,7 +390,7 @@ fn resolve() -> Result<Launch, Error> {
             ("XDG_SESSION_TYPE", "x11".into()),
             ("XDG_SESSION_ID", desktop.id),
         ],
-        stamp: format!("{}:{stamp}", desktop.start),
+        stamp: format!("{default}:{}:{stamp}", desktop.start),
     })
 }
 
@@ -364,6 +418,7 @@ pub(super) struct Binding {
     display: String,
     auth: String,
     stamp: String,
+    default: bool,
 }
 
 impl Binding {
@@ -372,7 +427,9 @@ impl Binding {
         if stamp.is_empty() {
             return Ok(None);
         }
+        let (mode, stamp) = stamp.split_once(':').ok_or_else(invalid)?;
         let bound = Self {
+            default: mode.parse().map_err(|_| invalid())?,
             login: Login::open(env::var("XDG_SESSION_ID").map_err(|_| invalid())?)?,
             display: env::var("DISPLAY").map_err(|_| mismatch())?,
             auth: env::var("XAUTHORITY").map_err(|_| authorization())?,
@@ -383,10 +440,8 @@ impl Binding {
     }
 
     pub(super) fn check(&self) -> Result<(), Error> {
-        let Desktop { display, start, .. } = inspect(self.login.read()?, &self.login.id, unsafe {
-            libc::geteuid()
-        })?
-        .ok_or_else(invalid)?;
+        let Desktop { display, start, .. } =
+            self.login.verified(self.login.read()?, self.default)?;
         if display != self.display {
             return Err(mismatch());
         }
@@ -515,7 +570,13 @@ mod tests {
     fn only_an_active_local_user_login_is_eligible() {
         assert_eq!(
             inspect(snapshot(), "17", 123),
-            Ok(Some(desktop("17", ":11")))
+            Ok(Desktop {
+                id: "17".into(),
+                display: ":11".into(),
+                start: 500,
+                seat: object("/fixture"),
+                user: object("/fixture")
+            })
         );
         assert!(inspect(HashMap::new(), "17", 123).is_err());
         assert!(inspect(snapshot(), "18", 123).is_err());
@@ -536,41 +597,53 @@ mod tests {
         ] {
             let mut p = snapshot();
             p.insert(key.into(), value);
-            assert!(!matches!(inspect(p, "17", 123), Ok(Some(_))), "{key}");
+            assert!(inspect(p, "17", 123).is_err(), "{key}");
         }
         for key in snapshot().keys() {
             let mut p = snapshot();
             p.remove(key);
-            assert!(!matches!(inspect(p, "17", 123), Ok(Some(_))), "{key}");
+            assert!(inspect(p, "17", 123).is_err(), "{key}");
         }
     }
 
-    fn desktop(id: &str, display: &str) -> Desktop {
-        Desktop {
-            id: id.into(),
-            display: display.into(),
-            start: 500,
-        }
+    fn object(path: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(path.to_string()).unwrap()
     }
 
     #[test]
-    fn clean_and_tty_callers_need_one_unambiguous_desktop() {
-        assert_eq!(select(vec![], None, None), Ok(None));
-        let only = || vec![desktop("17", ":11")];
-        assert_eq!(select(only(), None, None), Ok(Some(desktop("17", ":11"))));
-        let both = || vec![desktop("18", ":12"), desktop("17", ":11")];
-        assert!(select(both(), None, None).is_err());
-        assert_eq!(
-            select(both(), Some(":11"), None),
-            Ok(Some(desktop("17", ":11")))
-        );
-        assert_eq!(
-            select(both(), None, Some("18")),
-            Ok(Some(desktop("18", ":12")))
-        );
-        assert!(select(both(), Some(":12"), Some("17")).is_err());
-        assert!(select(only(), None, Some("18")).is_err());
-        assert_eq!(select(only(), Some(":12"), None), Ok(None));
+    fn primary_resolves_multiple_seats_without_switching() {
+        let a = ("17".into(), object("/login/a"));
+        let b = ("23".into(), object("/login/b"));
+        // Both users of the shared account have an active seat, only b
+        // is the user's default. An inherited X11 display may still be a.
+        assert_eq!(confirm(&b, &b, Some(&b)), Ok(()));
+        assert!(confirm(&a, &a, Some(&b)).is_err());
+        assert_eq!(confirm(&a, &a, None), Ok(()));
+        assert!(confirm(&a, &b, None).is_err());
+        assert!(confirm(&b, &a, Some(&b)).is_err());
+        assert!(confirm(&b, &b, Some(&a)).is_err());
+        let stale = ("23".into(), object("/login/stale"));
+        assert!(confirm(&b, &stale, Some(&b)).is_err());
+        assert!(confirm(&b, &b, Some(&stale)).is_err());
+        let missing = (String::new(), object("/"));
+        assert!(confirm(&missing, &missing, Some(&missing)).is_err());
+        assert!(confirm(&b, &b, Some(&missing)).is_err());
+    }
+
+    #[test]
+    fn primary_id_is_not_a_display_number_or_an_authorization() {
+        let d = inspect(snapshot(), "17", 123).unwrap();
+        assert_eq!(d.display, ":11");
+        let mut p = snapshot();
+        p.insert("LockedHint".into(), true.into());
+        assert!(inspect(p, "17", 123).is_err());
+        let other = vec![
+            "XDG_SESSION_TYPE=x11".into(),
+            "XDG_SESSION_ID=23".into(),
+            "DISPLAY=:11".into(),
+            "XAUTHORITY=/fixture/private".into(),
+        ];
+        assert!(manager_auth(&other, &d.id, &d.display).is_err());
     }
 
     #[test]
