@@ -142,18 +142,9 @@ fn process_stamp(pid: u32) -> Result<AppInstance, Error> {
     })
 }
 impl Store {
-    pub fn new() -> Result<Self, Error> {
-        let session = session::Binding::from_env()?;
+    pub fn new(stamp: &str) -> Result<Self, Error> {
+        let session = session::Binding::from_env(stamp)?;
         let (conn, screen) = session::connect(session.as_ref())?;
-        if conn
-            .query_extension(b"XWAYLAND")
-            .map_err(failed)?
-            .reply()
-            .map_err(failed)?
-            .present
-        {
-            return Err(session::wayland());
-        }
         let root = conn.setup().roots[screen].root;
         let version = conn
             .res_query_version(1, 2)

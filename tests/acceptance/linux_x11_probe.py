@@ -332,7 +332,7 @@ def isolated(binary, artifacts):
         # Private configuration, runtime directory and D-Bus prevent the WM from
         # sharing the user's desktop session.
         env = dict(os.environ)
-        for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER", "XAUTHORITY", "DTW_X11_SESSION"):
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER", "XAUTHORITY", "XDG_SESSION_ID"):
             env.pop(key, None)
         env.update(XDG_SESSION_TYPE="x11", XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"), XDG_DATA_HOME=str(root / "data"), XDG_RUNTIME_DIR=str(root / "runtime"), QT_QPA_PLATFORM="xcb", KWIN_COMPOSE="N")
         (root / "runtime").mkdir(mode=0o700)
@@ -372,7 +372,6 @@ def isolated(binary, artifacts):
 
 def real_session(binary, session, artifacts, tty_parent):
     env = dict(os.environ)
-    env.pop("DTW_X11_SESSION", None)
     if not session.removeprefix("c").isdecimal() or env.get("WAYLAND_DISPLAY") or env.get("XDG_SESSION_TYPE") == "wayland":
         raise RuntimeError("a specific native X11 login is required")
     session_info = command(["loginctl", "show-session", session, "-p", "Display", "-p", "Type",
@@ -386,7 +385,7 @@ def real_session(binary, session, artifacts, tty_parent):
         # The fixture stays on its verified desktop. Launch the actual stdio
         # server from a terminal with only the Host's clean TTY environment.
         server_env = {k: env[k] for k in ("PATH", "HOME", "USER", "LANG") if k in env}
-        server_env.update(XDG_SESSION_TYPE="tty", DTW_X11_SESSION=session)
+        server_env["XDG_SESSION_TYPE"] = "tty"
         emit("tty_launch", terminal=os.ttyname(0), keys=sorted(server_env), session=session)
     children = Children()
     with tempfile.TemporaryDirectory(prefix="dtw-real-x11-") as temp:
@@ -408,7 +407,7 @@ def main():
     display = parser.add_mutually_exclusive_group(required=True)
     display.add_argument("--real-session", metavar="ID", help="run against this unlocked logind X11 session")
     display.add_argument("--isolated", action="store_true", help="start a private Xvfb and EWMH window manager")
-    parser.add_argument("--tty-parent", action="store_true", help="launch MCP with a clean tty environment and the explicit real session ID")
+    parser.add_argument("--tty-parent", action="store_true", help="launch MCP with a clean tty environment without desktop or login variables")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--artifacts", type=Path, required=True, help="new private evidence directory")
     parser.add_argument("--sha256", required=True, help="expected frozen executable SHA-256")

@@ -63,7 +63,12 @@ impl<P: Platform> NativeBackend<P> {
         let args = P::worker_args()?;
         let refs: Vec<_> = args.iter().map(String::as_str).collect();
         #[cfg(target_os = "linux")]
-        let child = super::worker_image::spawn(&refs, super::linux::session::worker_env()?);
+        let child = {
+            let launch = super::linux::session::launch()?;
+            let mut refs = refs;
+            refs.push(&launch.stamp);
+            super::worker_image::spawn(&refs, &launch.env)
+        };
         #[cfg(target_os = "windows")]
         let child = super::spawn_current_worker(&refs);
         Ok(Self {

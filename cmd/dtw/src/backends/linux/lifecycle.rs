@@ -308,8 +308,6 @@ impl Store {
             // Spawn exactly once. The desktop application's lifetime is independent
             // of the metadata worker. Drain no pipes and reap its child on exit.
             let child = Command::new(&entry.executable)
-                .env_remove("DTW_X11_SESSION")
-                .env_remove("DTW_X11_SESSION_START")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

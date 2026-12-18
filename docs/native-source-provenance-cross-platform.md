@@ -289,8 +289,9 @@ The comparison uses the upstream named in DTW's NOTICE. The supplied
 - `xauth.rs::ensure_xauthority_discovered` and
   `session_bus.rs::ensure_session_bus_discovered` cover missing SSH launch
   state. DTW avoids scanning X server arguments or process environments.
-  It requires an operator-selected logind ID and matching same-user manager
-  metadata, passes a small environment to each native worker, and uses the
+  It matches the inherited local display or resolves a unique active X11
+  login through logind and same-user manager metadata. DTW passes only
+  the needed desktop fields to its own native workers and uses the
   existing authority file via x11rb-protocol. No global environment mutation
   or XWayland fallback is involved.
 - `x11/mod.rs::get_window_pid`, `input/foreground.rs::confirmed`,

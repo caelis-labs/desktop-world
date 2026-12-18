@@ -283,31 +283,25 @@ fn removed_grant_entry_is_rejected() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn tty_catalog_needs_explicit_selection_and_preserves_wayland_errors() {
-    for (selector, wayland, code) in [
-        (None, "", "display_unavailable"),
-        (Some("auto"), "", "display_unavailable"),
-        (Some("1,2"), "", "display_unavailable"),
-        (Some("17"), "wayland-0", "wayland_unsupported"),
+fn linux_catalog_refuses_forwarded_displays_and_wayland_before_discovery() {
+    for (kind, display, wayland, code) in [
+        ("tty", "localhost:10.0", "", "display_unavailable"),
+        ("tty", ":99", "", "display_unavailable"),
+        ("", "remote:17", "", "display_unavailable"),
+        ("wayland", "", "", "wayland_unsupported"),
+        ("x11", ":99", "wayland-0", "wayland_unsupported"),
     ] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_dtw"));
-        command
+        let output = Command::new(env!("CARGO_BIN_EXE_dtw"))
             .env_clear()
-            .env("XDG_SESSION_TYPE", "tty")
-            .env("WAYLAND_DISPLAY", wayland);
-        if let Some(id) = selector {
-            command.env("DTW_X11_SESSION", id);
-        }
-        let output = command.args(["app", "catalog"]).output().unwrap();
+            .env("XDG_SESSION_TYPE", kind)
+            .env("DISPLAY", display)
+            .env("WAYLAND_DISPLAY", wayland)
+            .args(["app", "catalog"])
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         let reply: Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(reply["error"]["code"], code);
-        if code == "display_unavailable" {
-            assert!(reply["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("DTW_X11_SESSION"));
-        }
     }
 }

@@ -28,74 +28,40 @@ fixture readbacks and PNGs in Actions.
 
 ## Launch from a graphical terminal or a TTY
 
-For normal use, start the host or `dtw mcp` in the native X11 desktop.
-This uses the inherited X11 environment. A missing `DISPLAY` or a TTY
-launch never triggers automatic selection, even with only one desktop.
-The host may omit desktop variables when starting a clean MCP subprocess.
+Run `caelis` as usual. For standalone use run `dtw app catalog` or
+start `dtw mcp` over stdio. Catalog output may contain private app names.
+These paths use the desktop of the machine **running DTW**, including
+when launched by a background worker. Keep that desktop unlocked and idle
+during input. Pointer, keyboard and focus are shared with its user.
+Discovery does not approve applications or expand an app's scope.
 
-On a systemd host, an operator who wants to allow Computer Use on a specific
-desktop from a TTY or SSH terminal can select **one logind session ID**.
-This shares the real foreground, pointer and keyboard with that user.
-Keep the desktop unlocked and idle during input. Application approvals still
-apply. Never take the selector from model output, a project or tool arguments.
-
-```sh
-id -u
-loginctl list-sessions
-# Set id to the chosen graphical login ID from that list, e.g. 17.
-id=17
-loginctl show-session "$id" -p User -p Seat -p Type -p Class -p Active \
-    -p State -p Remote -p LockedHint -p Display
-```
-
-Check for your UID, a local seat, `Type=x11`, `Class=user`, `Active=yes`,
-`State=active`, `Remote=no`, `LockedHint=no` and a local display. If there
-is no such session, sign in graphically first. A TTY session ID or display
-number will not select the desktop. With multiple logins, choose the intended
-one explicitly. Only a login matching the user manager can be attached.
-
-```sh
-# Use the session-aware binary. Catalog output can include private app names.
-DTW_X11_SESSION="$id" /absolute/path/to/dtw app catalog
-# For a stdio client set the same variable on its server command.
-DTW_X11_SESSION="$id" /absolute/path/to/dtw mcp
-```
-
-The selector is a process launch option. All app workers and the catalog on
-that connection share the selection. Stop the old MCP server and start a
-new one after a login change, an initial attachment failure or an authority
-change. If the host owns that process, restart the host with the new
-environment and start a fresh agent session. Remove the selector on restart
-to return to ordinary graphical launch. See [Caelis](install-caelis.md)
-for the built-in service.
+DTW keeps an inherited local X11 display. With no display, it checks
+logind for one active, unlocked, local native X11 user session with the
+same UID and a seat. It uses the existing X11 authority only when the
+user manager's login ID, session type and display agree. A TTY login ID
+does not identify a desktop. Catalog and app workers stay on the same login.
 
 ### Diagnosing a failed launch
 
-- If the desktop terminal works and the TTY reports `display_unavailable`,
-  check which environment the **MCP process** inherited. A clean host must
-  forward `DTW_X11_SESSION` explicitly. A TTY with an inherited or forwarded
-  `DISPLAY` alone is insufficient. Conflicting display or authority values
-  cause rejection. Use a clean non-forwarded terminal.
-- The selected path needs the system bus, the user's local systemd bus at
-  `/run/user/<uid>/bus`, and the X server's PID namespace. Compare the
-  manager's login metadata using
-  `systemctl --user show-environment | grep -E '^(DISPLAY|XDG_SESSION_ID|XDG_SESSION_TYPE|WAYLAND_DISPLAY)='`.
-  The ID, native type and local display must match logind. A missing,
-  stale or ambiguous manager environment requires a fresh graphical login
-  or launching directly there. DTW never switches to another session.
-- The manager must name a private, regular, user-owned `XAUTHORITY` file
-  with a matching local record accepted by X11. Check its permissions from
-  the desktop terminal. Never copy or print cookies, dump the full
-  environment, guess a display or loosen access controls.
-- Explicit attachment pins the login start, display and authority file.
-  DTW rechecks logind including `LockedHint` on each native request and at
-  capture and input boundaries. This depends on the desktop reporting
-  lock state promptly. X11 input and a lock transition cannot be atomic.
-  After interruption inspect the fixture before sending further input.
-- `wayland_unsupported` requires a native X11 login. Both the session
-  environment and the X server's XWAYLAND extension are checked.
-  A successful catalog alone does not verify focus, XTest, capture or
-  toolkit support for AT-SPI.
+- For `display_unavailable`, sign in or unlock X11 on the DTW machine.
+  If several desktops qualify, start the owning process from the intended
+  graphical terminal. Forwarded displays are refused. Reconnect without X
+  forwarding. A clean, non-graphical caller cannot choose between desktops.
+- Check local system and user bus access, the manager's matching desktop
+  metadata and the private, user-owned authority file. A matching X11
+  record must be accepted by the local server. Never guess a display,
+  copy cookies, dump the manager environment or loosen access controls.
+  An isolated inherited Xvfb can run without a logind record.
+- Restart the owning Host or MCP and start a new Session after an initial
+  discovery failure, login change or authorization replacement. Reconnecting
+  to an existing Host can reuse its old process. DTW pins login start,
+  display and authority file and rechecks them at native request, input
+  and capture boundaries. Lock detection relies on logind's `LockedHint`.
+  X11 cannot make a lock transition atomic with input. Inspect the outcome
+  of interrupted actions before trying again.
+- For `wayland_unsupported`, use native X11. Both session metadata and
+  the XWAYLAND server extension are checked. A working catalog alone
+  does not verify input, capture or AT-SPI.
 
 ## Build, extract and import
 
@@ -129,10 +95,8 @@ created fixture is selected, and only its client pixels are retained.
 ```sh
 binary=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["executable"])' "$run/installed/import.json")
 sha=$(sha256sum "$binary" | cut -d ' ' -f 1)
-loginctl list-sessions
-session=$XDG_SESSION_ID
 python3 tests/acceptance/linux_x11_probe.py \
-  --real-session "$session" --binary "$binary" --sha256 "$sha" \
+  --real-session "$XDG_SESSION_ID" --binary "$binary" --sha256 "$sha" \
   --artifacts "$run/real" > "$run/real.jsonl"
 python3 tests/acceptance/linux_x11_probe.py \
   --isolated --binary "$binary" --sha256 "$sha" \
@@ -141,11 +105,12 @@ python3 tests/acceptance/linux_x11_probe.py \
 
 Add `--tty-parent` to the real-session invocation from a terminal to keep
 the fixture on the verified desktop and launch the actual MCP subprocess
-with a clean TTY environment, the selector and no display, authority or bus
-variables. Use a fresh artifacts directory for each run. This exercises the
+with a clean TTY environment and no session ID, display, authority or bus
+variables. The test harness alone checks the ID to protect the fixture.
+Use a fresh artifacts directory for each run. This exercises the
 TTY handoff on the physical desktop without creating an SSH login.
 
-Set `session` to the matching active session ID. For a physical display, run the
+For a physical display, run the
 probe in the same PID namespace as the X server. A mismatched namespace fails
 XRes identity proof even when `xdpyinfo` can read the display.
 
