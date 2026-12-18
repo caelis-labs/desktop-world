@@ -64,6 +64,9 @@ impl<P: Platform> NativeBackend<P> {
         let refs: Vec<_> = args.iter().map(String::as_str).collect();
         #[cfg(target_os = "linux")]
         let child = {
+            // A stale supervisor must request a restart even on a headless
+            // machine. Recheck at spawn in case the slot changed on D-Bus.
+            super::worker_image::verify().map_err(transport_error)?;
             let launch = super::linux::session::launch()?;
             let mut refs = refs;
             refs.push(&launch.stamp);

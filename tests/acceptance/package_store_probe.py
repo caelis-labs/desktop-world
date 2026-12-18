@@ -431,6 +431,10 @@ esac
 
 def agy_swap_transition(root, out, binaries, packages, versions):
     env = isolated_environment(root)
+    if sys.platform == 'linux':
+        # Image replacement must take precedence even when the desktop
+        # would be rejected. Never discover the developer's real login.
+        env['XDG_SESSION_TYPE'] = 'wayland'
     home = root / 'home'
     work = home / 'work'
     work.mkdir(mode=0o700)

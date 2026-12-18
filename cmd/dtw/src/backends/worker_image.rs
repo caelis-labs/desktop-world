@@ -40,13 +40,18 @@ fn mapped_image() -> io::Result<(u64, u64)> {
     }
 }
 
-pub(super) fn spawn(args: &[&str], env: &[(&str, String)]) -> Result<Worker, TransportError> {
+pub(super) fn verify() -> Result<(&'static PathBuf, u64, u64), TransportError> {
     let path = launch_path()
         .ok_or_else(|| TransportError::spawn(io::Error::other("Cannot resolve DTW launch path")))?;
     let (dev, ino) = mapped_image().map_err(TransportError::spawn)?;
     if !fs::metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == (dev, ino)) {
         return Err(TransportError::spawn(io::Error::other(REPLACED)));
     }
+    Ok((path, dev, ino))
+}
+
+pub(super) fn spawn(args: &[&str], env: &[(&str, String)]) -> Result<Worker, TransportError> {
+    let (path, dev, ino) = verify()?;
     // Older binaries don't recognize this flag. New binaries compare against
     // their mapped inode *after exec*, before dispatching even one operation.
     let guarded = format!("{}@{dev}:{ino}", args[0]);
