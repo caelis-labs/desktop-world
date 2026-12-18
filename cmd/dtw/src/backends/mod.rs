@@ -22,9 +22,10 @@ mod worker_image;
 pub use worker_image::record_launch_path;
 
 /// Spawn only this executable's worker, preserving Windows cooperative shutdown.
+#[cfg(not(target_os = "linux"))]
 fn spawn_current_worker(args: &[&str]) -> Result<process::Worker, process::TransportError> {
     #[cfg(unix)]
-    return worker_image::spawn(args);
+    return worker_image::spawn(args, &[]);
     #[cfg(windows)]
     {
         let path = std::env::current_exe().map_err(process::TransportError::spawn)?;

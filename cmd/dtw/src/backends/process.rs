@@ -334,23 +334,35 @@ pub struct Worker {
 
 impl Worker {
     pub fn spawn(program: &Path, args: &[&str]) -> Result<Self, TransportError> {
-        Self::spawn_inner(program, args, false)
+        Self::spawn_inner(program, args, false, &[])
     }
 
     /// Windows native input workers expose a cooperative stop event. Generic
     /// subprocess transports use forced termination; a nonzero exit retains
     /// the cleanup uncertainty even when the supervisor requested the kill.
     pub fn spawn_cooperative(program: &Path, args: &[&str]) -> Result<Self, TransportError> {
-        Self::spawn_inner(program, args, true)
+        Self::spawn_inner(program, args, true, &[])
+    }
+
+    /// Additional environment is confined to this child, never the supervisor.
+    #[cfg(unix)]
+    pub fn spawn_with_env(
+        program: &Path,
+        args: &[&str],
+        env: &[(&str, String)],
+    ) -> Result<Self, TransportError> {
+        Self::spawn_inner(program, args, false, env)
     }
 
     fn spawn_inner(
         program: &Path,
         args: &[&str],
         _cooperative_shutdown: bool,
+        env: &[(&str, String)],
     ) -> Result<Self, TransportError> {
         let mut child = Command::new(program)
             .args(args)
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(

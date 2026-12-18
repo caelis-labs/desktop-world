@@ -519,6 +519,7 @@ impl Store {
             {
                 return Err(Error::UnsupportedCapability);
             }
+            self.check_session()?;
             let _mutation = worker::begin(until)?;
             let (accepted, requested_value) = if operation == "press" {
                 let proxy = proxy(&query.connection, node, ACTION)?;

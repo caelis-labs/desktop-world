@@ -220,6 +220,7 @@ dependencies = [
  "uuid",
  "windows",
  "x11rb",
+ "x11rb-protocol",
  "zbus",
 ]
 

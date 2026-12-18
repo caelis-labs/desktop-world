@@ -26,6 +26,51 @@ Ubuntu 24.04 (`ubuntu-24.04` and `ubuntu-24.04-arm`), running the full private
 Xvfb/Openbox GUI probes on each architecture and retaining the transcripts,
 fixture readbacks and PNGs in Actions.
 
+## Launch from a graphical terminal or a TTY
+
+Run `caelis` as usual. For standalone use run `dtw app catalog` or
+start `dtw mcp` over stdio. Catalog output may contain private app names.
+These paths use the desktop of the machine **running DTW**, including
+when launched by a background worker. Keep that desktop unlocked and idle
+during input. Pointer, keyboard and focus are shared with its user.
+Discovery does not approve applications or expand an app's scope.
+
+With an inherited native X11 display, DTW verifies that exact local
+display independently of the user's default. Without a display, DTW
+follows logind's `User.Display` for its own UID. This is a session ID
+and object path. DTW gets the X11 address separately from the session's
+`Display` property. It checks that the session is local, active, unlocked,
+belongs to the user and matches its own seat's `ActiveSession`.
+
+Even with multiple desktops, only a verified default is used for a clean
+launch. The user manager's login ID, native type and display must agree
+before DTW uses the existing X11 authority. A TTY login ID does not identify
+a desktop. Catalog and app workers stay on the same login.
+
+### Diagnosing a failed launch
+
+- For `display_unavailable`, sign in or unlock X11 on the DTW machine.
+  A missing, locked, stale or unauthorized default stops discovery. DTW
+  never tries a secondary login. Start from a native graphical terminal
+  to use its display directly. Reconnect SSH without X forwarding.
+- Check local system and user bus access, the manager's matching desktop
+  metadata and the private, user-owned authority file. A matching X11
+  record must be accepted by the local server. Never guess a display,
+  copy cookies, dump the manager environment or loosen access controls.
+  An isolated inherited Xvfb can run without a logind record.
+- Restart the owning Host or MCP and start a new Session after an initial
+  discovery failure, login change or authorization replacement. Reconnecting
+  to an existing Host can reuse its old process. DTW pins login start,
+  display and authority file. At native request, input and capture
+  boundaries it rechecks these, seat activity and the default reference
+  for automatically attached workers. Lock detection relies on logind's
+  `LockedHint`.
+  X11 cannot make a lock transition atomic with input. Inspect the outcome
+  of interrupted actions before trying again.
+- For `wayland_unsupported`, use native X11. Both session metadata and
+  the XWAYLAND server extension are checked. A working catalog alone
+  does not verify input, capture or AT-SPI.
+
 ## Build, extract and import
 
 Use a clean checkout on a native host. This example builds the x86_64 candidate,
@@ -58,18 +103,23 @@ created fixture is selected, and only its client pixels are retained.
 ```sh
 binary=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["executable"])' "$run/installed/import.json")
 sha=$(sha256sum "$binary" | cut -d ' ' -f 1)
-loginctl list-sessions
-session=$XDG_SESSION_ID
 python3 tests/acceptance/linux_x11_probe.py \
-  --real-session "$session" --binary "$binary" --sha256 "$sha" \
+  --real-session "$XDG_SESSION_ID" --binary "$binary" --sha256 "$sha" \
   --artifacts "$run/real" > "$run/real.jsonl"
 python3 tests/acceptance/linux_x11_probe.py \
   --isolated --binary "$binary" --sha256 "$sha" \
   --artifacts "$run/xvfb" > "$run/xvfb.jsonl"
 ```
 
-Set `session` to the matching active session ID. For a physical display, run the
-probe in the same PID namespace as the X server. A mismatched namespace fails
+Add `--tty-parent` to the real-session invocation from a terminal to keep
+the fixture on the verified desktop and launch the actual MCP subprocess
+with a clean TTY environment and no session ID, display, authority or bus
+variables. The test harness alone checks the ID to protect the fixture.
+Use a fresh artifacts directory for each run. This exercises the
+TTY handoff on the physical desktop without creating an SSH login.
+
+For a physical display, run the probe in the same PID namespace as the
+X server. A mismatched namespace fails
 XRes identity proof even when `xdpyinfo` can read the display.
 
 Both runs check the authorized window title and screenshot geometry, reject

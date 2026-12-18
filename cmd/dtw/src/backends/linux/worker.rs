@@ -103,7 +103,7 @@ pub fn worker_entry() -> bool {
                 }
             }
         });
-        let mut store = native::Store::new();
+        let mut store = native::Store::new(args.get(3).map(String::as_str).unwrap_or(""));
         for request in receive {
             let result = match &mut store {
                 Ok(store) => store.dispatch(&request),

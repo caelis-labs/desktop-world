@@ -154,7 +154,7 @@ def point(geometry, name):
     return fraction(geometry, x + width / 2, y + height / 2)
 
 
-def fixture_round(binary, root, env, children, log, mode, artifacts):
+def fixture_round(binary, root, env, children, log, mode, artifacts, *, server_env=None):
     marker = "DtwX11Probe" + uuid.uuid4().hex
     executable = root / marker
     wish = Path(shutil.which("wish")).resolve()
@@ -232,7 +232,7 @@ after 500 {
                 raise RuntimeError(f"fixture expected {expected}, got {actual}")
             time.sleep(.05)
 
-    client = connect(binary, env, children, log, artifacts, mode)
+    client = connect(binary, env if server_env is None else server_env, children, log, artifacts, mode)
     apps = client.tool("apps", {"query": marker, "state": "running"})["structuredContent"]
     if [app["app"] for app in apps["apps"] if app["running"]] != [str(executable)] or len(apps["apps"]) != 1:
         raise RuntimeError(f"expected one matching running app, got {apps}")
@@ -332,7 +332,7 @@ def isolated(binary, artifacts):
         # Private configuration, runtime directory and D-Bus prevent the WM from
         # sharing the user's desktop session.
         env = dict(os.environ)
-        for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER", "XAUTHORITY"):
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER", "XAUTHORITY", "XDG_SESSION_ID"):
             env.pop(key, None)
         env.update(XDG_SESSION_TYPE="x11", XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"), XDG_DATA_HOME=str(root / "data"), XDG_RUNTIME_DIR=str(root / "runtime"), QT_QPA_PLATFORM="xcb", KWIN_COMPOSE="N")
         (root / "runtime").mkdir(mode=0o700)
@@ -370,14 +370,32 @@ def isolated(binary, artifacts):
                 f.close()
 
 
-def real_session(binary, session, artifacts):
+def real_session(binary, session, artifacts, tty_parent):
     env = dict(os.environ)
-    session_info = command(["loginctl", "show-session", session, "-p", "Display", "-p", "Type",
-                            "-p", "Active", "-p", "LockedHint"])
-    required = {"Type=x11", "Active=yes", "LockedHint=no", f"Display={env.get('DISPLAY')}"}
+    if not session.removeprefix("c").isdecimal() or env.get("WAYLAND_DISPLAY") or env.get("XDG_SESSION_TYPE") == "wayland":
+        raise RuntimeError("a specific native X11 login is required")
+    session_info = command(["loginctl", "show-session", session, "-p", "Display", "-p", "Seat", "-p", "Type",
+                            "-p", "Active", "-p", "LockedHint", "-p", "Remote", "-p", "User", "-p", "Class"])
+    required = {f"User={os.geteuid()}", "Class=user", "Remote=no", "Type=x11", "Active=yes", "LockedHint=no", f"Display={env.get('DISPLAY')}"}
     if session_info["status"] != 0 or not required.issubset(session_info["stdout"].splitlines()):
         raise RuntimeError(f"expected an active unlocked X11 desktop matching DISPLAY: {session_info}")
     emit("real_session", **session_info)
+    server_env = None
+    if tty_parent:
+        # Avoid testing against a different desktop from the one hosting
+        # the fixture. These checks do not supply any hints to the server.
+        seat = dict(line.split("=", 1) for line in session_info["stdout"].splitlines()).get("Seat")
+        primary = command(["loginctl", "show-user", str(os.geteuid()), "-p", "Display", "--value"])
+        if not seat or primary["status"] or primary["stdout"].strip() != session:
+            raise RuntimeError("fixture is not on the default desktop")
+        active = command(["loginctl", "show-seat", seat, "-p", "ActiveSession", "--value"])
+        if active["status"] or active["stdout"].strip() != session:
+            raise RuntimeError("fixture session is not active on its seat")
+        # The fixture stays on its verified desktop. Launch the actual stdio
+        # server from a terminal with only the Host's clean TTY environment.
+        server_env = {k: env[k] for k in ("PATH", "HOME", "USER", "LANG") if k in env}
+        server_env["XDG_SESSION_TYPE"] = "tty"
+        emit("tty_launch", terminal=os.ttyname(0), keys=sorted(server_env), session=session)
     children = Children()
     with tempfile.TemporaryDirectory(prefix="dtw-real-x11-") as temp:
         logs = []
@@ -386,7 +404,7 @@ def real_session(binary, session, artifacts):
             logs.append(file)
             return file
         try:
-            fixture_round(binary, Path(temp), env, children, log, "real", artifacts)
+            fixture_round(binary, Path(temp), env, children, log, "real", artifacts, server_env=server_env)
         finally:
             children.close()
             for file in logs:
@@ -398,10 +416,13 @@ def main():
     display = parser.add_mutually_exclusive_group(required=True)
     display.add_argument("--real-session", metavar="ID", help="run against this unlocked logind X11 session")
     display.add_argument("--isolated", action="store_true", help="start a private Xvfb and EWMH window manager")
+    parser.add_argument("--tty-parent", action="store_true", help="launch MCP with a clean tty environment without desktop or login variables")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--artifacts", type=Path, required=True, help="new private evidence directory")
     parser.add_argument("--sha256", required=True, help="expected frozen executable SHA-256")
     args = parser.parse_args()
+    if args.tty_parent and not args.real_session:
+        parser.error("--tty-parent requires --real-session")
     binary = args.binary.resolve()
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     if digest != args.sha256.lower():
@@ -412,7 +433,7 @@ def main():
          display=os.environ.get("DISPLAY"), session_type=os.environ.get("XDG_SESSION_TYPE"))
     try:
         if args.real_session:
-            real_session(binary, args.real_session, artifacts)
+            real_session(binary, args.real_session, artifacts, args.tty_parent)
         else:
             isolated(binary, artifacts)
     except Exception as exc:

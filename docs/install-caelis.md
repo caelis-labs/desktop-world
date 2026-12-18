@@ -29,6 +29,14 @@ server `dtw` and Skill `desktop-world:dtw`. Core requests approval on first
 use of each `exec.app` in a Session and reuses that approval within that
 Session; a new app or new Session requires its own approval.
 
+## Linux X11
+
+Run `caelis` normally. The DTW package running on the desktop machine
+[finds the local X11 session](linux-x11-validation.md#launch-from-a-graphical-terminal-or-a-tty)
+even from a clean SSH, TTY or background process. No Host settings are
+needed. After updating DTW, restart the process that owns MCP and start a
+new Session. An older bundled binary keeps its original behavior.
+
 ## Upgrade or remove
 
 Finish active operations before changing the registration. Caelis binds a local

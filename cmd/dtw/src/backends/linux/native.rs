@@ -1,6 +1,6 @@
 //! Narrow adaptation of CUA 0.38.0's XRes ownership, XGetImage and XTest path.
 //! No shell tools, clipboard writes, temporary keymap edits or Wayland fallback.
-use super::{client_pid::*, worker};
+use super::{client_pid::*, session, worker};
 #[path = "atspi.rs"]
 mod atspi;
 #[path = "inventory.rs"]
@@ -61,6 +61,7 @@ impl Pixels {
     }
 }
 pub struct Store {
+    session: Option<session::Binding>,
     conn: RustConnection,
     root: u32,
     atoms: HashMap<String, u32>,
@@ -141,31 +142,9 @@ fn process_stamp(pid: u32) -> Result<AppInstance, Error> {
     })
 }
 impl Store {
-    pub fn new() -> Result<Self, Error> {
-        let wayland = || Error::NativeFailure {
-            code: "wayland_unsupported".into(),
-            message: "DTW requires a native X11 session; Wayland and XWayland are unsupported"
-                .into(),
-        };
-        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
-            || std::env::var("XDG_SESSION_TYPE").ok().as_deref() == Some("wayland")
-        {
-            return Err(wayland());
-        }
-        let (conn, screen) =
-            RustConnection::connect(None).map_err(|error| Error::NativeFailure {
-                code: "display_unavailable".into(),
-                message: format!("Cannot connect to a local X11 DISPLAY: {error}"),
-            })?;
-        if conn
-            .query_extension(b"XWAYLAND")
-            .map_err(failed)?
-            .reply()
-            .map_err(failed)?
-            .present
-        {
-            return Err(wayland());
-        }
+    pub fn new(stamp: &str) -> Result<Self, Error> {
+        let session = session::Binding::from_env(stamp)?;
+        let (conn, screen) = session::connect(session.as_ref())?;
         let root = conn.setup().roots[screen].root;
         let version = conn
             .res_query_version(1, 2)
@@ -213,6 +192,7 @@ impl Store {
             .reply()
             .map_err(failed)?;
         Ok(Self {
+            session,
             conn,
             root,
             atoms: HashMap::new(),
@@ -220,6 +200,12 @@ impl Store {
             pixels: HashMap::new(),
             semantics: HashMap::new(),
         })
+    }
+    fn check_session(&self) -> Result<(), Error> {
+        if let Some(session) = &self.session {
+            session.check()?;
+        }
+        Ok(())
     }
     fn atom(&mut self, name: &str) -> Result<u32, Error> {
         if let Some(value) = self.atoms.get(name) {
@@ -463,6 +449,7 @@ impl Store {
         }
         let result = (|| {
             let until = deadline(r)?;
+            self.check_session()?;
             match op {
                 "discover_apps" => self.discover_apps(until),
                 "resolve_app" => self.resolve_app(r, until),
@@ -559,6 +546,7 @@ impl Store {
         let window = self.validate(target)?;
         let bounds = self.unobstructed(window)?;
         check(until)?;
+        self.check_session()?;
         let image = self
             .conn
             .get_image(
@@ -606,6 +594,7 @@ impl Store {
         if self.unobstructed(window)? != bounds {
             return Err(Error::TargetChanged);
         }
+        self.check_session()?;
         self.pixels.retain(|_, p| p.target != *target);
         if self.pixels.len() >= 32 {
             return Err(failed("Pixel binding limit"));
@@ -636,6 +625,7 @@ impl Store {
             let atom = self.atom("_NET_ACTIVE_WINDOW")?;
             let event = ClientMessageEvent::new(32, window, atom, [2, CURRENT_TIME, 0, 0, 0]);
             self.validate(target)?;
+            self.check_session()?;
             let _mutation = worker::begin(until)?;
             *dispatched = true;
             self.conn
@@ -921,6 +911,7 @@ impl Store {
         until: Instant,
         dispatched: &mut bool,
     ) -> Result<(), Error> {
+        self.check_session()?;
         let window = self.validate(target)?;
         if !self.focus_owned(window)? {
             return Err(failed("Exact target focus changed before dispatch"));
@@ -936,7 +927,8 @@ impl Store {
                     *current
                 };
                 let checked = self
-                    .input_boundary(target, window, until)
+                    .check_session()
+                    .and_then(|()| self.input_boundary(target, window, until))
                     .and_then(|()| self.pointer_at(*current))
                     .and_then(|()| self.verify_point(pixels, window, next));
                 if let Err(error) = checked {

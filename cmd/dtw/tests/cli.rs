@@ -280,3 +280,28 @@ fn removed_grant_entry_is_rejected() {
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["error"]["code"], "invalid_arguments");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_catalog_refuses_forwarded_displays_and_wayland_before_discovery() {
+    for (kind, display, wayland, code) in [
+        ("tty", "localhost:10.0", "", "display_unavailable"),
+        ("tty", ":99", "", "display_unavailable"),
+        ("", "remote:17", "", "display_unavailable"),
+        ("wayland", "", "", "wayland_unsupported"),
+        ("x11", ":99", "wayland-0", "wayland_unsupported"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_dtw"))
+            .env_clear()
+            .env("XDG_SESSION_TYPE", kind)
+            .env("DISPLAY", display)
+            .env("WAYLAND_DISPLAY", wayland)
+            .args(["app", "catalog"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let reply: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(reply["error"]["code"], code);
+    }
+}

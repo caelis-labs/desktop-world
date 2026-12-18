@@ -3,6 +3,7 @@ use super::native_client::{self, Platform as PlatformContract};
 use crate::computer::{Capability, Error};
 mod client_pid;
 mod native;
+pub(super) mod session;
 mod worker;
 pub use native_client::AppInfo;
 pub use worker::worker_entry;

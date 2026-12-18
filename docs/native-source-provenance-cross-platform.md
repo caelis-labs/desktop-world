@@ -278,3 +278,26 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Linux login selection review
+
+Reviewed [CUA platform-linux at afa160b](https://github.com/trycua/cua/tree/afa160b60648a5f5bca5a78b4eff3ad8cdb3ad99/libs/cua-driver/rust/crates/platform-linux/src)
+for [#160](https://github.com/caelis-labs/desktop-world/issues/160).
+The comparison uses the upstream named in DTW's NOTICE. The supplied
+`trucua/cua` URL returned 404.
+
+- `xauth.rs::ensure_xauthority_discovered` and
+  `session_bus.rs::ensure_session_bus_discovered` cover missing SSH launch
+  state. DTW avoids scanning X server arguments or process environments.
+  It verifies an inherited local display or follows logind’s same-user
+  `User.Display` reference, validating `Seat.ActiveSession` and matching
+  user manager metadata before using the X11 authority. DTW passes only
+  the needed desktop fields to its own native workers and uses the
+  existing authority file via x11rb-protocol. No global environment mutation
+  or XWayland fallback is involved.
+- `x11/mod.rs::get_window_pid`, `input/foreground.rs::confirmed`,
+  `capture.rs::capture_window_with_backends` and
+  `atspi/mod.rs::require_window_element` informed the boundary review.
+  DTW retains XRes PID attribution, exact focus, unobstructed client pixels
+  and single-window AT-SPI proof. Session checks supplement those checks.
+  No new donor code or upstream worker is included.

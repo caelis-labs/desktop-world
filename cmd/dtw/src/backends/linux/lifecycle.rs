@@ -303,6 +303,7 @@ impl Store {
                 }
             }
             check(until)?;
+            self.check_session()?;
             let mutation = worker::begin(until)?;
             // Spawn exactly once. The desktop application's lifetime is independent
             // of the metadata worker. Drain no pipes and reap its child on exit.
