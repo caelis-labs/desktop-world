@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.3](https://github.com/caelis-labs/desktop-world/compare/v0.7.2...v0.7.3) (2026-12-18)
+
+
+### Bug Fixes
+
+* **linux:** use the verified default X11 desktop for clean launches ([#161](https://github.com/caelis-labs/desktop-world/issues/161)) ([1d03c8d](https://github.com/caelis-labs/desktop-world/commit/1d03c8d0d25fee67d3d673db003d271f4e300846))
+
 ## [0.7.2](https://github.com/caelis-labs/desktop-world/compare/v0.7.1...v0.7.2) (2026-12-12)
 
 
