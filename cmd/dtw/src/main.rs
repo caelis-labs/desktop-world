@@ -15,7 +15,8 @@ Usage:
 
 Every execution names an app identifier, such as com.google.Chrome.
 Native providers: macOS, Windows, and Linux X11.
-Linux requires a local X11 session (Wayland and XWayland are unsupported).";
+Linux requires a local X11 session (Wayland and XWayland are unsupported).
+From a Linux TTY, select your active unlocked login with DTW_X11_SESSION=<logind ID>.";
 
 fn run(args: &[String]) -> Result<(), WireError> {
     match args

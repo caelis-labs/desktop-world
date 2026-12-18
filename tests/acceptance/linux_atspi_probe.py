@@ -95,6 +95,15 @@ def acceptance(binary, output, root):
         activation = x11.command(["dbus-update-activation-environment", "DISPLAY"], env)
         if activation["status"] != 0:
             raise RuntimeError(f"Could not set the private bus display: {activation}")
+        # Fedora can deny dbus-daemon's direct activation of the launcher
+        # outside systemd. Own the helper on this private bus like registryd.
+        helpers = "/usr/libexec:/usr/lib/at-spi2-core:/usr/libexec/at-spi2-core"
+        launcher = shutil.which("at-spi-bus-launcher", path=helpers)
+        if launcher:
+            owned.start([launcher], env, stdout=log("bus-launcher.log"), stderr=subprocess.STDOUT)
+            poll(lambda: dbus(env, None, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                              "org.freedesktop.DBus.NameHasOwner", "org.a11y.Bus"),
+                 lambda data: data["status"] == 0 and "true" in data["stdout"], "private AT-SPI bus")
         wm_name = x11.start_ewmh_wm(owned, env, log, need_dbus=False)
         x11.emit("display", display=env["DISPLAY"], wm=wm_name, toolkit="GTK 3")
         poll(lambda: x11.command(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"], env),
@@ -108,7 +117,7 @@ def acceptance(binary, output, root):
         env["AT_SPI_BUS_ADDRESS"] = address
         # Fedora's accessibility bus expects systemd activation for the registry.
         # Run the real registry on the already-created private bus instead.
-        registry = shutil.which("at-spi2-registryd", path="/usr/libexec:/usr/lib/at-spi2-core:/usr/libexec/at-spi2-core")
+        registry = shutil.which("at-spi2-registryd", path=helpers)
         if not registry:
             raise RuntimeError("installed at-spi2-registryd not found")
         owned.start([registry], env, stdout=log("registry.log"), stderr=subprocess.STDOUT)
@@ -211,7 +220,7 @@ def main():
         root = Path(directory)
         (root / "runtime").mkdir(mode=0o700)
         env = os.environ.copy()
-        for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "XAUTHORITY", "SESSION_MANAGER"):
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "XAUTHORITY", "SESSION_MANAGER", "DTW_X11_SESSION"):
             env.pop(key, None)
         env.update(XDG_RUNTIME_DIR=str(root / "runtime"), XDG_CONFIG_HOME=str(root / "config"),
                    XDG_CACHE_HOME=str(root / "cache"), XDG_DATA_HOME=str(root / "data"),

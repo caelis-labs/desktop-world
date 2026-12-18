@@ -40,7 +40,7 @@ fn mapped_image() -> io::Result<(u64, u64)> {
     }
 }
 
-pub(super) fn spawn(args: &[&str]) -> Result<Worker, TransportError> {
+pub(super) fn spawn(args: &[&str], env: &[(&str, String)]) -> Result<Worker, TransportError> {
     let path = launch_path()
         .ok_or_else(|| TransportError::spawn(io::Error::other("Cannot resolve DTW launch path")))?;
     let (dev, ino) = mapped_image().map_err(TransportError::spawn)?;
@@ -52,7 +52,7 @@ pub(super) fn spawn(args: &[&str]) -> Result<Worker, TransportError> {
     let guarded = format!("{}@{dev}:{ino}", args[0]);
     let mut args = args.to_vec();
     args[0] = &guarded;
-    Worker::spawn(path, &args)
+    Worker::spawn_with_env(path, &args, env)
 }
 
 pub(super) fn admitted_role(flag: &str) -> Option<&str> {

@@ -62,10 +62,12 @@ impl<P: Platform> NativeBackend<P> {
     pub fn spawn() -> Result<Self, Error> {
         let args = P::worker_args()?;
         let refs: Vec<_> = args.iter().map(String::as_str).collect();
+        #[cfg(target_os = "linux")]
+        let child = super::worker_image::spawn(&refs, super::linux::session::worker_env()?);
+        #[cfg(target_os = "windows")]
+        let child = super::spawn_current_worker(&refs);
         Ok(Self {
-            worker: Arc::new(
-                crate::backends::spawn_current_worker(&refs).map_err(transport_error)?,
-            ),
+            worker: Arc::new(child.map_err(transport_error)?),
             generation: nonce(),
             cleanup: Mutex::new(None),
             #[cfg(target_os = "windows")]

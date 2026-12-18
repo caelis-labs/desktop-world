@@ -280,3 +280,34 @@ fn removed_grant_entry_is_rejected() {
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["error"]["code"], "invalid_arguments");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tty_catalog_needs_explicit_selection_and_preserves_wayland_errors() {
+    for (selector, wayland, code) in [
+        (None, "", "display_unavailable"),
+        (Some("auto"), "", "display_unavailable"),
+        (Some("1,2"), "", "display_unavailable"),
+        (Some("17"), "wayland-0", "wayland_unsupported"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dtw"));
+        command
+            .env_clear()
+            .env("XDG_SESSION_TYPE", "tty")
+            .env("WAYLAND_DISPLAY", wayland);
+        if let Some(id) = selector {
+            command.env("DTW_X11_SESSION", id);
+        }
+        let output = command.args(["app", "catalog"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let reply: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(reply["error"]["code"], code);
+        if code == "display_unavailable" {
+            assert!(reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("DTW_X11_SESSION"));
+        }
+    }
+}
