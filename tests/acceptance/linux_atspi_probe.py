@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Real GTK 3 AT-SPI and MCP test in an owned X11 display and D-Bus session."""
 import argparse
+import faulthandler
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -15,11 +17,19 @@ import uuid
 import linux_x11_probe as x11
 
 
-def fixture(state_file):
+STARTUP_SECONDS = 8
+
+
+def fixture(state_file, ready_fd):
+    os.set_inheritable(ready_fd, False)
+    faulthandler.enable()
+    faulthandler.dump_traceback_later(STARTUP_SECONDS - 1)
+    print("importing GTK", flush=True)
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import GLib, Gtk
 
+    print("creating GTK window", flush=True)
     title = "DTW owned AT-SPI fixture"
     window = Gtk.Window(title=title, default_width=470, default_height=280)
     layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -57,9 +67,46 @@ def fixture(state_file):
     entry.connect("changed", save)
     increment.connect("clicked", click)
     other_window.connect("clicked", open_window)
+
+    def ready():
+        save()
+        print("mapped and dispatching", flush=True)
+        faulthandler.cancel_dump_traceback_later()
+        os.write(ready_fd, b"R")
+        os.close(ready_fd)
+        return GLib.SOURCE_REMOVE
+
+    def mapped(widget, _event):
+        widget.disconnect(handler)
+        GLib.idle_add(ready)
+
+    handler = window.connect("map-event", mapped)
+    print("showing GTK window", flush=True)
     window.show_all()
-    save()
+    print("entering main loop", flush=True)
     GLib.MainLoop().run()
+
+
+def start_fixture(owned, command, env, log, timeout=STARTUP_SECONDS):
+    # Only this launch can signal readiness. State snapshots may also be
+    # published by changed handlers before the event loop is operational.
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as receive:
+        with os.fdopen(writer, "wb"):
+            process = owned.start([*command, "--ready-fd", str(writer)], env,
+                                  pass_fds=(writer,), stdout=log, stderr=subprocess.STDOUT)
+        print(f"waiting for GTK fixture pid={process.pid}", file=log, flush=True)
+        if select.select([receive], [], [], timeout)[0]:
+            if receive.read(1) == b"R" and process.poll() is None:
+                return process
+            reason = "readiness channel closed or invalid"
+        else:
+            reason = "startup timeout"
+        status = process.poll()
+        detail = "alive" if status is None else f"exit={status}"
+        message = f"GTK fixture pid={process.pid} {detail}: {reason} (see fixture.log)"
+        print(message, file=log, flush=True)
+        raise RuntimeError(message)
 
 
 def poll(read, predicate, description):
@@ -124,16 +171,20 @@ def acceptance(binary, output, root):
         poll(lambda: dbus(env, address, "org.freedesktop.DBus", "/org/freedesktop/DBus",
                           "org.freedesktop.DBus.NameHasOwner", "org.a11y.atspi.Registry"),
              lambda data: data["status"] == 0 and "true" in data["stdout"], "native registry")
+        # Probe the root object after ownership to avoid racing bus activation.
+        def registry_children():
+            return dbus(env, address, "org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root",
+                        "org.a11y.atspi.Accessible.GetChildren")
+
+        poll(registry_children, lambda data: data["status"] == 0, "registry root")
         executable = root / ("DtwGtkFixture" + uuid.uuid4().hex)
         shutil.copy2(sys.executable, executable)
         state = output / "fixture.json"
-        process = owned.start([str(executable), str(Path(__file__).resolve()), "--fixture", str(state)], env,
-                              stdout=log("fixture.log"), stderr=subprocess.STDOUT)
-        poll(lambda: state.exists(), bool, "GTK fixture")
+        command = [str(executable), str(Path(__file__).resolve()), "--fixture", str(state)]
+        process = start_fixture(owned, command, env, log("fixture.log"))
         poll(lambda: x11.command(["xprop", "-root", "_NET_CLIENT_LIST"], env),
              lambda data: data["status"] == 0 and "0x" in data["stdout"], "managed GTK window")
-        poll(lambda: dbus(env, address, "org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root",
-                          "org.a11y.atspi.Accessible.GetChildren"),
+        poll(registry_children,
              lambda data: data["status"] == 0 and "objectpath" in data["stdout"], "AT-SPI registration")
         x11.emit("fixture", pid=process.pid, binary=str(executable))
         client = x11.connect(binary, env, owned, log, output, "atspi")
@@ -227,13 +278,14 @@ def acceptance(binary, output, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ready-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--fixture", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--private", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.fixture:
-        fixture(args.fixture)
+        fixture(args.fixture, args.ready_fd)
         return 0
     if not args.binary or not args.output:
         parser.error("--binary and --output are required")
