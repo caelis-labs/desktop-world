@@ -51,6 +51,9 @@ pub(super) fn register(
 }
 
 pub(super) enum ConfigLock {
+    OpenCode {
+        _lock: opencode::DirectoryLock,
+    },
     Directory {
         _lock: std::fs::File,
     },
@@ -70,7 +73,7 @@ pub(super) fn check_config(
         "dsh-desktop" => dsh::check_registration(registered, install)
             .map(|_lock| ConfigLock::Directory { _lock }),
         "opencode" => opencode::check_registration(registered, workspace?, install)
-            .map(|_lock| ConfigLock::Directory { _lock }),
+            .map(|_lock| ConfigLock::OpenCode { _lock }),
         #[cfg(unix)]
         "pi" => pi::check_registration(registered, workspace?, install)
             .map(|_lock| ConfigLock::Pi { _lock }),
