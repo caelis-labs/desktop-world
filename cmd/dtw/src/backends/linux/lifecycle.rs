@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     io::Read,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -18,7 +18,77 @@ struct Installed {
     gaps: Vec<&'static str>,
 }
 
-fn desktop_entry(text: &str) -> Option<Entry> {
+// Absolute Exec retains canonical identity, including symlinks. Bare names
+// introduce a new lookup, so neither the registration nor the resolved binary
+// may be controlled by a user. Never search the caller's PATH.
+fn trusted_owner(m: &std::fs::Metadata, system_only: bool) -> bool {
+    m.mode() & 0o022 == 0
+        && (m.uid() == 0 || (!system_only && m.uid() == unsafe { libc::geteuid() }))
+}
+
+fn trusted_path(path: &Path, system_only: bool) -> bool {
+    path.ancestors().all(|part| {
+        std::fs::symlink_metadata(part)
+            .is_ok_and(|m| !m.is_symlink() && trusted_owner(&m, system_only))
+    })
+}
+
+fn shell_or_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "fish"
+            | "ksh"
+            | "env"
+            | "busybox"
+            | "csh"
+            | "tcsh"
+            | "mksh"
+            | "rbash"
+            | "pwsh"
+            | "nu"
+            | "xonsh"
+    )
+}
+
+fn resolve_executable(command: &str, system_entry: bool) -> Option<PathBuf> {
+    let path = Path::new(command);
+    let bare = !path.is_absolute();
+    let bin = Path::new("/usr/bin");
+    if shell_or_wrapper(path.file_name()?.to_str()?) {
+        return None;
+    }
+    let candidate = if bare {
+        if !system_entry || command.contains('/') || command.starts_with(['.', '-']) {
+            return None;
+        }
+        bin.join(command)
+    } else {
+        path.to_owned()
+    };
+    // Check the original directory chain too. A link placed in a shared
+    // writable directory must not choose an otherwise trusted target.
+    if !bare
+        && !candidate
+            .parent()?
+            .ancestors()
+            .all(|dir| std::fs::metadata(dir).is_ok_and(|m| trusted_owner(&m, false)))
+    {
+        return None;
+    }
+    let executable = std::fs::canonicalize(&candidate).ok()?;
+    if (bare && executable.parent() != Some(bin))
+        || shell_or_wrapper(executable.file_name()?.to_str()?)
+        || !trusted_path(&executable, bare)
+    {
+        return None;
+    }
+    Some(executable)
+}
+
+fn desktop_entry(text: &str, system_entry: bool) -> Option<Entry> {
     let mut values = BTreeMap::new();
     let mut main = false;
     for line in text.lines() {
@@ -48,7 +118,9 @@ fn desktop_entry(text: &str) -> Option<Entry> {
     // field when launching with no documents.
     let mut words = exec.split(' ');
     let command = words.next()?;
-    if !matches!(words.next(), None | Some("%f" | "%F" | "%u" | "%U"))
+    let field = words.next();
+    if (field.is_some() && !system_entry)
+        || !matches!(field, None | Some("%f" | "%F" | "%u" | "%U"))
         || words.next().is_some()
         || name.is_empty()
         || name.chars().any(char::is_control)
@@ -59,34 +131,7 @@ fn desktop_entry(text: &str) -> Option<Entry> {
     {
         return None;
     }
-    let bin = std::path::Path::new("/usr/bin");
-    let candidate = match command {
-        "kcalc" | "kwrite" => bin.join(command),
-        _ if std::path::Path::new(command).parent() == Some(bin) => PathBuf::from(command),
-        _ => return None,
-    };
-    let executable = std::fs::canonicalize(&candidate).ok()?;
-    if executable != candidate
-        || matches!(
-            executable.file_name()?.to_str()?,
-            "sh" | "bash"
-                | "dash"
-                | "zsh"
-                | "fish"
-                | "ksh"
-                | "env"
-                | "busybox"
-                | "csh"
-                | "tcsh"
-                | "mksh"
-                | "rbash"
-                | "pwsh"
-                | "nu"
-                | "xonsh"
-        )
-    {
-        return None;
-    }
+    let executable = resolve_executable(command, system_entry)?;
     let metadata = std::fs::metadata(&executable).ok()?;
     if !metadata.is_file()
         || metadata.permissions().mode() & 0o111 == 0
@@ -128,7 +173,10 @@ fn installed(until: Instant) -> Result<Installed, Error> {
             result.gaps.push("relative_xdg_data_directory");
             continue;
         }
-        let files = match std::fs::read_dir(root.join("applications")) {
+        let directory = root.join("applications");
+        let system_directory =
+            directory == Path::new("/usr/share/applications") && trusted_path(&directory, true);
+        let files = match std::fs::read_dir(directory) {
             Ok(files) => files,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
@@ -158,7 +206,7 @@ fn installed(until: Instant) -> Result<Installed, Error> {
             if !seen.insert(file.file_name()) {
                 continue;
             }
-            let text = match OpenOptions::new()
+            let (text, system_entry) = match OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(&path)
@@ -172,7 +220,9 @@ fn installed(until: Instant) -> Result<Installed, Error> {
                     if text.len() > 65536 {
                         return Err(std::io::Error::other("entry too large"));
                     }
-                    Ok(text)
+                    let system_entry =
+                        system_directory && trusted_owner(&m, true) && !path.is_symlink();
+                    Ok((text, system_entry))
                 }) {
                 Ok(text) => text,
                 Err(_) => {
@@ -180,7 +230,7 @@ fn installed(until: Instant) -> Result<Installed, Error> {
                     continue;
                 }
             };
-            if let Some(entry) = desktop_entry(&text) {
+            if let Some(entry) = desktop_entry(&text, system_entry) {
                 result
                     .entries
                     .entry(entry.executable.to_string_lossy().into_owned())
@@ -236,7 +286,7 @@ impl Store {
             })
             .collect();
         Ok(
-            json!({"apps":rows,"coverage":{"scope":if has_installed {"restricted_desktop_entries_and_running_x11"} else {"running_x11"},"installed":has_installed,"complete":false,"locations":["xdg_applications_top_level","running_local_x11_windows"],"read_error_codes":installed.gaps,"limitations":["top-level entries only: direct /usr/bin ELF paths or bare kcalc/kwrite; only a trailing %f, %F, %u or %U may be omitted","running coverage requires XRes-proven local X11 windows; normal application quit is unsupported"]}}),
+            json!({"apps":rows,"coverage":{"scope":if has_installed {"restricted_desktop_entries_and_running_x11"} else {"running_x11"},"installed":has_installed,"complete":false,"locations":["xdg_applications_top_level","running_local_x11_windows"],"read_error_codes":installed.gaps,"limitations":["top-level entries only: trusted absolute ELF paths; trusted /usr/share/applications entries also support bare names within /usr/bin and one trailing %f, %F, %u or %U","running coverage requires XRes-proven local X11 windows; normal application quit is unsupported"]}}),
         )
     }
     pub(super) fn resolve_app(&mut self, r: &Value, until: Instant) -> Result<Value, Error> {
@@ -355,6 +405,9 @@ impl Store {
             });
             // Capture the incarnation before reaping can release this PID.
             let launched = launched?;
+            if launched.identity.0 != id {
+                return Err(Error::TargetChanged);
+            }
             let settle = until.min(Instant::now() + Duration::from_secs(5));
             loop {
                 check(until)?;
@@ -398,13 +451,25 @@ mod tests {
     #[test]
     fn restricted_xdg_commands() {
         let parse = |exec: &str| {
-            desktop_entry(&format!(
-                "[Desktop Entry]\nType=Application\nName=Test\nExec={exec}"
-            ))
+            desktop_entry(
+                &format!("[Desktop Entry]\nType=Application\nName=Test\nExec={exec}"),
+                true,
+            )
         };
         for bad in [
             "sh",
+            "/bin/sh",
+            "bash %U",
             "/usr/bin/bash",
+            "true;id",
+            "true $(id)",
+            "true %F %u",
+            "true %u --arg",
+            "true/../true",
+            "/proc/self/status",
+            "env",
+            "./true",
+            "/etc/passwd",
             "kwrite %U %f",
             "kcalc --flag",
             "/tmp/kcalc",
@@ -415,7 +480,16 @@ mod tests {
         ] {
             assert!(parse(bad).is_none(), "{bad}");
         }
-        for command in ["kcalc", "kwrite %U", "/usr/bin/true %F"] {
+        for field in ["", " %f", " %F", " %u", " %U"] {
+            let command = format!("true{field}");
+            assert_eq!(
+                parse(&command).unwrap().executable,
+                Path::new("/usr/bin/true")
+            );
+            let text = format!("[Desktop Entry]\nType=Application\nName=Test\nExec={command}");
+            assert!(desktop_entry(&text, false).is_none());
+        }
+        for command in ["kcalc", "kwrite %U", "ark %U", "/usr/bin/true %F"] {
             let path = PathBuf::from("/usr/bin").join(command.split(' ').next().unwrap());
             if path.exists() {
                 assert_eq!(parse(command).unwrap().executable, path);
@@ -424,15 +498,34 @@ mod tests {
     }
 
     #[test]
+    fn writable_directory_cannot_select_a_trusted_binary() {
+        let dir = std::env::temp_dir().join(format!("dtw-xdg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let alias = dir.join("calculator");
+        std::os::unix::fs::symlink("/usr/bin/true", &alias).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let result = resolve_executable(alias.to_str().unwrap(), false);
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
     fn rejects_command_parsing_and_non_application_entries() {
-        let executable = PathBuf::from("/usr/bin/true");
+        let executable = std::fs::read_link("/proc/self/exe").unwrap();
         let entry = format!(
             "[Desktop Entry]\nType=Application\nName=Fixture\nExec={}\n",
             executable.display()
         );
-        assert!(desktop_entry(&entry).is_some());
+        assert_eq!(desktop_entry(&entry, false).unwrap().executable, executable);
+        let alias = entry.replace(executable.to_str().unwrap(), "/bin/true");
+        assert_eq!(
+            desktop_entry(&alias, false).unwrap().executable,
+            std::fs::canonicalize("/bin/true").unwrap()
+        );
         for suffix in [
             " --flag",
+            " %U",
             " %U --flag",
             ";touch",
             "\\ argument",
@@ -444,12 +537,14 @@ mod tests {
             "\nExec=/bin/true",
         ] {
             assert!(
-                desktop_entry(&(entry.trim_end().to_owned() + suffix)).is_none(),
+                desktop_entry(&(entry.trim_end().to_owned() + suffix), false).is_none(),
                 "{suffix}"
             );
         }
-        assert!(
-            desktop_entry("[Desktop Entry]\nType=Link\nName=Fixture\nExec=/bin/true").is_none()
-        );
+        assert!(desktop_entry(
+            "[Desktop Entry]\nType=Link\nName=Fixture\nExec=/bin/true",
+            false
+        )
+        .is_none());
     }
 }

@@ -95,9 +95,13 @@ the same call.
 - Linux X11 reports running windows and eligible top-level XDG desktop entries.
   Coverage is partial and `installed:false` indicates running-only results.
   Use the returned canonical executable path. `look()` can start a stopped
-  entry if it declares a direct, unquoted /usr/bin ELF path or the bare name kcalc or kwrite.
-  A single trailing %f, %F, %u or %U is omitted for launch without documents.
-  Other arguments and symlinks are excluded. Terminal and D-Bus activated entries are excluded.
+  entry declaring an unquoted absolute ELF path. Symlinks resolve to the
+  canonical executable. The target and its ancestors must be owned by root
+  or the current user and must not be group- or world-writable.
+  Trusted root-owned entries in `/usr/share/applications` also support bare
+  names resolved within `/usr/bin` without PATH lookup, and one optional
+  trailing `%f`, `%F`, `%u` or `%U` omitted on launch without documents.
+  Terminal, D-Bus activated, setuid/setgid and shell commands are excluded.
 - Provider identity is sent once as `serverInfo.description` at MCP initialization.
   The platform sections below describe native support.
 
