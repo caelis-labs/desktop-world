@@ -63,6 +63,9 @@ pub fn worker_entry() -> bool {
                 return Err(failed(std::io::Error::last_os_error()));
             }
         }
+        if args.get(4).is_some_and(|mode| mode == "--keymap-guard") {
+            return native::unicode::guard(&args[3]);
+        }
         std::thread::spawn(move || loop {
             if unsafe { libc::getppid() } as u32 != parent || closing() {
                 std::process::exit(if quiesce() {

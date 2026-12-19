@@ -164,6 +164,38 @@ def acceptance(binary, output, root):
             raise RuntimeError(f"unexpected UTF-16 pages: {pages}")
         execute(f"await app.readText({{target:{entry},offset:2,limit:2}});", error_code="invalid_text_range")
         execute(f"await app.readText({{target:{protected}}});", error_code="unsupported_capability")
+        # Verify caret insertion independently of the native setter.
+        def keymap():
+            return subprocess.check_output(["xmodmap", "-pke"], env=env)
+
+        before = keymap()
+        # Only on this probe's private Xvfb. Occupy all candidate rows to
+        # prove that even the ASCII prefix is withheld when planning fails.
+        empty = [line.split()[1].decode() for line in before.splitlines()
+                 if len(line.split()) == 3 and int(line.split()[1]) > 8]
+        if not empty:
+            raise RuntimeError("fixture X server has no spare keycodes")
+
+        def fill(symbol):
+            subprocess.run(["xmodmap", "-"], env=env, check=True, text=True,
+                           input="".join(f"keycode {code} = {symbol}\n" for code in empty))
+
+        try:
+            fill("U8888")
+            rejected = execute('await app.typeText("abc中文");', error_code="keyboard_mapping_unsupported")
+            if rejected["effects"]["dispatch"] != {"not_dispatched": 1}:
+                raise RuntimeError(f"unexpected dispatch for exhausted keymap: {rejected}")
+        finally:
+            fill("")
+        if keymap() != before or json.loads(state.read_text())["value"] != "A😀BC":
+            raise RuntimeError("exhaustion changed the map or inserted a prefix")
+        token = "中文中A" + "".join(chr(0x4e00 + i) for i in range(40))
+        execute('await app.keypress("HOME");await app.keypress("RIGHT");')
+        execute(f"await app.typeText({json.dumps(token)});")
+        if keymap() != before:
+            raise RuntimeError("temporary Unicode mapping leaked")
+        poll(lambda: json.loads(state.read_text())["value"],
+             lambda value: value == "A" + token + "😀BC", "Unicode insertion and batch order")
         setter = execute("await app.setValue({selector:{role:'text_field',text:'Fixture entry'},value:'Native SET 😀'});")
         if not any(ack["confirmed"] == "element_value_set" for ack in setter["effects"].get("acknowledgements", [])):
             raise RuntimeError(f"native setValue readback did not confirm: {setter}")

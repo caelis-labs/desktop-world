@@ -10,6 +10,12 @@ The latter also retains the donor’s Victor Vannara and Francesco Bonacci MIT
 notices for adapted Windows source groups. Removing the SDK
 and upstream worker does not remove this source attribution.
 
+X11 Unicode insertion adapts spare-key selection, per-batch reuse and
+delayed restoration from [Cua Driver input](https://github.com/trycua/cua/tree/124394a63e809437434c0d48977e9e2dca89b39e/libs/cua-driver/rust/crates/platform-linux).
+The donor's LICENSE.md matches the retained
+[MIT license](packaging/third-party/cua-background-input/LICENSE) byte-for-byte.
+See the cross-platform provenance record for source hashes and changes.
+
 The macOS background input group additionally ports a selected Rust input/AX
 closure from CUA commit `b38360443960a6540685a9a5eb5407f10fe3d03b`. Its exact
 donor hashes and deliberate adaptations are recorded in

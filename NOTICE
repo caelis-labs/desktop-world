@@ -7,7 +7,9 @@ and script-engine mechanisms are adapted from trycua/cua commit
 85e2b1318bd77ccf3cfa88ccdf875a4bb7eaed19. The full CUA MIT notice and source
 mapping are retained in docs/native-source-provenance.md. DTW does not link
 the CUA SDK or package the CUA worker. See THIRD_PARTY_NOTICES.md for
-additional attribution.
+additional attribution. X11 Unicode text insertion also adapts CUA commit
+124394a63e809437434c0d48977e9e2dca89b39e (Copyright (c) 2026 Cua AI, Inc.,
+MIT). Its license is retained in packaging/third-party/cua-background-input/LICENSE.
 
 Earlier, removed DTW source revisions remain governed by the license notices
 that accompanied those revisions. This notice does not change their terms.

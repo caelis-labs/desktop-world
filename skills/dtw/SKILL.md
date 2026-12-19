@@ -30,9 +30,9 @@ in one script. DTW checks the confirmed editor again and handles foreground
 routing. Typing inserts at the current selection.
 
 On Linux X11, typeText preflights the whole string against keyboard group zero.
-For Unicode outside that mapping, only use setValue if the target advertises it
-and full replacement is intended. Verify with readText. For insertion or an
-unsupported editor, stop without changing the clipboard or keyboard layout.
+It can temporarily borrow unused, non-modifier keycodes for Unicode insertion.
+Keep the desktop idle and verify the inserted text. If no spare is available,
+stop. Only use an advertised setValue when full replacement is intended.
 
 ## Inspect
 
