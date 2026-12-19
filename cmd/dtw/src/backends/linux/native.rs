@@ -119,22 +119,56 @@ impl Drop for Lease {
         }
     }
 }
+fn diagnostic(code: &str, message: &str) -> Error {
+    Error::NativeFailure {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+fn exited() -> Error {
+    diagnostic(
+        "app_exited",
+        "Target process exited. Check effects independently before any further action.",
+    )
+}
+
+fn verify_process(expected: &AppInstance) -> Result<(), Error> {
+    if process_stamp(expected.pid)? != *expected {
+        return Err(Error::TargetChanged);
+    }
+    Ok(())
+}
+
 fn process_stamp(pid: u32) -> Result<AppInstance, Error> {
     let read = || {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .map_err(failed)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    exited()
+                } else {
+                    failed(e)
+                }
+            })
             .and_then(|text| {
-                text.rsplit_once(") ")
-                    .and_then(|(_, tail)| tail.split_whitespace().nth(19))
+                let (_, tail) = text
+                    .rsplit_once(") ")
+                    .ok_or_else(|| failed("Malformed process stat"))?;
+                if matches!(tail.split_whitespace().next(), Some("Z" | "X")) {
+                    return Err(exited());
+                }
+                tail.split_whitespace()
+                    .nth(19)
                     .and_then(|value| value.parse::<u64>().ok())
                     .ok_or_else(|| failed("Unreadable process start time"))
             })
     };
     let generation = read()?;
-    let path = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(failed)?;
+    let path = std::fs::read_link(format!("/proc/{pid}/exe"));
     if read()? != generation {
         return Err(Error::TargetChanged);
     }
+    let path = path.map_err(failed)?;
     Ok(AppInstance {
         identity: AppIdentity(path.to_string_lossy().into_owned()),
         pid,
@@ -310,9 +344,9 @@ impl Store {
     }
     fn validate(&mut self, target: &WindowTarget) -> Result<u32, Error> {
         let window = u32::try_from(target.native_id).map_err(failed)?;
+        verify_process(&target.app)?;
         if self.windows.get(&target.native_id) != Some(target)
             || self.owner(window)? != target.app.pid
-            || process_stamp(target.app.pid)? != target.app
             || self.marker(window, false)? != target.generation
             || !self.clients()?.contains(&window)
         {
@@ -420,7 +454,8 @@ impl Store {
                 && (bounds.y as i32) < (b.y as i32 + b.h as i32)
                 && bounds.y as i32 + bounds.h as i32 > b.y as i32
             {
-                return Err(failed(
+                return Err(diagnostic(
+                    "capture_occluded",
                     "Window is occluded; XGetImage pixels are not proven",
                 ));
             }
@@ -470,9 +505,7 @@ impl Store {
                 }
                 "windows" => {
                     let app = parse_app(&r["app"])?;
-                    if process_stamp(app.pid)? != app {
-                        return Err(Error::TargetChanged);
-                    }
+                    verify_process(&app)?;
                     // Only a proven foreign PID excludes a candidate. An unreadable
                     // owner, including a newly seen window, cannot prove absence.
                     let clients = self.clients()?;
@@ -720,8 +753,17 @@ impl Store {
         if per == 0 || map.keysyms.len() != per * count as usize {
             return Err(failed("Malformed X11 keyboard mapping"));
         }
+        Self::plan_keyboard(text, keys, min, per, &map.keysyms)
+    }
+    fn plan_keyboard(
+        text: Option<&str>,
+        keys: Option<&[String]>,
+        min: u8,
+        per: usize,
+        syms: &[u32],
+    ) -> Result<Vec<Vec<InputEvent>>, Error> {
         let lookup = |sym: u32| -> Result<(u8, bool), Error> {
-            for (row, values) in map.keysyms.chunks(per).enumerate() {
+            for (row, values) in syms.chunks(per).enumerate() {
                 for (i, value) in values.iter().take(2).enumerate() {
                     if *value == sym {
                         return Ok((min + row as u8, i == 1));
@@ -731,7 +773,7 @@ impl Store {
             Err(Error::NativeFailure {
                 code: "keyboard_mapping_unsupported".into(),
                 message: format!(
-                    "Keysym {sym:#x} is not in the current X11 mapping; no input was sent"
+                    "Keysym {sym:#x} is not in the current X11 mapping; no input was sent. For full replacement only, use setValue on a verified editable element and verify with readText. This cannot insert at the caret"
                 ),
             })
         };
@@ -834,7 +876,10 @@ impl Store {
         }
         self.validate(target)?;
         if !self.focus_owned(window)? {
-            return Err(failed("Exact target focus changed before the next segment"));
+            return Err(diagnostic(
+                "focus_changed",
+                "Exact target focus changed before the next segment",
+            ));
         }
         Ok(())
     }
@@ -914,12 +959,22 @@ impl Store {
         self.check_session()?;
         let window = self.validate(target)?;
         if !self.focus_owned(window)? {
-            return Err(failed("Exact target focus changed before dispatch"));
+            return Err(diagnostic(
+                "focus_changed",
+                "Exact target focus changed before dispatch",
+            ));
         }
         let _mutation = worker::begin(until)?;
         let mut held = HeldInputs::default();
         let mut drag = drag;
         for &(kind, detail, x, y) in events {
+            // Recheck even between modifier and key downs. Ups must still run.
+            if kind == KEY_PRESS_EVENT && !held.is_empty() {
+                if let Err(error) = self.input_boundary(target, window, until) {
+                    self.release_held(held.releases());
+                    return Err(error);
+                }
+            }
             if let Some((pixels, current)) = &mut drag {
                 let next = if kind == MOTION_NOTIFY_EVENT {
                     (x, y)
@@ -1192,4 +1247,34 @@ fn keysym(name: &str) -> Option<u32> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod linux_regressions {
+    use super::*;
+    #[test]
+    fn preflight_rejects_entire_unmapped_text() {
+        let map = [0xffe1, 0, 97, 65];
+        assert!(Store::plan_keyboard(Some("aA"), None, 8, 2, &map).is_ok());
+        for text in ["中文测试", "a中文A"] {
+            assert!(
+                matches!(Store::plan_keyboard(Some(text),None,8,2,&map),Err(Error::NativeFailure{code,message}) if code=="keyboard_mapping_unsupported" && message.contains("setValue"))
+            );
+        }
+    }
+    #[test]
+    fn reused_pid_does_not_match_a_prior_generation() {
+        let mut stamp = process_stamp(std::process::id()).unwrap();
+        verify_process(&stamp).unwrap();
+        stamp.generation = stamp.generation.wrapping_sub(1);
+        assert!(matches!(verify_process(&stamp), Err(Error::TargetChanged)));
+    }
+    #[test]
+    fn reaped_child_is_a_lifecycle_event() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        assert!(
+            matches!(process_stamp(child.id()),Err(Error::NativeFailure{code,..}) if code=="app_exited")
+        );
+    }
 }

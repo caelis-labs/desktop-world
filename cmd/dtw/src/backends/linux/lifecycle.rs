@@ -44,21 +44,54 @@ fn desktop_entry(text: &str) -> Option<Entry> {
     }
     let name = values.get("Name")?;
     let exec = values.get("Exec")?;
-    // Reject all quoting, escaping, field substitution and arguments, rather than
-    // implementing a second command parser. Never accept a command from exec JS.
-    if name.is_empty()
+    // No PATH lookup or shell expansion. Only omit a standalone file/URL
+    // field when launching with no documents.
+    let mut words = exec.split(' ');
+    let command = words.next()?;
+    if !matches!(words.next(), None | Some("%f" | "%F" | "%u" | "%U"))
+        || words.next().is_some()
+        || name.is_empty()
         || name.chars().any(char::is_control)
         || name.contains('\\')
-        || !exec.starts_with('/')
-        || !exec
+        || !command
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/_-.+".contains(&b))
     {
         return None;
     }
-    let executable = std::fs::canonicalize(exec).ok()?;
+    let bin = std::path::Path::new("/usr/bin");
+    let candidate = match command {
+        "kcalc" | "kwrite" => bin.join(command),
+        _ if std::path::Path::new(command).parent() == Some(bin) => PathBuf::from(command),
+        _ => return None,
+    };
+    let executable = std::fs::canonicalize(&candidate).ok()?;
+    if executable != candidate
+        || matches!(
+            executable.file_name()?.to_str()?,
+            "sh" | "bash"
+                | "dash"
+                | "zsh"
+                | "fish"
+                | "ksh"
+                | "env"
+                | "busybox"
+                | "csh"
+                | "tcsh"
+                | "mksh"
+                | "rbash"
+                | "pwsh"
+                | "nu"
+                | "xonsh"
+        )
+    {
+        return None;
+    }
     let metadata = std::fs::metadata(&executable).ok()?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+    if !metadata.is_file()
+        || metadata.permissions().mode() & 0o111 == 0
+        || metadata.permissions().mode() & 0o6022 != 0
+    {
         return None;
     }
     let mut header = [0; 4];
@@ -203,7 +236,7 @@ impl Store {
             })
             .collect();
         Ok(
-            json!({"apps":rows,"coverage":{"scope":if has_installed {"restricted_desktop_entries_and_running_x11"} else {"running_x11"},"installed":has_installed,"complete":false,"locations":["xdg_applications_top_level","running_local_x11_windows"],"read_error_codes":installed.gaps,"limitations":["installed entries require argument-free absolute ELF Exec; nested entries and other desktop-entry forms are excluded","running coverage requires XRes-proven local X11 windows; normal application quit is unsupported"]}}),
+            json!({"apps":rows,"coverage":{"scope":if has_installed {"restricted_desktop_entries_and_running_x11"} else {"running_x11"},"installed":has_installed,"complete":false,"locations":["xdg_applications_top_level","running_local_x11_windows"],"read_error_codes":installed.gaps,"limitations":["top-level entries only: direct /usr/bin ELF paths or bare kcalc/kwrite; only a trailing %f, %F, %u or %U may be omitted","running coverage requires XRes-proven local X11 windows; normal application quit is unsupported"]}}),
         )
     }
     pub(super) fn resolve_app(&mut self, r: &Value, until: Instant) -> Result<Value, Error> {
@@ -363,8 +396,36 @@ impl Store {
 mod tests {
     use super::*;
     #[test]
+    fn restricted_xdg_commands() {
+        let parse = |exec: &str| {
+            desktop_entry(&format!(
+                "[Desktop Entry]\nType=Application\nName=Test\nExec={exec}"
+            ))
+        };
+        for bad in [
+            "sh",
+            "/usr/bin/bash",
+            "kwrite %U %f",
+            "kcalc --flag",
+            "/tmp/kcalc",
+            "../kwrite",
+            "kwrite%U",
+            "env kcalc",
+            "kwrite %i",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
+        for command in ["kcalc", "kwrite %U", "/usr/bin/true %F"] {
+            let path = PathBuf::from("/usr/bin").join(command.split(' ').next().unwrap());
+            if path.exists() {
+                assert_eq!(parse(command).unwrap().executable, path);
+            }
+        }
+    }
+
+    #[test]
     fn rejects_command_parsing_and_non_application_entries() {
-        let executable = std::fs::read_link("/proc/self/exe").unwrap();
+        let executable = PathBuf::from("/usr/bin/true");
         let entry = format!(
             "[Desktop Entry]\nType=Application\nName=Fixture\nExec={}\n",
             executable.display()
@@ -372,7 +433,7 @@ mod tests {
         assert!(desktop_entry(&entry).is_some());
         for suffix in [
             " --flag",
-            " %U",
+            " %U --flag",
             ";touch",
             "\\ argument",
             "\"",

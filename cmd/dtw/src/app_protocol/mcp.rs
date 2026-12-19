@@ -223,11 +223,27 @@ fn result(mut reply: Reply, json_output: bool, returned_action: bool) -> CallToo
 }
 
 pub fn tools() -> Value {
+    let serial="Serialize apps/exec on one connection, including reads. busy queues nothing. Wait for settlement. Never replay unknown dispatch.";
     let read = json!({"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true});
     json!([
-        {"name":"apps","description":"Find installed or running desktop apps by name or identifier. Copy the returned app value into exec to inspect or operate that app. For another page pass next as offset and copy snapshot with the same query and state.","inputSchema":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"state":{"type":"string","enum":["all","running","stopped"]},"offset":{"type":"integer","minimum":0},"snapshot":{"type":"string","minLength":1,"maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},"annotations":read},
-        {"name":"exec","description":"Run one app script. Await each step. Use await app.look() to inspect, await app.click(id) to act. On macOS, click an editor then await app.typeText('text') in the same script. Omit return for the updated view. Use await app.capture() for pixels. Screenshots can resize automatically. Use coordinates relative to the returned image. Read the dtw Skill for usage.",
+        {"name":"apps","description":format!("Find installed or running desktop apps by name or identifier. Copy the returned app value into exec to inspect or operate that app. For another page pass next as offset and copy snapshot with the same query and state. {serial}"),"inputSchema":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"state":{"type":"string","enum":["all","running","stopped"]},"offset":{"type":"integer","minimum":0},"snapshot":{"type":"string","minLength":1,"maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},"annotations":read},
+        {"name":"exec","description":format!("Run one app script. Await each step. Use await app.look() to inspect, await app.click(id) to act. On macOS, click an editor then await app.typeText('text') in the same script. Omit return for the updated view. Use await app.capture() for pixels. Screenshots can resize automatically. Use coordinates relative to the returned image. Read the dtw Skill for usage. {serial}"),
             "inputSchema":{"type":"object","additionalProperties":false,"properties":{"app":app_id::schema(),"source":{"type":"string","minLength":1,"maxLength":65536,"description":"Async JavaScript function body; await app operations sequentially. No imports, filesystem, network or process APIs."}},"required":["app","source"]},
             "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}}
     ])
+}
+
+#[test]
+fn both_tools_explain_serial_access() {
+    for tool in tools().as_array().unwrap() {
+        let description = tool["description"].as_str().unwrap();
+        for phrase in [
+            "Serialize apps/exec",
+            "including reads",
+            "busy queues nothing",
+            "Never replay unknown dispatch",
+        ] {
+            assert!(description.contains(phrase));
+        }
+    }
 }

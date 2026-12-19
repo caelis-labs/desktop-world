@@ -1127,3 +1127,43 @@ fn a_failed_look_cursor_drops_the_same_scripts_pending_image() {
         assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 1);
     }
 }
+
+#[test]
+fn linux_occlusion_keeps_structure_without_focus_or_stale_pixels() {
+    for reason in [
+        "atspi_bus_unavailable",
+        "atspi_app_not_found",
+        "atspi_window_unproven",
+        "atspi_interface_unavailable",
+    ] {
+        let (server, backend) = scene_agent();
+        assert!(scene_exec(&server, "await app.capture()").image.is_some());
+        backend
+            .semantic_errors
+            .lock()
+            .unwrap()
+            .push_back(Some(Error::NativeFailure {
+                code: reason.into(),
+                message: "Unavailable".into(),
+            }));
+        backend
+            .base
+            .0
+            .model
+            .lock()
+            .unwrap()
+            .capture_errors
+            .push_back(Error::NativeFailure {
+                code: "capture_occluded".into(),
+                message: "Overlap".into(),
+            });
+        let reply = scene_exec(&server, "return await app.look()");
+        assert!(!reply.is_error && reply.image.is_none(), "{}", reply.data);
+        let view = &reply.data["value"]["view"];
+        assert_eq!(view["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(view["semantics"]["reason"], reason);
+        assert_eq!(view["image"]["error"]["code"], "capture_occluded");
+        assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 0);
+        assert!(scene_exec(&server, "await app.capture()").image.is_some());
+    }
+}
