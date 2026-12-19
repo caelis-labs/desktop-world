@@ -17,11 +17,21 @@ pub(super) fn register(
     }
 }
 
+pub(in crate::package) struct DirectoryLock(std::fs::File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent fork may retain the same open file description until
+        // exec. Release our lock now, even if that child hasn't closed it yet.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) fn check_registration(
     registered: &Value,
     workspace: &Path,
     install: &Value,
-) -> Option<std::fs::File> {
+) -> Option<DirectoryLock> {
     #[cfg(unix)]
     return supported::check_registration(registered, workspace, install);
     #[cfg(not(unix))]
@@ -38,7 +48,7 @@ mod supported {
         backup, cli::HostCli, home, host_action, manual_registration, package_path, variable_set,
         verify_live,
     };
-    use super::{action, Mode, Path, Value};
+    use super::{action, DirectoryLock, Mode, Path, Value};
     use serde_json::json;
     use std::{
         collections::BTreeMap,
@@ -197,13 +207,13 @@ mod supported {
         registered: &Value,
         workspace: &Path,
         install: &Value,
-    ) -> Option<fs::File> {
+    ) -> Option<DirectoryLock> {
         let home = default_home()?;
         let desired = Pair::managed(package_path(install).ok()?, install)?;
         check_config(&home, workspace, Path::new(registered.as_str()?), &desired)
     }
 
-    fn check_config(home: &Path, cwd: &Path, path: &Path, desired: &Pair) -> Option<fs::File> {
+    fn check_config(home: &Path, cwd: &Path, path: &Path, desired: &Pair) -> Option<DirectoryLock> {
         let dir = home.join(".config/opencode");
         let uid = unsafe { libc::geteuid() };
         if path != dir.join(FILE) || directory_ok(&home.join(".config"), uid) != Some(true) {
@@ -392,7 +402,7 @@ mod supported {
         Some(attr.is_dir() && owned(&attr, uid))
     }
 
-    fn lock_config_directory(dir: &Path, uid: u32) -> Option<fs::File> {
+    fn lock_config_directory(dir: &Path, uid: u32) -> Option<DirectoryLock> {
         let lock = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -402,7 +412,7 @@ mod supported {
             return None;
         }
         lock.try_lock().ok()?;
-        Some(lock)
+        Some(DirectoryLock(lock))
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -718,6 +728,26 @@ mod supported {
         }
 
         #[test]
+        fn readback_after_unlock_with_an_inherited_descriptor() {
+            let home = TestHome::new();
+            let desired = pair("dtw", "new");
+            let path = home.file();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, desired.document()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let readback = || check_config(&home.0, &home.0, &path, &desired);
+            let guard = readback().unwrap();
+            // Like a concurrent fork before exec, dup retains the open file description.
+            let inherited = guard.0.try_clone().unwrap();
+            std::thread::scope(|scope| {
+                assert!(scope.spawn(|| readback().is_none()).join().unwrap());
+                drop(guard);
+                assert!(scope.spawn(|| readback().is_some()).join().unwrap());
+            });
+            drop(inherited);
+        }
+
+        #[test]
         fn failed_reload_leaves_the_edit_and_private_backup_for_manual_reload() {
             let home = TestHome::new();
             let old = pair("dtw", "old");
@@ -734,8 +764,6 @@ mod supported {
             assert_eq!(result["next"], RELOAD);
             assert_eq!(result["next_action"], "reload_host");
             assert_eq!(result["config_path"], json!(path));
-            assert!(check_config(&home.0, &home.0, &path, &new).is_some());
-            assert!(check_config(&home.0, &home.0, &path, &old).is_none());
             let backup = Path::new(result["backup"].as_str().unwrap());
             assert_eq!(fs::read_to_string(backup).unwrap(), original);
             assert_eq!(fs::metadata(backup).unwrap().mode() & 0o777, 0o600);
@@ -747,6 +775,10 @@ mod supported {
                     .replace(&old.executable, &new.executable)
                     .replace(&old.skill, &new.skill)
             );
+            assert!(default_scope(&home.0, &home.0));
+            assert!(config_matches(&path, unsafe { libc::geteuid() }, &new));
+            assert!(check_config(&home.0, &home.0, &path, &new).is_some());
+            assert!(check_config(&home.0, &home.0, &path, &old).is_none());
             let recorded = json!({"path":backup,"sha256":result["backup_sha256"]});
             let remove = || backup::remove_at(&home.0, "opencode", &recorded);
             let moved = backup.with_extension("saved");
