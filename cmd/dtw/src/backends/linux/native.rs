@@ -1,5 +1,5 @@
 //! Narrow adaptation of CUA 0.38.0's XRes ownership, XGetImage and XTest path.
-//! No shell tools, clipboard writes, temporary keymap edits or Wayland fallback.
+//! No shell tools, clipboard writes or Wayland fallback. See unicode.rs for temporary mappings.
 use super::{client_pid::*, session, worker};
 #[path = "atspi.rs"]
 mod atspi;
@@ -7,6 +7,8 @@ mod atspi;
 mod inventory;
 #[path = "lifecycle.rs"]
 mod lifecycle;
+#[path = "unicode.rs"]
+pub(super) mod unicode;
 use crate::backends::input_sequence::{self, Cleanup, HeldInput, HeldInputs, Step};
 use x11rb::errors::ReplyError;
 type InputEvent = (u8, u8, i16, i16);
@@ -735,33 +737,11 @@ impl Store {
         }
         Err(Error::TargetChanged)
     }
-    fn keyboard(
-        &self,
-        text: Option<&str>,
-        keys: Option<&[String]>,
-    ) -> Result<Vec<Vec<InputEvent>>, Error> {
-        let setup = self.conn.setup();
-        let min = setup.min_keycode;
-        let count = setup.max_keycode - min + 1;
-        let map = self
-            .conn
-            .get_keyboard_mapping(min, count)
-            .map_err(failed)?
-            .reply()
-            .map_err(failed)?;
+    fn keyboard(&self, keys: &[String]) -> Result<Vec<Vec<InputEvent>>, Error> {
+        let min = self.conn.setup().min_keycode;
+        let map = unicode::keyboard(&self.conn)?;
         let per = map.keysyms_per_keycode as usize;
-        if per == 0 || map.keysyms.len() != per * count as usize {
-            return Err(failed("Malformed X11 keyboard mapping"));
-        }
-        Self::plan_keyboard(text, keys, min, per, &map.keysyms)
-    }
-    fn plan_keyboard(
-        text: Option<&str>,
-        keys: Option<&[String]>,
-        min: u8,
-        per: usize,
-        syms: &[u32],
-    ) -> Result<Vec<Vec<InputEvent>>, Error> {
+        let syms = &map.keysyms;
         let lookup = |sym: u32| -> Result<(u8, bool), Error> {
             for (row, values) in syms.chunks(per).enumerate() {
                 for (i, value) in values.iter().take(2).enumerate() {
@@ -773,59 +753,30 @@ impl Store {
             Err(Error::NativeFailure {
                 code: "keyboard_mapping_unsupported".into(),
                 message: format!(
-                    "Keysym {sym:#x} is not in the current X11 mapping; no input was sent. For full replacement only, use setValue on a verified editable element and verify with readText. This cannot insert at the caret"
+                    "Keysym {sym:#x} is not in the current X11 mapping; no input was sent"
                 ),
             })
         };
-        let mut segments = Vec::new();
-        let shift = lookup(0xffe1)?.0;
-        if let Some(text) = text {
-            if !input_sequence::valid_text(text, false) {
-                return Err(failed("Text exceeds the UTF-8/encoded input contract"));
-            }
-            for c in input_sequence::normalized_text(text).chars() {
-                let mut events = Vec::new();
-                let sym = match c {
-                    '\n' | '\r' => 0xff0d,
-                    '\t' => 0xff09,
-                    _ if (c as u32) <= 255 => c as u32,
-                    _ => 0x01000000 | c as u32,
-                };
-                let (code, shifted) = lookup(sym)?;
-                if shifted {
-                    events.push((KEY_PRESS_EVENT, shift, 0, 0));
-                }
-                events.push((KEY_PRESS_EVENT, code, 0, 0));
-                events.push((KEY_RELEASE_EVENT, code, 0, 0));
-                if shifted {
-                    events.push((KEY_RELEASE_EVENT, shift, 0, 0));
-                }
-                segments.push(events);
-            }
+        let mut events = Vec::new();
+        if keys.is_empty() || keys.len() > 16 {
+            return Err(failed("Chord needs 1..16 keys"));
         }
-        if let Some(keys) = keys {
-            let mut events = Vec::new();
-            if keys.is_empty() || keys.len() > 16 {
-                return Err(failed("Chord needs 1..16 keys"));
+        let mut codes = Vec::new();
+        for name in keys {
+            let sym = keysym(name).ok_or(Error::UnsupportedCapability)?;
+            let (code, shifted) = lookup(sym)?;
+            if shifted || codes.contains(&code) {
+                return Err(Error::UnsupportedCapability);
             }
-            let mut codes = Vec::new();
-            for name in keys {
-                let sym = keysym(name).ok_or(Error::UnsupportedCapability)?;
-                let (code, shifted) = lookup(sym)?;
-                if shifted || codes.contains(&code) {
-                    return Err(Error::UnsupportedCapability);
-                }
-                codes.push(code);
-            }
-            for code in &codes {
-                events.push((KEY_PRESS_EVENT, *code, 0, 0));
-            }
-            for code in codes.iter().rev() {
-                events.push((KEY_RELEASE_EVENT, *code, 0, 0));
-            }
-            segments.push(events);
+            codes.push(code);
         }
-        Ok(segments)
+        for code in &codes {
+            events.push((KEY_PRESS_EVENT, *code, 0, 0));
+        }
+        for code in codes.iter().rev() {
+            events.push((KEY_RELEASE_EVENT, *code, 0, 0));
+        }
+        Ok(vec![events])
     }
     fn idle_input(&self, text: bool) -> Result<(), Error> {
         let held = self
@@ -1043,7 +994,16 @@ impl Store {
             let mut drag_path = Vec::new();
             let mut scroll = None;
             match op {
-                "typeText" => segments = self.keyboard(Some(string(r, "text")?), None)?,
+                "typeText" => {
+                    return self.type_text(
+                        string(r, "text")?,
+                        &target,
+                        window,
+                        &_lease,
+                        until,
+                        &mut dispatched,
+                    )
+                }
                 "keypress" => {
                     let keys = r["keys"]
                         .as_array()
@@ -1055,7 +1015,7 @@ impl Store {
                                 .ok_or(Error::InvalidObservation)
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    segments = self.keyboard(None, Some(&keys))?;
+                    segments = self.keyboard(&keys)?;
                 }
                 "click" => {
                     if r.get("modifiers").is_some() || r["button"] == "middle" {
@@ -1252,16 +1212,6 @@ fn keysym(name: &str) -> Option<u32> {
 #[cfg(test)]
 mod linux_regressions {
     use super::*;
-    #[test]
-    fn preflight_rejects_entire_unmapped_text() {
-        let map = [0xffe1, 0, 97, 65];
-        assert!(Store::plan_keyboard(Some("aA"), None, 8, 2, &map).is_ok());
-        for text in ["中文测试", "a中文A"] {
-            assert!(
-                matches!(Store::plan_keyboard(Some(text),None,8,2,&map),Err(Error::NativeFailure{code,message}) if code=="keyboard_mapping_unsupported" && message.contains("setValue"))
-            );
-        }
-    }
     #[test]
     fn reused_pid_does_not_match_a_prior_generation() {
         let mut stamp = process_stamp(std::process::id()).unwrap();

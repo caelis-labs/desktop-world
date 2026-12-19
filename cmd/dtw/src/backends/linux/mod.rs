@@ -17,7 +17,7 @@ impl PlatformContract for Platform {
         "Wayland and XWayland are unsupported",
         "capture requires an unobstructed client window; app quit is unsupported",
         "launch is limited to trusted absolute ELF paths in XDG entries; trusted /usr/share/applications entries also allow /usr/bin bare names and one trailing %f/%F/%u/%U",
-        "text input is limited to characters in keyboard group zero with no active group switch or text-altering modifiers",
+        "text uses keyboard group zero and may temporarily borrow empty non-modifier keycodes for Unicode; verify insertion",
         "input establishes foreground focus and uses the shared pointer and keyboard",
         "AT-SPI semantics require a matching single X11 window, local accessibility bus, and toolkit support",
         "pointer gestures stay within one visible client window",

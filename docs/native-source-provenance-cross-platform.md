@@ -31,7 +31,7 @@ This is a source record, not a Windows/Linux runtime or release acceptance claim
 - `backends/linux`: experimental local X11/EWMH inventory and XRes 1.2 process
   proof, `/proc` process birth, unoccluded XGetImage client PNG, XTest clicks,
   focus, mapped text, chords and scroll. Wayland and XWayland are explicitly
-  rejected; there is no portal, shell helper, AT-SPI, clipboard or keymap fallback.
+  rejected. The Unicode follow-up below extends the original mapped-text path.
 - The pure `linux/client_pid.rs` is copied intact, including its eight ownership
   tests. Other files adapt the donor mechanisms into DTW's contracts; they are
   not wholesale copies of upstream tools or a claim of upstream behavior parity.
@@ -156,9 +156,31 @@ dispatches no target keystrokes; failed detach preserves cleanup failure. The
 upstream reserved-key foreground assistance is not transplanted.
 X11 requires native local X11,
 XInput 2, 32-bit little-endian TrueColor pixels and proven ownership from XRes (not merely
-_NET_WM_PID); only characters present in the current keyboard map can be typed.
+_NET_WM_PID).
 Only keyboard group zero is accepted for text; active alternate groups or
 modifiers and unsupported characters are rejected before injection.
+
+## X11 Unicode insertion
+
+Copyright (c) 2026 Cua AI, Inc., MIT, commit 124394a63e809437434c0d48977e9e2dca89b39e.
+Files under libs/cua-driver/rust/crates/platform-linux and SHA-256 digests:
+
+- src/input/mod.rs — db49934b0989eafa2b7787e02c7b7708b58e65677bfe02ff6bcfd888f9b11010
+- tests/key_input_x11.rs — 3fee90bac700e65ef153f5bf87f58d4f50c047b74c5494800bd590cc28ddf530
+
+The adaptation follows type_text_in_spare_batches, text_keycode and
+reserve_spare_keycode for high-to-low empty rows above code 8, all-level
+Unicode bindings, repeated characters and batch boundaries. The isolated
+GTK probe adapts the restoration and exhaustion cases. DTW retains its own
+XTest segment accounting, foreground validation and per-user input lease.
+It excludes modifier rows and plans the entire string before activation.
+A separate process running the same image holds the lease and restores on
+socket EOF. A short server grab protects compare/change only.
+
+Qt did not reliably return observable _NET_WM_PING replies in the isolated
+KWin fixture. DTW allows 40 ms for mapping propagation and keeps the donor's
+150 ms idle grace before restoration. These delays cannot guarantee lookup
+by a stalled client. A normal dispatch still needs content readback.
 
 ## Windows keyboard queue follow-up (2026-11-01)
 

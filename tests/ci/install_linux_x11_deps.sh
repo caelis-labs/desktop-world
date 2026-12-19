@@ -9,7 +9,7 @@ sudo apt-get update -o Acquire::Retries=3 -o Acquire::Languages=none
 sudo apt-get install -y --no-install-recommends \
   -o Acquire::Retries=3 \
   -o Dir::Cache::archives="$cache_dir" \
-  xvfb x11-utils openbox tk \
+  xvfb x11-utils x11-xserver-utils openbox tk \
   libx11-dev dbus-bin dbus-daemon libglib2.0-bin at-spi2-core python3-gi gir1.2-gtk-3.0
 sudo rm -rf "$cache_dir/lock" "$cache_dir/partial"
 sudo chown -R "$(id -u):$(id -g)" "$cache_dir"

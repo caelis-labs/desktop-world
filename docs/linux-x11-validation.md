@@ -133,7 +133,9 @@ desktop, lock-screen and Wayland behavior require separate evidence.
 
 Run the probes on the managed executable. Use the Python interpreter with the
 distribution's GTK 3 GI bindings. AT-SPI also needs D-Bus, its activation
-environment helper and the installed registry. The lifecycle probe compiles a
+environment helper and the installed registry. Install xmodmap for the private
+Unicode insertion, spare exhaustion and keyboard restoration checks. The
+lifecycle probe compiles a
 small native X11 fixture and registers it in a private XDG directory. Both use
 private Xvfb/Openbox (or KWin) displays.
 
