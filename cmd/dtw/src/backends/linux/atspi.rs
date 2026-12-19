@@ -495,6 +495,10 @@ impl Store {
             .ok_or(Error::StaleObservation)?;
         let result = (|| {
             let current = self.verify_element(&target, &query, element, until)?;
+            // Password text is forbidden even if the toolkit exposes Text.
+            if current.role == PASSWORD_TEXT {
+                return Err(Error::UnsupportedCapability);
+            }
             if !current.text {
                 return Err(missing_interface());
             }
