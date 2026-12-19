@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.4](https://github.com/caelis-labs/desktop-world/compare/v0.7.3...v0.7.4) (2026-12-19)
+
+
+### Bug Fixes
+
+* improve Linux X11 lifecycle, observation, discovery and input diagnostics ([#169](https://github.com/caelis-labs/desktop-world/issues/169)) ([ad9bf74](https://github.com/caelis-labs/desktop-world/commit/ad9bf7460dd7e66bd484dbe6dc1eceaee48edfbd))
+* insert Unicode at the X11 caret with guarded spare keycodes ([#171](https://github.com/caelis-labs/desktop-world/issues/171)) ([23b31f2](https://github.com/caelis-labs/desktop-world/commit/23b31f2d09e07ae5d3af52714bc4faebc284531a))
+
 ## [0.7.3](https://github.com/caelis-labs/desktop-world/compare/v0.7.2...v0.7.3) (2026-12-18)
 
 
