@@ -26,11 +26,33 @@ fn trusted_owner(m: &std::fs::Metadata, system_only: bool) -> bool {
         && (m.uid() == 0 || (!system_only && m.uid() == unsafe { libc::geteuid() }))
 }
 
-fn trusted_path(path: &Path, system_only: bool) -> bool {
-    path.ancestors().all(|part| {
-        std::fs::symlink_metadata(part)
-            .is_ok_and(|m| !m.is_symlink() && trusted_owner(&m, system_only))
-    })
+// A root-owned sticky directory protects an existing private directory
+// from replacement by other users. Never accept a loose executable or
+// symlink directly in that shared directory.
+fn trusted_chain(path: &Path, system_only: bool, canonical: bool) -> bool {
+    let mut private_child = false;
+    for part in path.ancestors() {
+        let Ok(m) = std::fs::symlink_metadata(part) else {
+            return false;
+        };
+        if m.is_symlink() {
+            if canonical
+                || !std::fs::metadata(part).is_ok_and(|target| trusted_owner(&target, system_only))
+            {
+                return false;
+            }
+            private_child = false;
+            continue;
+        }
+        let protected =
+            !system_only && private_child && m.is_dir() && m.uid() == 0 && m.mode() & 0o1000 != 0;
+        if !trusted_owner(&m, system_only) && !protected {
+            return false;
+        }
+        private_child =
+            m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0;
+    }
+    true
 }
 
 fn shell_or_wrapper(name: &str) -> bool {
@@ -70,18 +92,13 @@ fn resolve_executable(command: &str, system_entry: bool) -> Option<PathBuf> {
     };
     // Check the original directory chain too. A link placed in a shared
     // writable directory must not choose an otherwise trusted target.
-    if !bare
-        && !candidate
-            .parent()?
-            .ancestors()
-            .all(|dir| std::fs::metadata(dir).is_ok_and(|m| trusted_owner(&m, false)))
-    {
+    if !bare && !trusted_chain(candidate.parent()?, false, false) {
         return None;
     }
     let executable = std::fs::canonicalize(&candidate).ok()?;
     if (bare && executable.parent() != Some(bin))
         || shell_or_wrapper(executable.file_name()?.to_str()?)
-        || !trusted_path(&executable, bare)
+        || !trusted_chain(&executable, bare, true)
     {
         return None;
     }
@@ -174,8 +191,8 @@ fn installed(until: Instant) -> Result<Installed, Error> {
             continue;
         }
         let directory = root.join("applications");
-        let system_directory =
-            directory == Path::new("/usr/share/applications") && trusted_path(&directory, true);
+        let system_directory = directory == Path::new("/usr/share/applications")
+            && trusted_chain(&directory, true, true);
         let files = match std::fs::read_dir(directory) {
             Ok(files) => files,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -495,6 +512,23 @@ mod tests {
                 assert_eq!(parse(command).unwrap().executable, path);
             }
         }
+    }
+
+    #[test]
+    fn private_directory_under_sticky_tmp_preserves_absolute_exec() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = Path::new("/tmp").join(format!("dtw-private-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let binary = dir.join("fixture");
+        std::fs::copy("/usr/bin/true", &binary).unwrap();
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Fixture\nExec={}",
+            binary.display()
+        );
+        let result = desktop_entry(&entry, false);
+        std::fs::remove_file(&binary).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(result.unwrap().executable, binary);
     }
 
     #[test]

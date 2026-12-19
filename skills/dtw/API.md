@@ -97,7 +97,9 @@ the same call.
   Use the returned canonical executable path. `look()` can start a stopped
   entry declaring an unquoted absolute ELF path. Symlinks resolve to the
   canonical executable. The target and its ancestors must be owned by root
-  or the current user and must not be group- or world-writable.
+  or the current user and must not be group- or world-writable. A root-owned
+  sticky directory such as /tmp may contain a private user-owned directory
+  (0700) holding the executable. Loose executables in /tmp remain excluded.
   Trusted root-owned entries in `/usr/share/applications` also support bare
   names resolved within `/usr/bin` without PATH lookup, and one optional
   trailing `%f`, `%F`, `%u` or `%U` omitted on launch without documents.
