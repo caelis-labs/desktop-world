@@ -256,8 +256,11 @@ after 500 {
 
     readback(["0", "", "", "0", "0", "0", "0"])
     looked = operation("look", {"full": True})["view"]
+    # Isolated Xvfb deliberately has no session bus. The real Xlib-only
+    # fixture has no accessible registration on the desktop bus.
+    reason = "atspi_bus_unavailable" if mode == "xvfb" else "atspi_app_not_found"
     if ([w["title"] for w in looked["windows"]] != ["DTW owned X11 fixture"]
-            or looked["elements"] or looked["semantics"].get("reason") != "unsupported_capability"):
+            or looked["elements"] or looked["semantics"].get("reason") != reason or looked["semantics"]["complete"] is not False):
         raise RuntimeError(f"unexpected X11 metadata: {looked}")
     initial = capture()
     execute("await app.move({x:-1,y:0});", error_code="invalid_arguments")

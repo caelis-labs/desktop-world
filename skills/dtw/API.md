@@ -95,8 +95,15 @@ the same call.
 - Linux X11 reports running windows and eligible top-level XDG desktop entries.
   Coverage is partial and `installed:false` indicates running-only results.
   Use the returned canonical executable path. `look()` can start a stopped
-  entry if it declares a single unquoted, absolute ELF executable with no
-  arguments or field codes. Terminal and D-Bus activated entries are excluded.
+  entry declaring an unquoted absolute ELF path. Symlinks resolve to the
+  canonical executable. The target and its ancestors must be owned by root
+  or the current user and must not be group- or world-writable. A root-owned
+  sticky directory such as /tmp may contain a private user-owned directory
+  (0700) holding the executable. Loose executables in /tmp remain excluded.
+  Trusted root-owned entries in `/usr/share/applications` also support bare
+  names resolved within `/usr/bin` without PATH lookup, and one optional
+  trailing `%f`, `%F`, `%u` or `%U` omitted on launch without documents.
+  Terminal, D-Bus activated, setuid/setgid and shell commands are excluded.
 - Provider identity is sent once as `serverInfo.description` at MCP initialization.
   The platform sections below describe native support.
 
@@ -554,7 +561,17 @@ or `setValue`. `setValue` uses the native editable-text interface and confirms
 the value when readback matches. Native `click` invokes a proven, enabled press
 action. Each new semantic observation issues fresh element IDs, so select from
 the latest observation. Multiple windows, missing AT-SPI or an unproven match
-leave semantics unavailable. Continue with a capture if pixels can be proven.
+leave semantics unavailable. Check the reason before continuing.
+- `atspi_bus_unavailable` indicates a local bus or registry failure.
+- `atspi_app_not_found` means no matching PID registered on that bus.
+- `atspi_window_unproven` means window identity could not be verified.
+- `atspi_interface_unavailable` indicates a required interface or action is unavailable.
+
+When `look` falls back to pixels, `image.error.code=capture_occluded` retains
+the window inventory without an image. Uncover the target before capturing.
+After input, `app_exited` describes process lifetime and `focus_changed`
+indicates loss of the exact destination. Neither confirms an action's effect.
+Check dispatch and verify independently. Never replay unknown input.
 
 `capture` requires unobstructed client pixels. X11 provides foreground focus,
 coordinate click, hover, same-window content drag, wheel and mapped keyboard

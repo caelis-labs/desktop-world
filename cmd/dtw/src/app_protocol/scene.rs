@@ -178,6 +178,10 @@ fn semantic_fallback(code: &str) -> bool {
     matches!(
         code,
         "ax_unavailable"
+            | "atspi_bus_unavailable"
+            | "atspi_window_unproven"
+            | "atspi_interface_unavailable"
+            | "atspi_app_not_found"
             | "children_unavailable"
             | "semantic_not_ready"
             | "semantic_window_unavailable"
@@ -207,6 +211,7 @@ fn terminal_read_error(code: &str) -> bool {
             | "desktop_unavailable"
             | "permission_required"
             | "permission_denied"
+            | "app_exited"
             | "app_changed"
             | "wrong_app"
             | "wrong_provider"

@@ -103,14 +103,32 @@ fn connect(address: &str) -> Result<Connection, Error> {
         .map_err(failed)
 }
 
+fn unavailable() -> Error {
+    diagnostic(
+        "atspi_bus_unavailable",
+        "Local accessibility bus or registry unavailable",
+    )
+}
+fn unproven() -> Error {
+    diagnostic(
+        "atspi_window_unproven",
+        "Cannot uniquely match the accessible window",
+    )
+}
+fn missing_interface() -> Error {
+    diagnostic(
+        "atspi_interface_unavailable",
+        "Required accessible interface or action unavailable",
+    )
+}
+
 fn bus() -> Result<Connection, Error> {
-    let address =
-        std::env::var("DBUS_SESSION_BUS_ADDRESS").map_err(|_| Error::UnsupportedCapability)?;
-    let session = connect(&address).map_err(|_| Error::UnsupportedCapability)?;
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").map_err(|_| unavailable())?;
+    let session = connect(&address).map_err(|_| unavailable())?;
     let address: String = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
         .and_then(|proxy| proxy.call("GetAddress", &()))
-        .map_err(|_| Error::UnsupportedCapability)?;
-    connect(&address).map_err(|_| Error::UnsupportedCapability)
+        .map_err(|_| unavailable())?;
+    connect(&address).map_err(|_| unavailable())
 }
 
 fn proxy<'a>(
@@ -118,7 +136,8 @@ fn proxy<'a>(
     node: &'a Node,
     interface: &'static str,
 ) -> Result<Proxy<'a>, Error> {
-    Proxy::new(connection, node.0.as_str(), node.1.as_str(), interface).map_err(failed)
+    Proxy::new(connection, node.0.as_str(), node.1.as_str(), interface)
+        .map_err(|_| missing_interface())
 }
 
 fn property(
@@ -262,15 +281,15 @@ impl Store {
                 .map_state
                 != MapState::VIEWABLE
         {
-            return Err(Error::UnsupportedCapability);
+            return Err(unproven());
         }
         let registry = (
             "org.a11y.atspi.Registry".into(),
             OwnedObjectPath::try_from(ROOT).map_err(failed)?,
         );
-        let apps = children(connection, &registry).map_err(|_| Error::UnsupportedCapability)?;
+        let apps = children(connection, &registry).map_err(|_| unavailable())?;
         if apps.len() > MAX_NODES {
-            return Err(Error::UnsupportedCapability);
+            return Err(unproven());
         }
         let dbus = Proxy::new(
             connection,
@@ -278,7 +297,7 @@ impl Store {
             "/org/freedesktop/DBus",
             "org.freedesktop.DBus",
         )
-        .map_err(failed)?;
+        .map_err(|_| unavailable())?;
         let mut matching = None;
         for app in apps {
             check(until)?;
@@ -287,14 +306,19 @@ impl Store {
             }
             let pid: zbus::Result<u32> =
                 dbus.call("GetConnectionUnixProcessID", &(app.0.as_str(),));
-            if pid.ok() == Some(target.app.pid) && matching.replace(app).is_some() {
-                return Err(Error::UnsupportedCapability);
+            if pid.map_err(|_| unproven())? == target.app.pid && matching.replace(app).is_some() {
+                return Err(unproven());
             }
         }
-        let app = matching.ok_or(Error::UnsupportedCapability)?;
-        let mut roots = children(connection, &app)?;
+        let app = matching.ok_or_else(|| {
+            diagnostic(
+                "atspi_app_not_found",
+                "No matching application on this accessibility bus",
+            )
+        })?;
+        let mut roots = children(connection, &app).map_err(|_| unproven())?;
         if roots.len() != 1 || roots[0].0 != app.0 {
-            return Err(Error::UnsupportedCapability);
+            return Err(unproven());
         }
         let root = roots.remove(0);
         let role: u32 = proxy(connection, &root, ACCESSIBLE)?
@@ -303,19 +327,25 @@ impl Store {
         let flags = state(connection, &root)?;
         if !matches!(role, FRAME | DIALOG | WINDOW) || !has(flags, SHOWING) || !has(flags, VISIBLE)
         {
-            return Err(Error::UnsupportedCapability);
+            return Err(unproven());
         }
         let mut title = self.property(window, "_NET_WM_NAME")?;
         if title.value.is_empty() {
             title = self.property(window, "WM_NAME")?;
         }
-        let title = std::str::from_utf8(&title.value).map_err(|_| Error::UnsupportedCapability)?;
-        if title.is_empty() || title != name(connection, &root)? {
-            return Err(Error::UnsupportedCapability);
+        let title = std::str::from_utf8(&title.value).map_err(|_| unproven())?;
+        if title.is_empty() || title != name(connection, &root).map_err(|_| unproven())? {
+            return Err(unproven());
+        }
+        let interfaces: Vec<String> = proxy(connection, &root, ACCESSIBLE)?
+            .call("GetInterfaces", &())
+            .map_err(|_| missing_interface())?;
+        if !interfaces.iter().any(|v| v == "org.a11y.atspi.Component") {
+            return Err(missing_interface());
         }
         let extents: (i32, i32, i32, i32) = proxy(connection, &root, "org.a11y.atspi.Component")?
             .call("GetExtents", &(0u32,))
-            .map_err(|_| Error::UnsupportedCapability)?;
+            .map_err(|_| unproven())?;
         let bounds_match = |bounds: Bounds| {
             extents
                 == (
@@ -326,7 +356,7 @@ impl Store {
                 )
         };
         if !bounds_match(self.bounds(window)?) && !bounds_match(self.bounds(self.frame(window)?)?) {
-            return Err(Error::UnsupportedCapability);
+            return Err(unproven());
         }
         self.validate(target)?;
         check(until)?;
@@ -465,8 +495,12 @@ impl Store {
             .ok_or(Error::StaleObservation)?;
         let result = (|| {
             let current = self.verify_element(&target, &query, element, until)?;
-            if !current.text {
+            // Password text is forbidden even if the toolkit exposes Text.
+            if current.role == PASSWORD_TEXT {
                 return Err(Error::UnsupportedCapability);
+            }
+            if !current.text {
+                return Err(missing_interface());
             }
             let value = text(&query.connection, &query.elements[element].node)?;
             if !self.verify_element(&target, &query, element, until)?.text {
@@ -491,7 +525,7 @@ impl Store {
         })();
         if result.is_ok()
             || matches!(&result, Err(Error::UnsupportedCapability))
-            || matches!(&result, Err(Error::NativeFailure { code, .. }) if code == "invalid_text_range")
+            || matches!(&result, Err(Error::NativeFailure { code, .. }) if code == "invalid_text_range" || code=="atspi_interface_unavailable")
         {
             self.semantics.insert(token, query);
         }
@@ -517,7 +551,7 @@ impl Store {
                     .actions()
                     .contains(&operation)
             {
-                return Err(Error::UnsupportedCapability);
+                return Err(missing_interface());
             }
             self.check_session()?;
             let _mutation = worker::begin(until)?;

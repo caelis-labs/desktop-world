@@ -10,6 +10,10 @@ into `exec({app,source})`. Write `source` as an async JavaScript function body.
 Await each step. Keep related actions in one script. Omit `return` for the
 updated view or return a small answer.
 
+Serialize apps and exec on the same connection, including read-only calls.
+Connection busy means nothing was queued. Wait for the previous call to settle.
+Never replay an action with unknown dispatch. Inspect its effects first.
+
 ## Act
 
 Start directly when the control is known. Replace a field and check its value
@@ -24,6 +28,11 @@ await note.waitFor({value:'Ready'});
 For typing events on macOS use `await note.click(); await app.typeText('text');`
 in one script. DTW checks the confirmed editor again and handles foreground
 routing. Typing inserts at the current selection.
+
+On Linux X11, typeText preflights the whole string against keyboard group zero.
+For Unicode outside that mapping, only use setValue if the target advertises it
+and full replacement is intended. Verify with readText. For insertion or an
+unsupported editor, stop without changing the clipboard or keyboard layout.
 
 ## Inspect
 

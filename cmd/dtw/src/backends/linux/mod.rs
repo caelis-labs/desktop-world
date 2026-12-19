@@ -16,7 +16,7 @@ impl PlatformContract for Platform {
         "requires a local X11 DISPLAY, EWMH window manager, XRes 1.2, XInput 2 and XTest",
         "Wayland and XWayland are unsupported",
         "capture requires an unobstructed client window; app quit is unsupported",
-        "launch is limited to argument-free absolute ELF executables registered in supported XDG desktop entries",
+        "launch is limited to trusted absolute ELF paths in XDG entries; trusted /usr/share/applications entries also allow /usr/bin bare names and one trailing %f/%F/%u/%U",
         "text input is limited to characters in keyboard group zero with no active group switch or text-altering modifiers",
         "input establishes foreground focus and uses the shared pointer and keyboard",
         "AT-SPI semantics require a matching single X11 window, local accessibility bus, and toolkit support",

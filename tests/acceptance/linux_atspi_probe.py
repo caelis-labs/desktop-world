@@ -183,10 +183,10 @@ def acceptance(binary, output, root):
              lambda data: data["status"] == 0 and data["stdout"].count("0x") == 2,
              "second managed GTK window")
         view = execute("await app.look({full:true});")["view"]
-        if len(view["windows"]) != 2 or view["elements"] or view["semantics"]["reason"] != "unsupported_capability":
+        if len(view["windows"]) != 2 or view["elements"] or view["semantics"]["reason"] != "atspi_window_unproven":
             raise RuntimeError(f"multi-window semantics did not fail closed: {view}")
         x11.finish(client)
-        x11.emit("pass", multi_window_semantics="unsupported_capability", password_text="unsupported_capability")
+        x11.emit("pass", multi_window_semantics="atspi_window_unproven", password_text="unsupported_capability")
     finally:
         owned.close()
         for stream in logs:
