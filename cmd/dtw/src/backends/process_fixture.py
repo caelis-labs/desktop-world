@@ -7,16 +7,12 @@ import time
 
 mode, ready_path = sys.argv[1:3]
 pathlib.Path(ready_path).with_name('started-' + str(os.getpid())).write_text('started', encoding='utf-8')
-stop_requested = False
-
-
-def terminate_requested(_signal, _frame):
-    global stop_requested
-    stop_requested = True
-
 
 if mode == "graceful_input":
-    signal.signal(signal.SIGTERM, terminate_requested)
+    # Block before publishing ready. Even if SIGTERM arrives while ready()
+    # is still writing, the pending signal wakes sigwait immediately. Avoid
+    # relying on Python handler scheduling inside the real 500 ms grace.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 elif mode == "ignore_term":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
@@ -53,8 +49,7 @@ for line in sys.stdin.buffer:
         root = pathlib.Path(ready_path).parent
         (root / "events").write_text("down\n", encoding="utf-8")
         ready()
-        while not stop_requested:
-            time.sleep(0.002)
+        signal.sigwait({signal.SIGTERM})
         (root / "closing").write_text("closing", encoding="utf-8")
         # The test explicitly releases the admitted operation. SIGTERM alone
         # must not skip its sole cleanup event or cause the request to replay.
