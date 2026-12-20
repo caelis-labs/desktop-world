@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.5](https://github.com/caelis-labs/desktop-world/compare/v0.7.4...v0.7.5) (2026-12-20)
+
+
+### Bug Fixes
+
+* **linux:** use shaped X11 occlusion bounds ([#178](https://github.com/caelis-labs/desktop-world/issues/178)) ([8471874](https://github.com/caelis-labs/desktop-world/commit/847187477a24210d17a907b0caf669297be4080d))
+* release OpenCode directory locks at guard drop ([#174](https://github.com/caelis-labs/desktop-world/issues/174)) ([77b32cb](https://github.com/caelis-labs/desktop-world/commit/77b32cb56b799817d94cedf2ac038bc35e6f922a))
+
 ## [0.7.4](https://github.com/caelis-labs/desktop-world/compare/v0.7.3...v0.7.4) (2026-12-19)
 
 
