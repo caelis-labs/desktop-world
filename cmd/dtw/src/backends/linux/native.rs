@@ -27,6 +27,7 @@ use x11rb::{
     connection::Connection,
     protocol::{
         res::{ClientIdMask, ClientIdSpec, ConnectionExt as _},
+        shape::ConnectionExt as _,
         xinput::ConnectionExt as _,
         xproto::*,
         xtest::ConnectionExt as _,
@@ -41,6 +42,29 @@ struct Bounds {
     y: i16,
     w: u16,
     h: u16,
+}
+
+fn overlaps(a: Bounds, b: Bounds) -> bool {
+    i32::from(a.x) < i32::from(b.x) + i32::from(b.w)
+        && i32::from(a.x) + i32::from(a.w) > i32::from(b.x)
+        && i32::from(a.y) < i32::from(b.y) + i32::from(b.h)
+        && i32::from(a.y) + i32::from(a.h) > i32::from(b.y)
+}
+
+fn blocks_capture(target: Bounds, occluder: Bounds) -> bool {
+    occluder.w > 1 && occluder.h > 1 && overlaps(target, occluder)
+}
+
+fn shape_bounds(geometry: Bounds, shaped: bool, x: i16, y: i16, w: u16, h: u16) -> Bounds {
+    if !shaped {
+        return geometry;
+    }
+    Bounds {
+        x: geometry.x.saturating_add(x),
+        y: geometry.y.saturating_add(y),
+        w,
+        h,
+    }
 }
 struct Pixels {
     target: WindowTarget,
@@ -398,7 +422,30 @@ impl Store {
         }
         Err(Error::TargetChanged)
     }
-    fn unobstructed(&self, window: u32) -> Result<Bounds, Error> {
+    fn shaped_bounds(&self, window: u32) -> Result<Bounds, Error> {
+        let geometry = self.bounds(window)?;
+        let shape = self
+            .conn
+            .shape_query_extents(window)
+            .map_err(failed)?
+            .reply()
+            .map_err(failed)?;
+        Ok(shape_bounds(
+            geometry,
+            shape.bounding_shaped,
+            shape.bounding_shape_extents_x,
+            shape.bounding_shape_extents_y,
+            shape.bounding_shape_extents_width,
+            shape.bounding_shape_extents_height,
+        ))
+    }
+
+    fn fully_transparent(&mut self, window: u32) -> Result<bool, Error> {
+        let opacity = self.property(window, "_NET_WM_WINDOW_OPACITY")?;
+        Ok(opacity.value32().and_then(|mut values| values.next()) == Some(0))
+    }
+
+    fn unobstructed(&mut self, window: u32) -> Result<Bounds, Error> {
         let attrs = self
             .conn
             .get_window_attributes(window)
@@ -450,16 +497,18 @@ impl Store {
             if attrs.map_state != MapState::VIEWABLE || attrs.class == WindowClass::INPUT_ONLY {
                 continue;
             }
-            let b = self.bounds(*other)?;
-            if (bounds.x as i32) < (b.x as i32 + b.w as i32)
-                && bounds.x as i32 + bounds.w as i32 > b.x as i32
-                && (bounds.y as i32) < (b.y as i32 + b.h as i32)
-                && bounds.y as i32 + bounds.h as i32 > b.y as i32
-            {
-                return Err(diagnostic(
-                    "capture_occluded",
-                    "Window is occluded; XGetImage pixels are not proven",
-                ));
+            if self.fully_transparent(*other)? {
+                continue;
+            }
+            let b = self.shaped_bounds(*other)?;
+            if blocks_capture(bounds, b) {
+                return Err(Error::NativeFailure {
+                    code: "capture_occluded".into(),
+                    message: format!(
+                        "Window is occluded; XGetImage pixels are not proven (target=[{},{},{},{}], occluder=[{},{},{},{}])",
+                        bounds.x, bounds.y, bounds.w, bounds.h, b.x, b.y, b.w, b.h
+                    ),
+                });
             }
         }
         Err(Error::TargetChanged)
@@ -1226,5 +1275,53 @@ mod linux_regressions {
         assert!(
             matches!(process_stamp(child.id()),Err(Error::NativeFailure{code,..}) if code=="app_exited")
         );
+    }
+    #[test]
+    fn shape_extents_remove_non_visible_frame_area() {
+        let frame = Bounds {
+            x: 0,
+            y: 992,
+            w: 1920,
+            h: 88,
+        };
+        let shape = shape_bounds(frame, true, 0, 16, 1920, 72);
+        let chrome = Bounds {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1008,
+        };
+        assert!(!overlaps(chrome, shape));
+    }
+    #[test]
+    fn one_by_one_window_only_blocks_its_actual_pixel() {
+        let target = Bounds {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let marker = shape_bounds(target, true, 0, 0, 1, 1);
+        assert!(overlaps(target, marker));
+        assert!(!blocks_capture(target, marker));
+        assert!(!overlaps(
+            Bounds {
+                x: 10,
+                y: 10,
+                w: 100,
+                h: 100
+            },
+            marker
+        ));
+    }
+    #[test]
+    fn unshaped_window_keeps_its_full_geometry() {
+        let geometry = Bounds {
+            x: 20,
+            y: 30,
+            w: 40,
+            h: 50,
+        };
+        assert_eq!(shape_bounds(geometry, false, 5, 6, 1, 1), geometry);
     }
 }

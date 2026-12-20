@@ -1090,6 +1090,7 @@ pub fn check(until: Instant) -> Result<(), Error> {
 pub fn encode_png(width: u32, height: u32, rgb: &[u8]) -> Result<Value, Error> {
     encode_png_color(width, height, rgb, png::ColorType::Rgb)
 }
+#[cfg(target_os = "windows")]
 pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Value, Error> {
     encode_png_color(width, height, rgba, png::ColorType::Rgba)
 }
