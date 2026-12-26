@@ -134,26 +134,30 @@ fn rejected_action_arguments_never_start_an_implicit_capture() {
 
 #[test]
 fn automatic_pixels_never_raise_an_occluded_window() {
-    let (server, catalog) = setup();
-    let backend = &catalog.backend.0;
-    {
-        let mut model = backend.model.lock().unwrap();
-        model.foreground_capture_masked = Some(false);
-        model.semantic_elements = Some(vec![]);
-        model.capture_errors.push_back(Error::NativeFailure {
-            code: "windows_capture_occluded".into(),
-            message: "Window covered".into(),
-        });
+    for foreground in [false, true] {
+        let (server, catalog) = setup();
+        let backend = &catalog.backend.0;
+        {
+            let mut model = backend.model.lock().unwrap();
+            model.foreground_capture_masked = foreground.then_some(false);
+            model.semantic_elements = Some(vec![]);
+            model.capture_errors.push_back(Error::NativeFailure {
+                code: "windows_capture_occluded".into(),
+                message: "Window covered".into(),
+            });
+        }
+        assert_eq!(catalog.backend.uses_foreground_capture(), foreground);
+        let reply = exec(&server, "covered", "await app.look();");
+        assert!(!reply.is_error && reply.image.is_none(), "{}", reply.data);
+        assert_eq!(
+            reply.data["value"]["view"]["image"]["error"]["code"], "windows_capture_occluded",
+            "{}",
+            reply.data
+        );
+        assert!(reply.data["script"]["steps"][0].get("resolution").is_none());
+        assert_eq!(backend.captures.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.actions.load(Ordering::SeqCst), 0);
     }
-    let reply = exec(&server, "covered", "await app.look();");
-    assert!(reply.image.is_none(), "{}", reply.data);
-    assert!(
-        reply.data.to_string().contains("windows_capture_occluded"),
-        "{}",
-        reply.data
-    );
-    assert_eq!(backend.captures.load(Ordering::SeqCst), 1);
-    assert_eq!(backend.actions.load(Ordering::SeqCst), 0);
 }
 
 #[test]

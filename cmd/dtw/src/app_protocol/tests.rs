@@ -532,6 +532,14 @@ impl Backend for MockBackend {
             .pop_front()
             .unwrap_or(Err(Error::UnsupportedCapability))
     }
+    fn uses_foreground_capture(&self) -> bool {
+        self.0
+            .model
+            .lock()
+            .unwrap()
+            .foreground_capture_masked
+            .is_some()
+    }
     fn capture_for_frame(
         &self,
         target: &WindowTarget,
@@ -1337,7 +1345,6 @@ mod discovery_tests;
 #[path = "selection_tests.rs"]
 mod selection_tests;
 
-#[cfg(target_os = "windows")]
 #[path = "capture_tests.rs"]
 mod capture_tests;
 

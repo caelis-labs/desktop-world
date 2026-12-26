@@ -950,8 +950,11 @@ impl<B: Backend + 'static> Coordinator<B> {
                 } else {
                     ObservationKind::Semantic
                 };
-                #[cfg(target_os = "windows")]
-                if matches!(submitted.command, Command::Capture) {
+                // Layered scene reads also submit Capture. A provider error
+                // alone must never turn one of those reads into a focus action.
+                if matches!(submitted.command, Command::Capture)
+                    && self.runtime.uses_foreground_capture()
+                {
                     return self.capture_with_preparation(
                         Some(submitted),
                         &target,
