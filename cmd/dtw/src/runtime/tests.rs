@@ -2169,6 +2169,19 @@ fn budget_fixture() -> (
 }
 
 #[test]
+fn frame_checks_never_fall_back_to_ordinary_capture() {
+    let (runtime, _, clock) = budget_fixture();
+    let deadline = clock.now() + Duration::from_secs(1);
+    assert_eq!(
+        runtime.capture_for_frame_until(&target(), deadline),
+        Err(Error::UnsupportedCapability)
+    );
+    assert_eq!(runtime.backend.entries.load(Ordering::SeqCst), 0);
+    runtime.capture_until(&target(), deadline).unwrap();
+    assert_eq!(runtime.backend.entries.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn elapsed_call_deadlines_reject_all_operations_before_native_dispatch() {
     let (runtime, model, clock) = budget_fixture();
     let deadline = clock.now();
@@ -2179,6 +2192,10 @@ fn elapsed_call_deadlines_reject_all_operations_before_native_dispatch() {
     );
     assert_eq!(
         runtime.capture_until(&target(), deadline),
+        Err(Error::TimedOut)
+    );
+    assert_eq!(
+        runtime.capture_for_frame_until(&target(), deadline),
         Err(Error::TimedOut)
     );
     assert_eq!(runtime.backend.entries.load(Ordering::SeqCst), 0);

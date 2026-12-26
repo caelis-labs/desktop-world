@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Review desk · Q4</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f2f4f7;color:#14273b;font:15px/1.45 system-ui,-apple-system,sans-serif}
+main{max-width:840px;margin:4vh auto;padding:0 20px}
+header,footer,.line,.top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.top{border-bottom:1px solid #d1d9df;padding-bottom:12px;font-size:12px;letter-spacing:1.5px;font-weight:650;color:#536a80}
+.top b{color:#127568}
+h1{font-size:28px;letter-spacing:-.4px;margin:20px 0 14px;font-weight:660}
+#items{background:white;border:1px solid #d7dfe6;border-radius:12px;overflow:hidden}
+.line{padding:10px 20px;border-bottom:1px solid #e5e9ed}
+.line:last-child{border:0}
+.line strong{flex:1;font-weight:570;font-variant-numeric:tabular-nums}
+.line span{font-size:13px;color:#536a80;margin-right:5%}
+button{border:1px solid #abc2cd;padding:7px 15px;color:#204565;font:600 14px system-ui;border-radius:7px;background:white;cursor:pointer}
+button:hover{background:#f0f7fa}
+button:focus-visible{outline:3px solid #db8c18}
+footer{margin-top:18px}
+footer button{background:#13685f;border-color:#13685f;color:white}
+footer button:hover{background:#07554e}
+#status{color:#10594e;max-width:65%;overflow-wrap:anywhere}
+[hidden]{display:none}
+@media(max-width:480px){.line{padding:9px}.line span{display:none}main{padding:0 10px}button{padding:7px 10px}}
+</style>
+<main>
+<div class="top"><b>DTW &nbsp;/&nbsp; LOCAL FIXTURE</b><span>Q4 &nbsp; · &nbsp; REVIEW DESK</span></div>
+<header><h1>待复核记录</h1><button hidden id="rotate">更新排序</button></header>
+<div id="items"></div>
+<footer><div id="status" role="status" aria-live="polite">当前批次尚未核对回执</div><button id="read">核对回执</button></footer>
+</main>
+<script>
+const mode="__MODE__";
+const ids=[134,135,136,137,138,139,140];
+const panel=document.getElementById("items");
+const statusNode=document.getElementById("status");
+const refresh=document.getElementById("rotate");
+const req=op=>fetch(op,{method:"POST",headers:{"X-Trial":"1"},cache:"no-store"});
+const report=text=>statusNode.textContent=text;
+function render() {
+  ids.forEach((n, i)=>{
+    // Retain the group and button in position, while the record can change.
+    let row=panel.children[i];
+    if(!row){
+      row=document.createElement("div");
+      row.setAttribute("role","group"); row.className="line";
+      row.innerHTML="<strong></strong><span>待复核</span><button>Reviewed</button>";
+      panel.appendChild(row);
+      row.lastElementChild.addEventListener("click",async()=>{
+        const current=row.dataset.record;
+        try {
+          const response=await req("review/"+current);
+          if(!response.ok) throw new Error();
+          report("已登记 · "+(await response.json()).record);
+          if(row.dataset.record===current) row.children[1].textContent="已复核";
+        }catch{report("未收到确认，请核对回执");}
+      });
+    }
+    row.dataset.record=String(n);
+    const name="Ledger "+(mode==="duplicate" && n===138 ? 137 : n);
+    row.setAttribute("aria-label",name);
+    row.firstElementChild.textContent=name;
+  });
+}
+render();
+if(mode==="duplicate") req("armed");
+if(mode==="reorder"){
+  refresh.hidden=false;
+  refresh.onclick=async()=>{
+    refresh.disabled=true;
+    [ids[3],ids[5]]=[ids[5],ids[3]];
+    render();
+    if((await req("reordered")).ok)report("排序已更新");
+  };
+}
+document.getElementById("read").onclick=async()=>{
+  try {
+    const r=await req("receipt");
+    if(!r.ok) throw new Error();
+    const a=(await r.json()).records;
+    report(a.length ? "登记记录 · "+a.join("、")+" （共 "+a.length+" 次）" : "暂无登记记录");
+  }catch{report("暂时无法核对回执");}
+};
+</script>
+</html>

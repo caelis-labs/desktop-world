@@ -9,6 +9,7 @@ independent business oracles and Agent launch plumbing, never its GUI protocol.
 No task automatically passes GUI review. WPS documents remain open for review
 and manual close; the current API does not target inactive tabs by window_ref.
 """
+import json
 from pathlib import Path
 import sys
 
@@ -16,6 +17,7 @@ from browser_workbench_probe import check_routes as historical_routes, skill_pat
 
 from app_client import AppClient, require
 import current_task_metrics
+from execution_evidence import attach_trace, read_rows, write_metrics
 import real_app_tasks as historical
 
 
@@ -64,6 +66,34 @@ def run_agent(repo, root, binary, client, adapter, name, prompt, evidence, **kwa
                          measure_recovery=current_task_metrics.recovery_metrics,
                          current_routes=check_routes)
     evidence['business_oracle'] = 'original task fixture/readback; duplicate writes checked by journal'
+
+
+def collect_evidence(root, evidence):
+    """Capture independent failures even if the business assertion failed first."""
+    measured = evidence.setdefault('metrics', {'issues': [{'kind': 'missing_task_execution'}]})
+    run_id = evidence.get('execution_trace_run_id')
+    if run_id:
+        try:
+            traces = [row for path in sorted((root / 'execution-traces').glob('*.jsonl'))
+                      for row in read_rows(path)]
+        except (OSError, ValueError):
+            traces = []
+        attach_trace(measured, traces, run_id)
+    if evidence['task'] == 'chrome':
+        expected = dict.fromkeys(historical.QUANTITIES, 1)
+        try:
+            state = json.loads((root / 'web/state.json').read_text(encoding='utf-8'))
+            require(isinstance(state, dict) and state.get('case') == evidence['case']
+                    and state.get('ready') is True and isinstance(state.get('saves'), list),
+                    'No matching business journal')
+            measured.update(write_metrics([row['sku'] for row in state['saves']], expected))
+        except (AssertionError, OSError, KeyError, ValueError, TypeError):
+            measured.update(write_metrics(None, expected))
+        if measured['business_write_predicate'] is not True:
+            measured['issues'].append({'kind': 'missing_business_journal'
+                if measured['business_write_predicate'] is None else 'business_write_mismatch'})
+    if measured['issues']:
+        evidence.update(clean_run=False, passed=False)
 
 
 def main():

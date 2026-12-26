@@ -29,7 +29,7 @@ impl<F: Factory> ServerHandler for Handler<F> {
     fn get_info(&self) -> ServerConfig {
         let mut config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("dtw", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Read the dtw Skill before using exec. Find the target with apps and pass its app value to exec. Consult API.md for signatures and PATTERNS.md for examples as needed.");
+            .with_instructions("Read the dtw Skill before exec. See API.md for signatures and PATTERNS.md for examples.");
         config.server_info.description = self.server.provider_id();
         config
     }
@@ -223,12 +223,12 @@ fn result(mut reply: Reply, json_output: bool, returned_action: bool) -> CallToo
 }
 
 pub fn tools() -> Value {
-    let serial="Serialize apps/exec on one connection, including reads. busy queues nothing. Wait for settlement. Never replay unknown dispatch.";
+    let serial = "Serialize apps/exec per connection, including reads. busy queues nothing. Wait for completion. Never replay unknown dispatch.";
     let read = json!({"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true});
     json!([
-        {"name":"apps","description":format!("Find installed or running desktop apps by name or identifier. Copy the returned app value into exec to inspect or operate that app. For another page pass next as offset and copy snapshot with the same query and state. {serial}"),"inputSchema":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"state":{"type":"string","enum":["all","running","stopped"]},"offset":{"type":"integer","minimum":0},"snapshot":{"type":"string","minLength":1,"maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},"annotations":read},
-        {"name":"exec","description":format!("Run one app script. Await each step. Use await app.look() to inspect, await app.click(id) to act. On macOS, click an editor then await app.typeText('text') in the same script. Omit return for the updated view. Use await app.capture() for pixels. Screenshots can resize automatically. Use coordinates relative to the returned image. Read the dtw Skill for usage. {serial}"),
-            "inputSchema":{"type":"object","additionalProperties":false,"properties":{"app":app_id::schema(),"source":{"type":"string","minLength":1,"maxLength":65536,"description":"Async JavaScript function body; await app operations sequentially. No imports, filesystem, network or process APIs."}},"required":["app","source"]},
+        {"name":"apps","description":format!("Find apps by name or ID. Copy app into exec. To page, keep query and state, pass next as offset and reuse snapshot. {serial}"),"inputSchema":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"state":{"type":"string","enum":["all","running","stopped"]},"offset":{"type":"integer","minimum":0},"snapshot":{"type":"string","minLength":1,"maxLength":128},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false},"annotations":read},
+        {"name":"exec","description":format!("Await app calls in order. Inspect with await app.look() or use app.getByRole directly. Omit return for a view, return a small answer for less output. Use app.capture() for PNG coordinates. {serial}"),
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":{"app":app_id::schema(),"source":{"type":"string","minLength":1,"maxLength":65536,"description":"Async JS function body. No imports, files, network or process APIs."}},"required":["app","source"]},
             "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}}
     ])
 }

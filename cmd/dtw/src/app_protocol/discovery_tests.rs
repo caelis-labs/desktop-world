@@ -129,13 +129,7 @@ impl Backend for PagedBackend {
         })
     }
     fn uses_foreground_capture(&self) -> bool {
-        self.base
-            .0
-            .model
-            .lock()
-            .unwrap()
-            .foreground_capture_masked
-            .is_some()
+        self.base.uses_foreground_capture()
     }
     fn capture(
         &self,

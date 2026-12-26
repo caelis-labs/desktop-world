@@ -16,6 +16,7 @@ python3 -m unittest discover -s tests -p test_rewrite_candidate.py
 python3 -m unittest discover -s tests -p test_plugin_package.py
 python3 -m unittest discover -s tests -p test_linux_distribution.py
 python3 -m unittest discover -s tests/acceptance -p test_linux_atspi_probe.py
+python3 -m unittest discover -s tests/acceptance -p test_linux_atspi_pair_probe.py
 python3 -m unittest discover -s tests -p test_browser_reliability.py
 python3 -m unittest discover -s tests/acceptance -p test_browser_workbench_probe.py
 python3 -m unittest discover -s tests/acceptance -p test_direct_input_probe.py
@@ -28,7 +29,11 @@ python3 -m unittest discover -s tests/acceptance -p test_anchored_scroll_probe.p
 python3 -m unittest discover -s tests/acceptance -p test_real_app_tasks.py
 python3 -m unittest discover -s tests/acceptance -p test_current_real_app_tasks.py
 python3 -m unittest discover -s tests/acceptance -p test_macos_scene_sequence_probe.py
+python3 -m unittest discover -s tests/acceptance -p test_macos_ledger_probe.py
+python3 -m unittest discover -s tests/acceptance -p test_macos_draft_probe.py
+python3 -m unittest discover -s tests/acceptance -p 'test_next_*.py'
 python3 -m unittest discover -s tests/acceptance -p test_windows_computer_use_fixture.py
+python3 -m unittest discover -s tests/acceptance -p test_windows_ledger_probe.py
 python3 -m unittest discover -s tests/acceptance -p test_windows_observer.py
 python3 -m unittest discover -s tests/acceptance -p test_dsh_metrics.py
 python3 -m unittest discover -s tests/acceptance -p 'test_computer_use*.py'

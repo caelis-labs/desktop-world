@@ -107,6 +107,11 @@ jobs:
       # the slower cold release build. These checks never operate a desktop.
       - run: python3 tests/ci/run_native_inventory_tests.py
       - run: python3 tests/ci/run_native_input_tests.py
+      - name: Check the independent pointer witness without a desktop
+        run: |
+          xcrun swiftc -warnings-as-errors tests/fixtures/computer-use-app/macos/WitnessVisibility.swift \
+            tests/fixtures/computer-use-app/contracts/WitnessVisibilityTests.swift -o "$RUNNER_TEMP/witness-check"
+          "$RUNNER_TEMP/witness-check"
       - name: Repository bootstrap with system macOS tools (no install)
         run: python3 -m unittest discover -s tests -p 'test_setup_bootstrap_posix.py'
       # Match the shipping QuickJS build and stack behavior, not an unoptimized VM.
@@ -117,6 +122,8 @@ jobs:
         run: python3 tests/ci/check_package_upgrade.py --dtw "$CARGO_TARGET_DIR/release/dtw" --output "$RUNNER_TEMP/dtw-package-store" --published-v0.6.1
       - name: Native and scene worker shutdown (no desktop access)
         run: python3 tests/ci/run_native_worker_tests.py "$CARGO_TARGET_DIR/release/dtw"
+      - name: Repeat scoped actions, verification and frame safety checks (no GUI)
+        run: cargo test --release --locked --manifest-path cmd/dtw/Cargo.toml --lib -- --ignored repeat_ledger_
 
   windows:
     name: Windows adapter contracts
@@ -162,10 +169,18 @@ jobs:
       - name: Acceptance observer file-sharing controls (no GUI)
         shell: pwsh
         run: python -m unittest discover -s tests -p test_windows_app_protocol_probe.py
+      - name: Check private supervisor ACLs and WinForms journal scoring (no GUI)
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests/acceptance -p test_next_private.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests/acceptance -p test_windows_ledger_probe.py
       - name: Compile the real-machine acceptance fixtures (do not run GUI)
         shell: pwsh
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/acceptance/windows/smoke.ps1 -CompileOnly -OutputDirectory "$env:RUNNER_TEMP/dtw-fixture"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/acceptance/windows/ledger_probe.py --compile-only --output "$env:RUNNER_TEMP/dtw-ledger"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/acceptance/windows/compile-cursor.ps1 -OutputDirectory "$env:RUNNER_TEMP/dtw-cursor"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -199,7 +214,7 @@ jobs:
         if: needs.plan.outputs.package_upgrade == 'true'
         run: python3 tests/ci/check_package_upgrade.py --dtw "$CARGO_TARGET_DIR/release/dtw" --output "$RUNNER_TEMP/dtw-package-store"
       - name: Cache Linux X11/AT-SPI apt packages
-        if: needs.plan.outputs.linux_gui == 'true' && needs.plan.outputs.linux_candidate == 'false'
+        if: needs.plan.outputs.linux_gui == 'true'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/dtw-apt-cache
@@ -207,7 +222,7 @@ jobs:
           restore-keys: |
             dtw-linux-apt-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Install X11 and accessibility fixture dependencies
-        if: needs.plan.outputs.linux_gui == 'true' && needs.plan.outputs.linux_candidate == 'false'
+        if: needs.plan.outputs.linux_gui == 'true'
         run: sh tests/ci/install_linux_x11_deps.sh "$RUNNER_TEMP/dtw-apt-cache"
       - name: Exercise built binary in private Xvfb, Openbox and GTK/AT-SPI sessions
         if: needs.plan.outputs.linux_gui == 'true' && needs.plan.outputs.linux_candidate == 'false'
@@ -226,6 +241,19 @@ jobs:
           /usr/bin/python3 tests/acceptance/linux_lifecycle_probe.py --binary "$dtw" \
             --artifacts "$evidence/lifecycle" | tee "$evidence/lifecycle.jsonl" || status=1
           exit "$status"
+      - name: Check scoped refusals and read-only GTK siblings in private displays
+        if: needs.plan.outputs.linux_gui == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/dtw-linux-x11"
+          mkdir -p "$evidence"
+          dtw="$CARGO_TARGET_DIR/release/dtw"
+          probes=tests/acceptance
+          /usr/bin/python3 "$probes/linux_atspi_pair_probe.py" --repeat 2 --binary "$dtw" \
+            --output "$evidence/pair" | tee "$evidence/pair.jsonl"
+          /usr/bin/python3 "$probes/linux_atspi_probe.py" --scoped-refusal-only --binary "$dtw" \
+            --output "$evidence/refusal" | tee "$evidence/refusal.jsonl"
       - name: Retain Linux CI diagnostics and GUI evidence
         if: always()
         uses: actions/upload-artifact@v4

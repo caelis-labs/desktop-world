@@ -60,6 +60,81 @@ fn input(need_foreground: bool) -> Value {
 }
 
 #[test]
+fn passive_call_never_reserves_input_launches_or_prepares_focus() {
+    let backend = backend(
+        r#"import json,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ assert r['operation'] in ('catalog','end_execution')
+ result={'ended':True} if r['operation']=='end_execution' else {'apps':[]}
+ print(json.dumps({'request_id':r['request_id'],'result':result}),flush=True)
+"#,
+    );
+    let _guard = PassiveCall::enter();
+    let poll = || Ok(Duration::from_secs(3));
+    let call = CallContext { poll: &poll };
+    for mut request in [input(false), input(true)] {
+        for op in ["focus_app", "keypress", "press", "set_value", "quit_app"] {
+            request["operation"] = json!(op);
+            let outcome = backend.action(request.clone(), &call);
+            assert_eq!(outcome.dispatch, DispatchState::NotDispatched);
+            assert_eq!(outcome.error, Some(passive_denial()));
+        }
+        request["operation"] = json!("click");
+        assert_eq!(
+            backend.scene_rpc(request, &call),
+            Err((passive_denial(), false))
+        );
+    }
+    let launch = backend.launch_application("example.app", &call);
+    assert_eq!(launch.outcome.dispatch, DispatchState::NotDispatched);
+    assert_eq!(launch.outcome.error, Some(passive_denial()));
+    assert_eq!(
+        backend.rpc(json!({"operation":"prepare_foreground"}), &call),
+        Err((passive_denial(), false))
+    );
+    assert!(backend.script_input.lock().unwrap().leases.is_empty());
+    assert!(!backend.foreground_active.load(Ordering::Acquire));
+    assert_eq!(backend.cursor_operation.load(Ordering::Acquire), 0);
+    assert!(backend.catalog(Duration::from_secs(3)).unwrap().is_empty());
+    assert_eq!(backend.finish_execution(), Ok(()));
+    backend.shutdown().unwrap();
+}
+
+#[test]
+fn predicate_and_fenced_reads_tighten_a_standard_worker_for_one_call() {
+    let backend = backend(
+        r#"import json,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ assert r['operation']=='windows'
+ print(json.dumps({'request_id':r['request_id'],'result':{'passive':r.get('_passive_read',False)}}),flush=True)
+"#,
+    );
+    let poll = || Ok(Duration::from_secs(3));
+    let call = CallContext { poll: &poll };
+    let read = || backend.rpc(json!({"operation":"windows"}), &call).unwrap()["passive"].clone();
+    assert_eq!(read(), false);
+    {
+        let _guard = PassiveCall::enter();
+        assert_eq!(read(), true);
+        assert_eq!(
+            backend.rpc(json!({"operation":"press"}), &call),
+            Err((passive_denial(), false))
+        );
+        assert_eq!(
+            backend.rpc(
+                json!({"operation":"windows","_allow_activation":true}),
+                &call
+            ),
+            Err((passive_denial(), false))
+        );
+    }
+    assert_eq!(read(), false);
+    backend.shutdown().unwrap();
+}
+
+#[test]
 fn background_settlement_keeps_input_usable() {
     let backend = backend(CONTROL);
     let poll = || Ok(Duration::from_secs(3));
@@ -303,6 +378,51 @@ fn losing_the_preparation_reply_does_not_claim_a_key_payload_was_sent() {
 }
 
 #[test]
+fn frame_checked_click_never_accepts_a_new_foreground_plan() {
+    let backend = backend(CONTROL);
+    let poll = || Ok(Duration::from_secs(3));
+    let call = CallContext { poll: &poll };
+    let pixels = PixelBinding {
+        bounds: json!([0, 0, 100, 100]),
+        width: 200,
+        height: 200,
+        policy: CapturePolicy::FrameCheck,
+    };
+    let request = pixels
+        .click_request(
+            input(false)["target"].clone(),
+            PixelPoint { x: 80.5, y: 90.5 },
+            ClickOptions::default(),
+        )
+        .unwrap();
+    for dispatch in ["not_dispatched", "unknown", "dispatched"] {
+        let mut attempts = 0;
+        let result = backend.execution_input_rpc(request.clone(), &call, |sent| {
+            attempts += 1;
+            assert_eq!(sent["_frame_check"], true);
+            Ok(json!({"dispatch":dispatch,"evidence":"unverified",
+                "foreground_plan":{"reason":"native_pointer_key_window","visual":false}}))
+        });
+        assert_eq!(attempts, 1);
+        if dispatch == "not_dispatched" {
+            let reply = result.unwrap();
+            assert_eq!(reply["error"], "stale_scene");
+            assert_eq!(action_reply(&reply).dispatch, DispatchState::NotDispatched);
+        } else {
+            assert_eq!(result, Err((Error::InvalidObservation, true)));
+        }
+    }
+    assert!(!backend.foreground_active.load(Ordering::Acquire));
+    let stats = backend
+        .read_rpc(json!({"operation":"stats"}), &call)
+        .unwrap();
+    assert_eq!(stats["begins"], 0);
+    assert_eq!(stats["payloads"], 0);
+    backend.finish_execution().unwrap();
+    backend.shutdown().unwrap();
+}
+
+#[test]
 fn native_pointer_receiver_preparation_keeps_the_real_cursor_out_of_foreground_preparation() {
     let code = CONTROL
         .replace("background_key_window_absent", "native_pointer_key_window")
@@ -482,8 +602,15 @@ for line in sys.stdin:
             json!(response.to_string())
         ));
         backend.foreground_active.store(true, Ordering::Release);
-        backend.script_input.lock().unwrap().editor_confirmed = true;
+        let app = (std::process::id(), unique_generation());
+        let reserve = || worker::scene_lease::reserve_script(app.0, app.1);
+        {
+            let mut script = backend.script_input.lock().unwrap();
+            script.editor_confirmed = true;
+            script.leases.insert(app, reserve().unwrap());
+        }
         let result = backend.finish_execution();
+        assert_eq!(reserve().is_ok(), result.is_ok());
         if result.is_ok() {
             assert!(!backend.script_input.lock().unwrap().editor_confirmed);
         }
@@ -532,11 +659,22 @@ fn concurrent_sessions_cannot_insert_a_mutation_between_script_steps() {
         first.action(input(false), &call).dispatch,
         DispatchState::Dispatched
     );
+    // A parallel fork inherits the open file description until exec. Keep
+    // that description alive across the acknowledged handoff deterministically.
+    let inherited = first
+        .script_input
+        .lock()
+        .unwrap()
+        .leases
+        .values()
+        .next()
+        .unwrap()
+        .try_clone()
+        .unwrap();
     first.finish_execution().unwrap();
-    assert_eq!(
-        peer.action(input(false), &call).dispatch,
-        DispatchState::Dispatched
-    );
+    let next = peer.action(input(false), &call);
+    assert_eq!(next.dispatch, DispatchState::Dispatched, "{next:?}");
+    drop(inherited);
     peer.finish_execution().unwrap();
     first.shutdown().unwrap();
     peer.shutdown().unwrap();

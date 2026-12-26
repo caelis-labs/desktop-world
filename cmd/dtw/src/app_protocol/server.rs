@@ -57,6 +57,11 @@ pub trait Factory: Send + Sync + 'static {
             instances: apps.into_iter().map(|a| a.app).collect(),
         })
     }
+    /// Re-enumerate the approved app without launching it or changing the
+    /// already bound session. Native readers use the remaining script budget.
+    fn resolve_scope(&self, app_id: &str, _left: Duration) -> Result<ApplicationTarget, Error> {
+        self.resolve(app_id)
+    }
     fn permissions(&self) -> Option<Value> {
         None
     }
@@ -659,6 +664,18 @@ impl<F: Factory> Server<F> {
             app: bound_app.clone(),
             #[cfg(test)]
             atomic_test_surface: self.uses_atomic_test_surface(),
+            read_instances: {
+                let weak = weak.clone();
+                let app = bound_app.clone();
+                Arc::new(move |left| {
+                    let server = weak.upgrade().ok_or(Error::Cancelled)?;
+                    let target = server.factory.resolve_scope(&app, left)?;
+                    if target.app_id != app {
+                        return Err(Error::WrongApp);
+                    }
+                    Ok(target.instances)
+                })
+            },
             read_receipt: Arc::new(move |current, args| {
                 weak.upgrade()
                     .ok_or_else(|| WireError {

@@ -1,5 +1,11 @@
 use super::*;
 
+fn foreground_coordinator() -> (Arc<Coordinator<MockBackend>>, MockBackend) {
+    let (owner, backend) = coordinator();
+    backend.0.model.lock().unwrap().foreground_capture_masked = Some(false);
+    (owner, backend)
+}
+
 fn occluded() -> Error {
     Error::NativeFailure {
         code: "windows_capture_occluded".into(),
@@ -16,7 +22,7 @@ fn capture_script<B: Backend + 'static>(owner: &Arc<Coordinator<B>>) -> Reply {
 
 #[test]
 fn atomic_capture_without_a_script_ledger_never_prepares_focus() {
-    let (owner, backend) = coordinator();
+    let (owner, backend) = foreground_coordinator();
     let window = windows(&owner, "windows").remove(0);
     backend
         .0
@@ -35,7 +41,7 @@ fn atomic_capture_without_a_script_ledger_never_prepares_focus() {
 
 #[test]
 fn occluded_capture_prepares_focus_once_and_retains_action_evidence() {
-    let (owner, backend) = coordinator();
+    let (owner, backend) = foreground_coordinator();
     {
         let mut model = backend.0.model.lock().unwrap();
         model.capture_errors.push_back(occluded());
@@ -72,7 +78,7 @@ fn visible_or_non_occlusion_capture_never_prepares_focus() {
             message: "Unsupported renderer".into(),
         }),
     ] {
-        let (owner, backend) = coordinator();
+        let (owner, backend) = foreground_coordinator();
         if let Some(error) = error.clone() {
             backend
                 .0
@@ -111,7 +117,7 @@ fn capture_stops_after_unproven_or_rejected_focus_without_a_second_read() {
             error: None,
         },
     ] {
-        let (owner, backend) = coordinator();
+        let (owner, backend) = foreground_coordinator();
         let skipped = outcome.dispatch == DispatchState::NotDispatched && outcome.error.is_none();
         {
             let mut model = backend.0.model.lock().unwrap();
@@ -133,7 +139,7 @@ fn capture_stops_after_unproven_or_rejected_focus_without_a_second_read() {
 
 #[test]
 fn still_occluded_after_focus_is_not_retried() {
-    let (owner, backend) = coordinator();
+    let (owner, backend) = foreground_coordinator();
     backend
         .0
         .model
@@ -157,7 +163,7 @@ fn still_occluded_after_focus_is_not_retried() {
 
 #[test]
 fn cancellation_during_capture_focus_retains_receipt_without_a_second_read() {
-    let (owner, backend) = coordinator();
+    let (owner, backend) = foreground_coordinator();
     {
         let mut model = backend.0.model.lock().unwrap();
         model.capture_errors.push_back(occluded());
@@ -192,7 +198,7 @@ fn cancellation_during_capture_focus_retains_receipt_without_a_second_read() {
 
 #[test]
 fn capture_policy_refusal_keeps_not_dispatched_and_original_delivery() {
-    let (owner, backend) = coordinator();
+    let (owner, backend) = foreground_coordinator();
     {
         let mut model = backend.0.model.lock().unwrap();
         model.capture_errors.push_back(occluded());
@@ -234,6 +240,9 @@ impl Backend for CaptureWithoutFocus {
     }
     fn supports(&self, capability: Capability) -> bool {
         capability != Capability::Focus
+    }
+    fn uses_foreground_capture(&self) -> bool {
+        true
     }
     fn windows(&self, app: &AppInstance, call: &CallContext<'_>) -> Result<WindowInventory, Error> {
         self.0.windows(app, call)
@@ -295,7 +304,7 @@ fn capture_permission_does_not_imply_focus_permission() {
 #[test]
 fn capture_focus_retires_target_semantics_and_preserves_other_windows() {
     for occlusion in [false, true] {
-        let (owner, backend) = coordinator();
+        let (owner, backend) = foreground_coordinator();
         let windows = windows(&owner, "windows");
         let (target_observation, target_element) = observe(&owner, "target", &windows[0]);
         let (other_observation, other_element) = observe(&owner, "other", &windows[1]);

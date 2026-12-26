@@ -328,6 +328,7 @@ class CurrentRunnerTests(unittest.TestCase):
         self.assertFalse(evidence['passed'])
         self.assertEqual(evidence['acceptance_status'], 'pending_gui_review')
         self.assertTrue(evidence['readback_after_cleanup']['records_and_save_journal_match'])
+        self.assertEqual(evidence['metrics']['duplicate_business_writes'], 0)
 
     def test_recovered_task_runs_independent_oracle_but_retains_unclean_automatic_result(self):
         code, evidence = self.invoke(recovered=True)
@@ -350,6 +351,22 @@ class CurrentRunnerTests(unittest.TestCase):
         self.assertFalse(evidence['automatic_checks_passed'])
         self.assertFalse(evidence['business_passed'])
         self.assertIn('two independent saves', evidence['failure']['message'])
+        self.assertEqual(evidence['metrics']['duplicate_business_writes'], 1)
+        self.assertFalse(evidence['metrics']['business_write_predicate'])
+
+    def test_requested_but_missing_trace_or_foreign_journal_blocks_automatic_checks(self):
+        (self.root / 'web').mkdir()
+        (self.root / 'web/state.json').write_text(json.dumps(business_state('foreign')))
+        evidence = {'task': 'chrome', 'case': 'trial', 'execution_trace_run_id': 'trial',
+                    'passed': True, 'clean_run': True,
+                    'metrics': metrics.metrics([call(completed())], NAME, allowed_apps=[APP])}
+        runner.collect_evidence(self.root, evidence)
+        self.assertFalse(evidence['passed'])
+        self.assertFalse(evidence['clean_run'])
+        self.assertIsNone(evidence['metrics']['duplicate_business_writes'])
+        self.assertIsNone(evidence['metrics']['script_host_calls'])
+        self.assertEqual([row['kind'] for row in evidence['metrics']['issues']],
+                         ['incomplete_execution_trace', 'missing_business_journal'])
 
 
 if __name__ == '__main__':

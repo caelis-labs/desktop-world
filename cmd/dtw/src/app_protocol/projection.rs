@@ -15,6 +15,9 @@ pub(super) fn returns_protocol_receipt(record: &Value) -> bool {
     };
     let mut receipt = step["receipt"].clone();
     super::wire::hide_delivery(&mut receipt);
+    if let Some(sample) = step.get("verification") {
+        receipt["verification"] = sample.clone();
+    }
     receipt == record["value"]["result"]
 }
 
@@ -76,6 +79,25 @@ fn execution_projection(mut reply: Reply, agent_surface: bool) -> Reply {
             }
         }
         if let Some(steps) = original["script"]["steps"].as_array() {
+            let mut verifications: Vec<_> =
+                steps.iter().filter_map(|s| s.get("verification")).collect();
+            if !verifications.is_empty() {
+                if !compact["effects"].is_object() {
+                    compact["effects"] = json!({});
+                }
+                if verifications.len() > 8 {
+                    compact["effects"]["verifications_omitted"] = json!(verifications.len() - 8);
+                    if let Some(i) = verifications
+                        .iter()
+                        .rposition(|v| v["status"] != "satisfied")
+                        .filter(|i| *i >= 8)
+                    {
+                        verifications[7] = verifications[i];
+                    }
+                    verifications.truncate(8);
+                }
+                compact["effects"]["verifications"] = json!(verifications);
+            }
             let mut issues = steps.iter().filter_map(action_issue);
             let shown: Vec<_> = issues.by_ref().take(8).collect();
             if !shown.is_empty() {
@@ -194,6 +216,9 @@ fn public_failure(script: &Value) -> Option<Value> {
             diagnostics.insert("provider_dispatch".into(), json!(dispatch));
         }
         let resolution = &step["resolution"];
+        if resolution["kind"] == "input_policy" {
+            diagnostics.insert("stage".into(), resolution["stage"].clone());
+        }
         let startup = &resolution["startup"]["outcome"];
         if let Some(dispatch) = dispatch_state(&startup["dispatch"]) {
             diagnostics.insert(
@@ -213,6 +238,11 @@ fn public_failure(script: &Value) -> Option<Value> {
             resolution["kind"].as_str(),
             Some("element" | "element_condition")
         ) {
+            if let Some(stage @ ("window" | "within" | "target" | "verify")) =
+                resolution["stage"].as_str()
+            {
+                diagnostics.insert("stage".into(), json!(stage));
+            }
             diagnostics.insert("selector".into(), selector_diagnostics(resolution));
         }
         if !diagnostics.is_empty() {
@@ -246,6 +276,24 @@ fn selector_diagnostics(resolution: &Value) -> Value {
         resolution["proof_gap"].as_str()
     {
         diagnostic["proof_gap"] = json!(gap);
+    } else if resolution["status"] == "unproven" {
+        // Expose only stable categories. Provider diagnostics can include
+        // process details or app content that doesn't belong in the reply.
+        if let Some(
+            reason @ ("ownership_unproven"
+            | "node_unavailable"
+            | "tree_changed"
+            | "content_unproven"
+            | "unsupported_semantic_tree"
+            | "geometry_unavailable"
+            | "depth_limit"
+            | "text_limit"
+            | "scan_limit"
+            | "frontier_limit"),
+        ) = resolution["coverage"]["reason"].as_str()
+        {
+            diagnostic["proof_gap"] = json!(reason);
+        }
     }
     if let Some(complete) = resolution["coverage"]["complete"].as_bool() {
         diagnostic["complete"] = json!(complete);
@@ -256,6 +304,9 @@ fn selector_diagnostics(resolution: &Value) -> Value {
             .take(2)
             .map(|candidate| {
                 let mut compact = json!({});
+                if candidate["text_truncated"] == true {
+                    compact["text_truncated"] = json!(true);
+                }
                 for key in ["role", "name", "label"] {
                     if let Some(text) = candidate[key].as_str() {
                         let preview: String = text.chars().take(120).collect();
@@ -265,12 +316,25 @@ fn selector_diagnostics(resolution: &Value) -> Value {
                         compact[key] = json!(preview);
                     }
                 }
+                if resolution["status"] == "ambiguous" {
+                    if let Some(text) = candidate["context"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty() && s.chars().count() <= 80)
+                    {
+                        compact["context"] = json!(text);
+                    }
+                }
                 if let Some(enabled) = candidate["enabled"].as_bool() {
                     compact["enabled"] = json!(enabled);
                 }
                 compact
             })
             .collect::<Vec<_>>());
+        if diagnostic["candidates"].to_string().len() > 2048 {
+            for item in diagnostic["candidates"].as_array_mut().unwrap() {
+                item.as_object_mut().unwrap().remove("context");
+            }
+        }
     }
     if let Some(scope @ ("window" | "menu")) = resolution["scope"].as_str() {
         diagnostic["scope"] = json!(scope);
@@ -286,7 +350,7 @@ fn selector_diagnostics(resolution: &Value) -> Value {
             }
             diagnostic["recovery"] = json!({
                 "source":format!("await app.look({query});"),
-                "hint":"Inspect any returned view for element IDs and surrounding context. If the app is still running, use this observation to refresh the view."
+                "hint":"If still running, inspect IDs and context. Keep all constraints."
             });
         }
     }
@@ -658,6 +722,32 @@ mod tests {
     }
 
     #[test]
+    fn verification_summary_uses_only_the_ledger_and_keeps_the_last_failure() {
+        let steps = (1..=14)
+            .map(|call| {
+                json!({"number":call,"operation":"scene.click","status":"completed",
+            "verification":{"call":call,"predicate":"appeared","before":"absent","after":"unknown",
+                "status":if call==9 || call==13 {"unknown"} else {"satisfied"}},
+            "receipt":{"outcome":{"dispatch":"dispatched","evidence":{"kind":"unverified"}}}})
+            })
+            .collect();
+        let mut raw = successful_execution(steps);
+        raw.data["value"]["result"] = json!({"effects":{"verifications":[{"call":666}]}});
+        let projected = mcp_execution(raw);
+        let rows = projected.data["effects"]["verifications"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows.last().unwrap()["call"], 13);
+        assert_eq!(projected.data["effects"]["verifications_omitted"], 6);
+        assert_eq!(projected.data["effects"]["dispatch"]["dispatched"], 14);
+        assert_eq!(
+            projected.data["result"]["effects"]["verifications"][0]["call"],
+            666
+        );
+    }
+
+    #[test]
     fn bounded_issues_keep_call_numbers_and_count_omissions() {
         let steps = (1..=11).map(|number| json!({"number":number,"operation":"scene.click",
             "status":"completed","receipt":{"outcome":{"dispatch":"unknown","evidence":{"kind":"unverified"}}}})).collect();
@@ -747,6 +837,26 @@ mod tests {
                 "focus_preparation":{"attempted":true,"dispatch":"dispatched"}
             })
         );
+    }
+
+    #[test]
+    fn incomplete_selector_diagnostics_only_name_known_gaps() {
+        let mut resolution = json!({"status":"unproven","coverage":{"complete":false,
+            "reason":"node_unavailable"}});
+        assert_eq!(
+            selector_diagnostics(&resolution)["proof_gap"],
+            "node_unavailable"
+        );
+        resolution["proof_gap"] = json!("name_incomplete");
+        assert_eq!(
+            selector_diagnostics(&resolution)["proof_gap"],
+            "name_incomplete"
+        );
+        resolution["proof_gap"] = Value::Null;
+        for reason in ["page_limit", "private app row"] {
+            resolution["coverage"]["reason"] = json!(reason);
+            assert!(selector_diagnostics(&resolution).get("proof_gap").is_none());
+        }
     }
 
     #[test]

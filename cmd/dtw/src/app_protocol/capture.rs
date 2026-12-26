@@ -31,13 +31,20 @@ impl<B: Backend + 'static> Coordinator<B> {
         let Some(submitted) = submitted else {
             return Work::read_error(error);
         };
-        let mut progress = json!({"kind":"capture", "status":"preparing_focus",
-            "focus_preparation":{"attempted":true,"trigger":core_error(&error),"receipt":null}});
-        // Atomic diagnostic reads have no retained Host Call ledger. Keep
-        // them read-only rather than silently dropping a focus action receipt.
-        if !self.try_record_resolution(&submitted.request_id, progress.clone()) {
+        // Mark this host call before checking policy. A denial must reach the
+        // caller, not become an optional image error or trigger a new read.
+        let reserved = self.reserve_capture_focus(&submitted.request_id);
+        if let Some(error) = self.input_denial(&submitted.request_id, "prepare_focus") {
             return Work::read_error(error);
         }
+        // Atomic diagnostic reads have no retained Host Call ledger. Keep
+        // them read-only rather than silently dropping a focus action receipt.
+        if !reserved {
+            return Work::read_error(error);
+        }
+        let mut progress = json!({"kind":"capture", "status":"preparing_focus",
+            "focus_preparation":{"attempted":true,"trigger":core_error(&error),"receipt":null}});
+        self.record_resolution(&submitted.request_id, progress.clone());
         // This goes through the normal input admission, service policy, lease,
         // target verification and observation retirement. Never focus inside a
         // native read, where that mutation would have no action evidence.

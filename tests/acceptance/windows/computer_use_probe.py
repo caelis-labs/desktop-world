@@ -104,7 +104,14 @@ def main():
             actual = ''.join(chunks)
             require(actual == reference, {'expected_length': len(reference), 'actual_length': len(actual),
                                           'expected_tail': reference[-80:], 'actual_tail': actual[-80:]})
-            execute('await app.look();')
+            # Unrelated views can retain an exact HWND. Replace that HWND
+            # while keeping the same accessible name and document content.
+            original = state()['reference_hwnd']
+            (fixture.output / 'renew-reference').touch(exist_ok=False)
+            renewed = wait(lambda: (s if (s := state())['reference_renewed'] else None))
+            require(renewed['reference_hwnd'] != original, 'Reference HWND was not replaced')
+            fresh = execute('const v=await app.look({role:"text_field",text:"Long native reference"});return v.elements;')
+            require(len(fresh['result']) == 1 and fresh['result'][0]['id'] != target, fresh)
             old = execute('return await app.readText(' + json.dumps(target) + ');', True)
             require(old.get('error', {}).get('code') in ('target_changed', 'stale_observation', 'stale_scene', 'element_not_found'), old)
             record(stage, {'pages': pages, 'sha256': hashlib.sha256(actual.encode('utf-8')).hexdigest(), 'stale': old})

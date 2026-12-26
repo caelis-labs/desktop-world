@@ -21,6 +21,7 @@ pub trait Platform: Send + Sync {
     const CAPABILITIES: &'static [Capability];
     const DISCOVERY_SCOPES: &'static [ObserveScopeKind] = &[ObserveScopeKind::Window];
     const FOREGROUND_CAPTURE: bool = false;
+    const SINGLE_WINDOW_SELECTOR_WRITES: bool = false;
     fn worker_args() -> Result<Vec<String>, Error>;
 }
 pub struct AppInfo {
@@ -43,6 +44,12 @@ pub struct NativeBackend<P: Platform> {
 pub struct NativeBinding {
     worker: Arc<Worker>,
     token: String,
+    #[cfg(target_os = "windows")]
+    locator: Option<Admission>,
+}
+#[cfg(target_os = "windows")]
+struct Admission {
+    before_us: Option<u64>,
 }
 impl Drop for NativeBinding {
     fn drop(&mut self) {
@@ -94,9 +101,19 @@ impl<P: Platform> NativeBackend<P> {
         Ok(backend)
     }
     pub fn description() -> Value {
+        // The provider also uses internal scopes to retain locator proofs.
+        // Only advertise scopes that an ordinary observation can request.
+        let scopes = P::DISCOVERY_SCOPES
+            .iter()
+            .filter(|scope| {
+                P::CAPABILITIES.contains(&Capability::Observe)
+                    && ObserveScopeKind::ALL.contains(scope)
+            })
+            .map(|scope| scope.as_str())
+            .collect::<Vec<_>>();
         let value = json!({"provider":P::ID,"coverage":P::COVERAGE,"conditions":P::CONDITIONS,
             "supported_capabilities":P::CAPABILITIES.iter().map(|c|c.as_str()).collect::<Vec<_>>(),
-            "supported_observe_scopes":P::DISCOVERY_SCOPES.iter().filter(|_|P::CAPABILITIES.contains(&Capability::Observe)).map(|s|s.as_str()).collect::<Vec<_>>()});
+            "supported_observe_scopes":scopes});
         #[cfg(target_os = "windows")]
         {
             let mut value = value;
@@ -410,6 +427,8 @@ impl<P: Platform> NativeBackend<P> {
             binding: NativeBinding {
                 worker: self.worker.clone(),
                 token,
+                #[cfg(target_os = "windows")]
+                locator: None,
             },
             discovery,
         })
@@ -417,6 +436,35 @@ impl<P: Platform> NativeBackend<P> {
 }
 impl<P: Platform> Backend for NativeBackend<P> {
     type Binding = NativeBinding;
+    #[cfg(target_os = "windows")]
+    fn locator_actions() -> LocatorActions {
+        LocatorActions::GroupButton
+    }
+    #[cfg(target_os = "windows")]
+    fn bind_locator(
+        binding: &mut Self::Binding,
+        before: Option<Instant>,
+        absent: Option<AbsentReceipt>,
+    ) -> Result<(), Error> {
+        if absent.is_some() {
+            return Err(Error::UnsupportedCapability);
+        }
+        let before_us = before
+            .map(|limit| {
+                // Read QPC first, rounding the remaining interval down. Time
+                // spent in transport, activation or UIA consumes the same budget.
+                let now = super::windows::performance_us();
+                let left = limit.saturating_duration_since(Instant::now()).as_micros();
+                if now == 0 || left == 0 {
+                    return Err(Error::TimedOut);
+                }
+                now.checked_add(u64::try_from(left).map_err(|_| Error::TimedOut)?)
+                    .ok_or(Error::TimedOut)
+            })
+            .transpose()?;
+        binding.locator = Some(Admission { before_us });
+        Ok(())
+    }
     fn is_available(&self) -> bool {
         !self.worker.is_stopped()
     }
@@ -696,6 +744,15 @@ impl<P: Platform> Backend for NativeBackend<P> {
         let scope = match scope {
             ObserveScope::Window => json!({"kind":"window"}),
             ObserveScope::Menu => json!({"kind":"menu"}),
+            ObserveScope::NamedWindow | ObserveScope::PressedWindow => {
+                return Err(Error::UnsupportedCapability)
+            }
+            ObserveScope::Descendants(element) => {
+                if !cfg!(target_os = "windows") {
+                    return Err(Error::UnsupportedCapability);
+                }
+                json!({"kind":"descendants","binding":binding.ok_or(Error::InvalidObservation)?.token,"element":element.0})
+            }
             ObserveScope::Subtree(element) => {
                 json!({"kind":"subtree","binding":binding.ok_or(Error::InvalidObservation)?.token,"element":element.0})
             }
@@ -763,6 +820,9 @@ impl<P: Platform> Backend for NativeBackend<P> {
         )?;
         self.observation(target, reply)
     }
+    fn single_window_selector_writes(&self) -> bool {
+        P::SINGLE_WINDOW_SELECTOR_WRITES
+    }
     fn uses_foreground_capture(&self) -> bool {
         P::FOREGROUND_CAPTURE
     }
@@ -798,7 +858,16 @@ impl<P: Platform> Backend for NativeBackend<P> {
         element: ElementId,
         call: &CallContext<'_>,
     ) -> ActionOutcome {
-        self.action(json!({"operation":"press","target":target_json(target),"binding":binding.token,"element":element.0}),call)
+        let request = json!({"operation":"press","target":target_json(target),"binding":binding.token,"element":element.0});
+        #[cfg(target_os = "windows")]
+        let request = if let Some(admission) = &binding.locator {
+            let mut request = request;
+            request["_locator_before_us"] = json!(admission.before_us);
+            request
+        } else {
+            request
+        };
+        self.action(request, call)
     }
     fn set_value(
         &self,
@@ -1119,6 +1188,34 @@ fn encode_png_color(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn grouped_button_proof_does_not_expand_public_observe_scopes() {
+        use crate::backends::windows::{NativeBackend, Platform as Windows};
+        assert!(Windows::DISCOVERY_SCOPES.contains(&ObserveScopeKind::Descendants));
+        assert_eq!(
+            NativeBackend::locator_actions(),
+            LocatorActions::GroupButton
+        );
+        assert_eq!(
+            NativeBackend::description()["supported_observe_scopes"],
+            json!(["window", "subtree", "region", "menu"])
+        );
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn paired_reads_do_not_advertise_scoped_writes() {
+        use crate::backends::linux::{NativeBackend, Platform as Linux};
+        assert!(Linux::SINGLE_WINDOW_SELECTOR_WRITES);
+        assert_eq!(
+            NativeBackend::locator_actions(),
+            LocatorActions::Unsupported
+        );
+        assert_eq!(
+            NativeBackend::description()["supported_observe_scopes"],
+            json!(["window"])
+        );
+    }
     #[test]
     fn action_evidence_accepts_noop_focus_and_sanitized_setter_mismatch() {
         assert_eq!(

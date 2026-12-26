@@ -50,12 +50,27 @@ pub(super) fn register(
     Ok(result)
 }
 
+pub(in crate::package) struct DirectoryLock(std::fs::File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent fork may retain the same open file description until
+        // exec. Release our lock now, even if that child hasn't closed it yet.
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(unix)]
+impl DirectoryLock {
+    fn acquire(file: std::fs::File) -> Option<Self> {
+        file.try_lock().ok()?;
+        Some(Self(file))
+    }
+}
+
 pub(super) enum ConfigLock {
-    OpenCode {
-        _lock: opencode::DirectoryLock,
-    },
     Directory {
-        _lock: std::fs::File,
+        _lock: DirectoryLock,
     },
     #[cfg(unix)]
     Pi {
@@ -73,7 +88,7 @@ pub(super) fn check_config(
         "dsh-desktop" => dsh::check_registration(registered, install)
             .map(|_lock| ConfigLock::Directory { _lock }),
         "opencode" => opencode::check_registration(registered, workspace?, install)
-            .map(|_lock| ConfigLock::OpenCode { _lock }),
+            .map(|_lock| ConfigLock::Directory { _lock }),
         #[cfg(unix)]
         "pi" => pi::check_registration(registered, workspace?, install)
             .map(|_lock| ConfigLock::Pi { _lock }),

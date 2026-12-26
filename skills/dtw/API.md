@@ -7,7 +7,10 @@
 ## Tools
 
 `dtw mcp` exposes `apps` and `exec`. `exec` runs the methods below in an
-app-scoped JavaScript execution.
+app-scoped JavaScript execution. DTW selects the least disruptive supported
+route for each operation. No startup or script mode is required. To check
+whether an app is running without launching it, use only `apps` with
+`state:'running'`. An ordinary `look` on an installed app can launch it.
 
 ### Read a tool result
 
@@ -149,9 +152,10 @@ the same call.
   If automatic input preparation fails before payload delivery, the requested
   input is `not_dispatched`; preparation may still have changed focus. Its error
   identifies that stage. Cleanup failures remain explicit errors.
-  Windows defaults to foreground interaction; DTW prepares the exact receiver.
-  macOS prefers effective background capabilities and directly uses foreground
-  or the real pointer when needed. Changes remain in place after settlement.
+  Prefer semantics. Windows can read a background window and prepares the
+  exact foreground receiver for input or when an explicit capture requires
+  it. macOS tries supported background routes first. When an operation
+  requires focus or the real pointer, changes remain after settlement.
   Public `effects` reports dispatch and optional interruptions/acknowledgements.
   Delivery `route` / `reason` stay in the internal diagnostic ledger; the public
   response has no `effects.delivery` field.
@@ -197,13 +201,13 @@ the shorthand forms noted below.
 | `await app.look(options?)` | `{full?:boolean,interactive?:boolean,limit?:number,role?:string,text?:string,scope?:'window'\|'menu',target?:string} or {cursor:string}` | Start/reuse the app where supported (nonactivating by default on macOS); observe visible window layering and up to 80 semantic elements in the top surface. Use `interactive:true` for controls and `limit` (1–80) for a smaller page. Optional role (1–64 characters) and text (1–256) filter the native traversal, so relevant content beyond the default preview can be reached. `scope:'menu'` reads the selected window's app menu through the native menu scope without activating it; the default is window content. It requires a proven app window and does not expose Dock roots or menu extras. `target` observes the exact retained subtree of a previously observed ID (for example, File from a menu look); it cannot be combined with `scope`. Linux supports window scope alone, without subtree queries. It does not activate or expand menus. Unsupported/stale subtree reads fail without broadening to the window or a screenshot. `semantics.query` identifies the filtered scope; completeness and absence apply only within it. JavaScript always receives the full snapshot. Tool output compares with the previous published view. Window metadata is bounded to 32 entries. `full:true` forces a tool-output baseline. When `semantics.next` is present, pass it alone as `cursor` for the next page. |
 | `await app.wait(options)` | `{ms:number}` (1–10000) OR `{window?:'stable',title?:string,role?:string,text?:string,timeout_ms?:number}` | `{ms}` pauses without reading, launching or focusing; do not combine it with condition fields or `timeout_ms`. A numeric JS argument is supported shorthand. A title (case-insensitive substring) selects a visible window. The matching window is first in `windows`, and `elements` comes from that window. Role/text also requires a matching element. `window:'stable'` requires the same window metadata on consecutive samples at least 150 ms apart. Supply at least one condition. Default timeout is 2000 ms, maximum 10000 ms. Use the expected destination title or control after navigation. |
 | `await app.waitForNewWindow(options?)` | `{timeout_ms?:number}` (default 2000, max 10000) | Wait for a newly observed content window or menu surface of the same app instance, relative to a baseline taken before the last dispatched or possibly dispatched input, even from the preceding exec. A new surface does not prove the input caused it. This includes `quit` opening a save-confirmation dialog. Returns a full snapshot when that new surface appears; throws `wait_timeout` if it does not. A timeout retains that baseline for another wait without repeating input; success consumes it. `input_required` means there is no usable input baseline. Waiting never resends the triggering action or upgrades an unknown receipt to success. Use after New/Open or opening a popup. After Save/Cancel/Close dismisses a surface, use `look()` to verify the resulting view instead. |
-| `await app.capture(options?)` | `{full?:boolean,semantics?:boolean,region?:{x:number,y:number,width:number,height:number}}` | Return a PNG and its coordinate metadata. Windows captures the foreground window's on-screen region. Use `look()` for native elements, or opt into both with `semantics:true`. Windows chooses a size based on local image detail. Use `region` to inspect a small area. Pointer coordinates are relative to the resulting PNG. |
+| `await app.capture(options?)` | `{full?:boolean,semantics?:boolean,boxes?:boolean,region?:{x:number,y:number,width:number,height:number}}` | Return a PNG and its coordinate metadata. For [hit regions and a frame](#guarded-images), request `semantics:true,boxes:true`. Windows captures the foreground window's on-screen region. Use `look()` for native elements, or opt into both with `semantics:true`. Windows chooses a size based on local image detail. Use `region` to inspect a small area. Pointer coordinates are relative to the resulting PNG. |
 | `await app.readText(options)` | `{target:string,offset?:number,limit?:number}` (JS also accepts an observed ID string) | Read native textual content of an observed element. Returns `{text,offset,next_offset,total_length,unit:'utf16'}` inside JavaScript; use `return` or `print` for requested tool output. Offset is an integer from 0 to 4294967295 (default 0). Limit is an integer from 2 to 16384 UTF-16 units (default 4096). `next_offset:null` marks the end; stop there. Otherwise reuse `next_offset` and the same target without a new look to continue one retained text revision. This read does not refresh the scene or request a PNG. A fresh look/input can retire its source; stale reads fail instead of joining revisions. Titles/descriptions are not substituted for document text. Unsupported native text remains explicit. |
-| `app.getByRole(role, options?)` | Native role string and `{name?:string,exact?:boolean}` | Builds a locator without starting or reading the app. Resolve it with `await locator.click()`, `await locator.setValue(value)` or `await locator.waitFor({state?,value?,timeout?})`. See below. |
+| `app.getByRole(role, options?)` | Native role and `{name?,exact?,within?:{role,name},inWindow?:{title}}` | Create a [locator](#locators) without starting or reading the app. Resolve it with `click`, `setValue` or `waitFor`. |
 | `await app.invokeMenu(options)` | `{path:string[]}` | macOS native menu command, e.g. `{path:['File','Export','PDF']}`. Provide 2–16 exact path segments (each 1–256 characters), not a global text search. Only paths the native menu exposes and whose document destination is proved can be invoked; dynamically hidden branches can be refused. A command's dispatch does not prove that it saved or exported a file. |
 | `await app.showMenu(options)` | `{target:string}` | macOS: request the context menu of the observed native element if it advertises `showMenu`. Not a coordinate right-click. Observe the resulting menu before selecting a command. |
 | `await app.selectOption(options)` | `{target:string,option:string}` | macOS: select the exact named option of an observed native popup control advertising `selectOption`, in its focused document window. Not a setter for arbitrary text or a DOM select API. |
-| `await app.click(options)` | `{target:string}` OR `{selector:{role?:string,text?:string,scope?:'window'\|'menu'}}` OR `{x:number,y:number,unit?:'fraction',button?:'left'\|'right'\|'middle',count?:1\|2,modifiers?:string[]}` | Semantic target ID from the latest look or a unique selector, for controls advertising `press`. Editable text controls can advertise this action to focus the control without changing its text. Unsupported controls use screenshot coordinates. Use `app.click({target:'w1.e12'})` for an ID or `{selector:{text:'Continue'}}` for text. JS string shorthand accepts IDs or text selectors. Never mix target forms. Mouse options apply only to coordinates. Middle clicks require macOS. A single middle click can be delivered directly to a verified ordinary AppKit window without moving the real pointer or activating the app. Otherwise the visible-point route requires an already-foreground app and may move the real pointer. `modifiers: []` is equivalent to omitting the field. A nonempty array of unique `cmd`, `shift`, `option`, or `ctrl` values returns `unsupported_capability` before input. macOS can retain modifier flags in shared session state after a modified mouse event. |
+| `await app.click(options)` | `{target:string}` OR `{selector:{role?:string,text?:string,scope?:'window'\|'menu'}}` OR `{x:number,y:number,unit?:'fraction',button?:'left'\|'right'\|'middle',count?:1\|2,modifiers?:string[],frame?:string,guard?:'unchanged_patch'}` | Semantic target ID from the latest look or a unique selector, for controls advertising `press`. Editable text controls can advertise this action to focus the control without changing its text. For a visual target use current PNG coordinates. Keep every requested constraint. Use `app.click({target:'w1.e12'})` for an ID or `{selector:{text:'Continue'}}` for text. JS string shorthand accepts IDs or text selectors. Never mix target forms. Mouse options apply only to coordinates. Middle clicks require macOS. A single middle click can be delivered directly to a verified ordinary AppKit window without moving the real pointer or activating the app. Otherwise the visible-point route requires an already-foreground app and may move the real pointer. `modifiers: []` is equivalent to omitting the field. A nonempty array of unique `cmd`, `shift`, `option`, or `ctrl` values returns `unsupported_capability` before input. macOS can retain modifier flags in shared session state after a modified mouse event. |
 | `await app.move(point)` | `{x:number,y:number,unit?:'fraction'}` | Hover over a visible point in the current app image, enabling hover UI. |
 | `await app.drag(options)` | `{path:[{x:number,y:number},...],unit?:'fraction'}` | Content drag uses one left-button press, bounded path and paired release. 2–64 supplied points with movement, internally at most 256 samples. The entire path must stay within one observed window. A proven standard macOS or Windows title bar moves its window via native position, with the destination fully on one display. Other paths drag content. Unsupported provider/display boundaries are explicit. No held button survives a call. |
 | `await app.setValue(options)` | `{target:string,value:string}` OR `{selector:{role?:string,text?:string,scope?:'window'\|'menu'},value:string}` | Replace the complete native value of an editable text control advertising `setValue`, including clearing with an empty string. At most 16 KiB UTF-8 and 48 KiB after JSON encoding, with no NUL. Uses the existing native setter without clicking or selecting text first. DTW prepares and verifies the intended control internally; an extra `click` or `focus` is not required. It may not emit keyboard/DOM input events; use `typeText` for application typing behavior. `element_value_set` confirms immediate native readback when available. A proven different value yields `value_mismatch`; inspect before another input. Verify saves and submissions separately. |
@@ -215,24 +219,94 @@ the shorthand forms noted below.
 
 ### Locators
 
-A locator stores a query, not an observed element ID. Each operation resolves it
-in the selected app instance. Use DTW native roles such as `button` or `text_field`.
-`name` matches the native name, not its editable value or the broader `look({text})`
-search. The default is a case-insensitive substring; `exact:true` compares the
-whole name case-sensitively. This is not an ARIA name computation. Multiple
-matches do not select the first one. Use an observed ID instead when you need
-continuity with the same object rather than a newly resolved match.
+`app.getByRole(role, options?)` stores a native query. Each method resolves
+it afresh. Use `name` for the accessible name, `value` in `waitFor` for field
+contents, and `look({text})` for broader search. Name matching defaults to a
+case-insensitive substring. Use `exact:true` for a case-sensitive whole name.
+There is no first-match rule.
 
-`locator.waitFor` accepts `state:'attached'|'detached'|'enabled'|'disabled'`
-and/or an exact string `value`; a value alone implies `attached`. Do not combine
-`detached` with `value`. `timeout` is in milliseconds (default 10000, range 0–30000); `0` samples once.
-Success returns `{state,element?}`. The element uses the same bounded text previews and completeness fields as a scene element. A complete sample that
-does not satisfy the predicate by the deadline yields `wait_timeout`; missing proof
-can yield `selector_unproven` instead. A stopped app is not launched by this wait. Incomplete enumeration
-cannot prove absence or uniqueness; an unreadable value or unknown enablement
-does not satisfy the corresponding predicate. This wait issues no input. It does
-not implement DOM visibility, stability or a generic selected-state predicate.
-`setValue` is the same native setter as `app.setValue`, not Playwright `fill`.
+| Option | Meaning |
+| --- | --- |
+| `within:{role,name}` | One exact named ancestor. A nearby label or row number cannot prove membership. |
+| `inWindow:{title}` | One exact window title across the target app's running instances. |
+| `timeout` | Milliseconds on the method. Zero samples once. The execution deadline always applies. |
+| `verify` | A click postcondition, described below. |
+
+Use plain data objects. Roles have 1–64 characters. Names and titles have
+1–256. Avoid blank strings and NUL. A scoped request needs a running target,
+complete relevant pages and a unique window, ancestor and control. A
+changed identity stops the attempt. Use an observed ID for object continuity
+when a fresh name match would be insufficient.
+
+| Method | Behavior |
+| --- | --- |
+| `await locator.click({timeout?,verify?}?)` | Wait for one ready receiver and attempt one press. |
+| `await locator.setValue(value,{timeout?}?)` | Replace the entire native field. Read back the value, especially if the app normalizes text. |
+| `await locator.waitFor({state?,value?,timeout?})` | Read until a state or exact string value holds. Returns `{state,element?}` with bounded previews. No input or launch. |
+
+Action timeouts default to 2000 ms and accept 0–10000. Only pre-dispatch
+checks may repeat. On macOS even an explicit zero requests fresh native
+identity checks. A wait defaults to 10000 ms and accepts 0–30000. Choose
+`attached`, `detached`, `enabled` or `disabled`. A value implies attachment
+and cannot accompany `detached`. Missing evidence cannot prove absence,
+enablement or value.
+
+| Provider | Supported constraints beyond ordinary locators |
+| --- | --- |
+| macOS AX | Named ancestor, title, action timeout, scoped wait and setter, click verification. Scoped setters compare the original field's native UTF-8 readback. |
+| Windows UIA | WinForms `button` with `name`, `exact:true` and `within:{role:'group',name}`. Only `click` with optional `timeout`. Both native captions must agree with UIA. |
+| Linux X11 | AT-SPI can read across two eligible GTK windows. Writes require a single proven receiver. No scoped writes or click verification. |
+
+On refusal inspect `failure.diagnostics.stage` (`window`, `within`, `target` or `verify`)
+and `failure.diagnostics.selector`. A candidate's `context` is a search hint.
+`selector_not_found` means a complete search found nothing. `selector_unproven`
+means incomplete evidence. When present, `selector.proof_gap` names the missing
+proof. `selector_ambiguous` means multiple matches. The match count and
+candidate hints stop at two.
+Keep every constraint, including after `unsupported_capability`.
+
+### Verify a click
+
+Use `verify:{role,name,transition:'appeared',timeout?}` for a record-specific
+receipt in the same window. The exact predicate must be absent before input.
+`condition_already_true` and `condition_unproven` stop the click. The separate
+observation budget defaults to 2000 ms and accepts 0–10000. macOS rechecks
+the original accessibility root, title and document identity when available.
+An in-place replacement can be invisible if the app exposes no document ID.
+
+Read `effects.verifications` for the call, predicate, before, after and status.
+It retains up to eight checks plus `verifications_omitted` when needed. The
+JS click receipt includes `verification`. The model view shows a matching check
+once under `effects`. A satisfied predicate proves a visible transition only.
+For consequential writes check the durable record separately.
+
+After `verification_unknown`, `verification_unsatisfied`, an unknown dispatch,
+interruption or lost reply, stop writes. An unresolved verification allows
+only passive reads for the rest of that script, including in `catch` and
+`finally`. A host must retain the pending intent across calls and reconnects.
+Read the original record before deciding what remains unresolved.
+
+### Guarded images
+
+On macOS use `await app.capture({semantics:true,boxes:true})` to request
+aligned button regions. Use only `alignment:'validated'` with the matching
+PNG and `frame`. One supported visible window, proven geometry and a stable
+unrotated display are required. Missing regions can reflect clipping,
+ambiguity or occlusion. Other providers can return an ordinary image without
+usable boxes. Never infer a hit target from missing evidence.
+
+A `frame` alone checks the surface and destination opacity. It cannot detect
+changed content. For content protection, in the next call on this app and
+connection pass the exact frame and PNG coordinates to
+`app.click({x,y,frame,guard:'unchanged_patch'})`. It rechecks the window,
+display, stack and geometry, then compares a fully opaque
+32×32 patch in a fresh private capture. Use one unmodified left click.
+The receiving window must already have focus. DTW skips activation, hover
+and preparatory clicks. If physical input is required, the pointer must
+already be at the target. Even a refusal consumes the frame.
+A later error in the capture script can retire it before the PNG is returned.
+On `stale_scene` inspect again. Keep the guard. Matching pixels cannot
+establish business identity.
 
 ### Observations and receipts
 
@@ -552,16 +626,18 @@ Linux requires a local native X11 server with an EWMH window manager, XRes 1.2,
 XInput 2 and XTest. Wayland and XWayland return `wayland_unsupported`.
 
 `look` reads window metadata and, where available, the AT-SPI tree. The AT-SPI
-application must match the XRes owner by D-Bus PID and expose one visible window
-matching the managed X11 window by title and bounds. Linux supports window scope
-only. Subtree queries (`look({target})`) and menu scope are unavailable. Text
+application must match the XRes owner by D-Bus PID. A native action requires
+one proven receiver. Two eligible GTK windows in the same instance can expose
+read-only semantics when both titles, identities and geometries match the X11
+inventory uniquely. A pending write cannot switch to the remaining window if one
+disappears. Linux supports window scope only. Subtree queries (`look({target})`) and menu scope are unavailable. Text
 filters search accessible names and labels. `readText` reads bounded
 plain AT-SPI content using UTF-16 pages. Password controls cannot use `readText`
 or `setValue`. `setValue` uses the native editable-text interface and confirms
 the value when readback matches. Native `click` invokes a proven, enabled press
 action. Each new semantic observation issues fresh element IDs, so select from
-the latest observation. Multiple windows, missing AT-SPI or an unproven match
-leave semantics unavailable. Check the reason before continuing.
+the latest observation. Unsupported window sets, missing AT-SPI or an unproven
+match leave semantics unavailable. Check the reason before continuing.
 - `atspi_bus_unavailable` indicates a local bus or registry failure.
 - `atspi_app_not_found` means no matching PID registered on that bus.
 - `atspi_window_unproven` means window identity could not be verified.

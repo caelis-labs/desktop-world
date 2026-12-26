@@ -87,6 +87,30 @@ private func integer(_ value: Any?, _ field: String) throws -> UInt64 {
     return result
 }
 
+// A locator's precondition budget ends at the first payload. AX reply
+// and cleanup still use the original execution deadline. This timestamp
+// never comes from JavaScript and is shared with Rust's CLOCK_UPTIME_RAW.
+private func checkLocatorAdmission(_ request: [String: Any],
+                                   now: () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }) throws {
+    if let raw = request["_locator_before_ns"] {
+        let before = try integer(raw, "locator admission deadline")
+        guard now() < before else {
+            throw failure("wait_timeout", "Locator admission expired before native input")
+        }
+    }
+}
+
+// AX validation and focus observers can consume the remaining locator
+// budget. Recheck after those reads, immediately before each focus effect.
+// Never clear evidence of an earlier activation if the next one expires.
+private func locatorFocusEffect<T>(_ request: [String: Any], changed: inout Bool,
+                                   now: () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) },
+                                   _ effect: () -> T) throws -> T {
+    try checkLocatorAdmission(request, now: now)
+    changed = true
+    return effect()
+}
+
 private struct Deadline {
     let uptime: TimeInterval
 
@@ -1668,7 +1692,7 @@ private func performSemanticPress(deadline: Deadline, actionName: String = "AXPr
                                   now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                                   preflight: () throws -> Void = {},
                                   setTimeout: (Float) -> AXError,
-                                  dispatch: () -> AXError?) throws -> [String: Any] {
+                                  dispatch: () throws -> AXError?) throws -> [String: Any] {
     guard deadline.uptime - now() > 0.001 else { throw failure("deadline_exceeded", "No AX action budget remains") }
     try preflight()
     let remaining = deadline.uptime - now()
@@ -1679,7 +1703,7 @@ private func performSemanticPress(deadline: Deadline, actionName: String = "AXPr
                       attributeFailure: AXAttributeFailure(name: "AXMessagingTimeout", error: configured))
     }
     guard now() < deadline.uptime else { throw failure("deadline_exceeded", "Request deadline elapsed before AXPress") }
-    guard let result = dispatch() else { throw failure("closed", "Native input admission is closed") }
+    guard let result = try dispatch() else { throw failure("closed", "Native input admission is closed") }
     // Preserve the provider's positive acknowledgement even if it arrived late.
     // Core separately records deadline/cancellation uncertainty and retains this
     // original provider receipt; acceptance does not prove the UI effect.
@@ -2277,9 +2301,16 @@ private struct SurfaceAssociation {
 }
 
 private enum AssociationProofScope {
-    case full, sceneScrollGuard
+    case full, inventory, sceneScrollGuard
+
+    func eligible(sameOwner: Bool, role: String?, insetSheet: Bool) -> Bool {
+        // Ordinary same-process windows are already in the CG inventory.
+        // Do not launch a pixel proof for a root we will discard.
+        self != .inventory || !sameOwner || insetSheet || role == kAXMenuRole
+    }
 
     func provePixels(_ prove: () throws -> Bool) throws -> Bool {
+        guard !dtwPassiveReads else { return false }
         // The leased Scene brackets its resident semantic guard with its own
         // visibility/stack/full association proof. This branch proves only a
         // fresh AX relation; it cannot register or replace an association.
@@ -2504,7 +2535,7 @@ private func unprovenAssociationProbe<Value>(check: () throws -> Void,
 private func associatedClientRoot(_ surface: CGRecord, app: NativeApp,
                                    _ context: RequestContext,
                                    proofScope: AssociationProofScope = .full) throws -> AssociatedRoot? {
-    guard dtwAccessibilityGranted(request: true), surface.onscreen else { return nil }
+    guard !dtwPassiveReads, dtwAccessibilityGranted(request: true), surface.onscreen else { return nil }
     let points = [CGPoint(x: surface.bounds.midX, y: surface.bounds.midY),
                   CGPoint(x: surface.bounds.minX + min(12, surface.bounds.width / 3),
                           y: surface.bounds.minY + min(12, surface.bounds.height / 3)),
@@ -2529,6 +2560,8 @@ private func associatedClientRoot(_ surface: CGRecord, app: NativeApp,
                 guard let rect = try axRect(cursor, context.deadline) else { break }
                 let insetSheet = role == kAXSheetRole && surface.pid == app.pid
                     && insetSheetGeometry(rect, backing: surface.bounds)
+                guard proofScope.eligible(sameOwner: surface.pid == app.pid, role: role, insetSheet: insetSheet)
+                    else { break }
                 let matches: Bool
                 if insetSheet {
                     matches = try rect.contains(point) && attachedSheetForBacking(surface, app: app, context)
@@ -2713,9 +2746,105 @@ private struct RetainedSubtree<Element, Root> {
     }
 }
 
+// A locator's named row is a retained object, never a label looked up a second
+// time during dispatch. AXChildren established reachability during discovery.
+// Independently require AXParent to lead through that exact row to this root.
+private func locatorLineage<Element>(_ child: Element, container: Element?, root: Element,
+                                     equal: (Element, Element) -> Bool,
+                                     parent: (Element) throws -> Element?) rethrows -> Bool {
+    if let container, equal(child, container) { return false }
+    var inside = container == nil
+    let rooted = try boundedAncestor(child, is: root, equal: equal) { current in
+        let next = try parent(current)
+        if let container, let next, equal(next, container) { inside = true }
+        return next
+    }
+    return rooted && inside
+}
+
+private func locatorTitleMatches(_ registered: String, surface: String?, accessible: String?) -> Bool {
+    !registered.isEmpty && registered.unicodeScalars.count <= 256 &&
+    surface?.utf8.elementsEqual(registered.utf8) == true &&
+    accessible?.utf8.elementsEqual(registered.utf8) == true
+}
+
+// A matching surface title is insufficient when a tab or document is
+// replaced in place. Keep AXDocument private to the worker, never in a
+// public element, receipt, failure message or trace.
+private func locatorDocument(_ raw: Any?) throws -> Data? {
+    guard let raw else { return nil }
+    guard let value = raw as? String, value.utf8.count <= 8192 else {
+        throw failure("selector_unproven", "The document identifier could not be proven")
+    }
+    return Data(value.utf8)
+}
+
+private struct LocatorWindow<Root> {
+    let root: Root
+    let title: String
+    let document: Data?
+
+    func requireSame(root current: Root, title observed: String, document now: Data?,
+                     equal: (Root, Root) -> Bool) throws {
+        guard equal(root, current), title.utf8.elementsEqual(observed.utf8), document == now else {
+            throw failure("scope_changed", "The original window or document changed")
+        }
+    }
+}
+
+private struct NativeLocatorScope {
+    let window: LocatorWindow<AXUIElement>?
+    let container: NativeElement?
+
+    // An explicit timeout alone uses ordinary window discovery. At action
+    // admission it still needs the original AX root, control and exact name,
+    // even for timeout zero (no admission timestamp).
+    static func forInput(_ request: [String: Any], retained: Self?) -> Self? {
+        if let retained { return retained }
+        guard request["_locator_input"] as? Bool == true else { return nil }
+        return Self(window: nil, container: nil)
+    }
+
+    func proveChild(nameIncomplete: Bool, lineage: () throws -> Void, identity: () throws -> Void) throws {
+        guard !nameIncomplete else {
+            throw failure("selector_unproven", "The scoped control name is incomplete")
+        }
+        try lineage()
+        try identity()
+    }
+}
+
+private func requireSetterReadback(_ requested: String, actual: String, scope: NativeLocatorScope?,
+                                   sameRoot: @autoclosure () -> Bool, proveControl: () throws -> Void) throws {
+    if scope != nil {
+        guard sameRoot() else { throw failure("scope_changed", "The original AX root changed after setValue") }
+        try proveControl()
+    }
+    // Swift string equality preserves legacy canonical equivalence. A
+    // locator's value must also satisfy the exact comparison in waitFor.
+    guard scope == nil ? actual == requested : actual.utf8.elementsEqual(requested.utf8) else {
+        throw failure("value_mismatch", "The native setter accepted the value but the same control reported a different value; inspect before another action")
+    }
+}
+
+// The absence walk may span many pages. Its read-only validations allow
+// sheets, so ask for fresh input admission after the walk, before AXPress.
+private func locatorPressWindow<Window>(_ window: Window, verify: Bool,
+                                        proveAbsence: () throws -> Void,
+                                        validateForInput: () throws -> Window) throws -> Window {
+    guard verify else { return window }
+    try proveAbsence()
+    return try validateForInput()
+}
+
 private enum NativePressCapability {
     case action, focus
     case selection(AXUIElement)
+
+    var directlyPressable: Bool {
+        if case .action = self { return true }
+        return false
+    }
 }
 
 private struct NativeElement {
@@ -2819,6 +2948,7 @@ private struct NativeObservation {
     let root: AXUIElement
     let query: NativeQuery
     var discoveryRoot: AXUIElement? = nil
+    var locatorScope: NativeLocatorScope? = nil
     var menuScope = false
     var textSnapshots: [UInt64: String] = [:]
     var textSearchBudget = NativeTextSearchBudget()
@@ -2846,6 +2976,18 @@ private struct NativeObservation {
     }
 }
 
+private func discoveryRole(_ raw: Any?, filtered: Bool, reason: inout String?) -> String {
+    let role = raw as? String ?? ""
+    // Missing AXRole can hide an additional match even on a non-leaf
+    // or a deep page. Keep walking, but never certify uniqueness/absence.
+    // AXUnknown is itself a reported role on AppKit wrapper nodes. Keep
+    // traversing those wrappers and preserve the separate opaque-leaf test.
+    if filtered, reason == nil, role.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        reason = "unsupported_semantic_tree"
+    }
+    return role
+}
+
 private struct NativeQuery {
     let role: String?
     let text: String?
@@ -2854,7 +2996,7 @@ private struct NativeQuery {
 
     // The Rust bridge sends an explicit default scope. Keep it equivalent to
     // the original omitted scope for bounded cold AX materialization reads.
-    var isWindowScope: Bool { scope.isEmpty || scope["kind"] as? String == "window" }
+    var isWindowScope: Bool { scope.isEmpty || ["window", "named_window"].contains(scope["kind"] as? String ?? "") }
 
     init(_ value: Any?) throws {
         if let value, !(value is [String: Any]) {
@@ -2863,7 +3005,7 @@ private struct NativeQuery {
         let object = value as? [String: Any] ?? [:]
         scope = object["scope"] as? [String: Any] ?? [:]
         if let kind = scope["kind"] as? String,
-           !["window", "menu", "subtree", "region"].contains(kind) {
+           !["window", "menu", "subtree", "region", "named_window", "descendants"].contains(kind) {
             throw failure("invalid_request", "Unknown discovery scope")
         }
         func optional(_ field: String) throws -> String? {
@@ -2906,7 +3048,22 @@ func textPage(_ text: String, offset: Int, limit: Int) throws -> (String, Int?) 
 // prerequisite for a readable tree. The compatibility copy is request-local.
 private enum DiscoveryFrame {
     case node(AXUIElement, Int, Int)
-    case children(AXUIElement, Int, Int, Int?, AXUIElement?)
+    case children(AXUIElement, Int, Int, Int?, AXUIElement?, required: Bool)
+}
+
+// A locator must distinguish an empty container from an unavailable branch,
+// including during the initial, window-wide search for a named parent.
+// Leaf controls and AppKit's AXUnknown wrappers can omit AXChildren.
+private func discoveryRequiresChildren(_ role: String, filtered: Bool, descendantRoot: Bool) -> Bool {
+    if descendantRoot { return true }
+    guard filtered else { return false }
+    switch role {
+    case kAXWindowRole, kAXSheetRole, kAXGroupRole, kAXRowRole, kAXTableRole, kAXListRole, kAXCellRole,
+         kAXScrollAreaRole, kAXToolbarRole, kAXTabGroupRole, "AXOutline", "AXSplitGroup",
+         "AXBrowser", "AXColumn", "AXGrid", "AXWebArea":
+        return true
+    default: return false
+    }
 }
 
 private func permitsAXArrayCopy(_ error: AXError) -> Bool {
@@ -3011,10 +3168,22 @@ private enum SemanticReadinessDecision: String { case ready, pending, opaque, em
 private let semanticReadinessBudget: TimeInterval = 3
 private struct SemanticEnablement {
     let manual: Bool
-    let manualResult: Int32
+    let manualResult: Int32?
     let manualAttemptedAt: TimeInterval?
     let enhancedResult: Int32?
     let enhancedAttemptedAt: TimeInterval?
+}
+
+// AX opt-in changes the target process. Passive reads sample only the
+// existing tree and never report a skipped setter as an OS failure.
+private func semanticEnablement(passive: Bool, cached: SemanticEnablement?,
+                                optIn: () throws -> SemanticEnablement) rethrows -> SemanticEnablement {
+    if passive {
+        return SemanticEnablement(manual: false, manualResult: nil, manualAttemptedAt: nil,
+                                  enhancedResult: nil, enhancedAttemptedAt: nil)
+    }
+    if let cached { return cached }
+    return try optIn()
 }
 
 // One read-only opportunity within an already-proven explicit-focus scope.
@@ -3129,8 +3298,12 @@ private struct SemanticReadinessSample {
            depth <= 4, containers.contains(parentRole) { shallowUnknown = true }
     }
     func decision(manualOptIn: Bool, elapsed: TimeInterval,
-                  materializationRemaining: TimeInterval? = nil, scanComplete: Bool = true) -> SemanticReadinessDecision {
+                  materializationRemaining: TimeInterval? = nil, scanComplete: Bool = true,
+                  passive: Bool = false) -> SemanticReadinessDecision {
         if populatedWebArea { return .ready }
+        // A process requiring AX opt-in may expose just its native window
+        // decorations. That cannot establish that its content is absent.
+        if passive && onlyStructure { return .emptyContent }
         // Electron defers either opt-in. A completely scanned shell is not
         // ready merely because its empty containers are nested more deeply.
         // Only typed window decorations (and their descendants) are ignored;
@@ -3466,14 +3639,16 @@ private final class BackgroundInputValidation {
     let keyboard: Bool
     let context: RequestContext
     let window: AXUIElement?
+    let frameWindow: AXUIElement?
     let chromeHover: ChromeWebHover?
     let textTarget: NativeElement?
     private var children: [(element: AXUIElement, isWindow: Bool)] = []
 
     init(target: NativeTarget, deadlineMilliseconds: UInt64, keyboard: Bool,
          context: RequestContext, window: AXUIElement?, chromeHover: ChromeWebHover? = nil,
-         textTarget: NativeElement? = nil) {
+         textTarget: NativeElement? = nil, frameWindow: AXUIElement? = nil) {
         self.chromeHover = chromeHover
+        self.frameWindow = frameWindow
         self.textTarget = textTarget
         self.target = target; self.deadlineMilliseconds = deadlineMilliseconds
         self.keyboard = keyboard; self.context = context; self.window = window
@@ -3992,8 +4167,12 @@ private final class NativeStore: @unchecked Sendable {
     private var backgroundValidation: BackgroundInputValidation?
     private lazy var focusObserver = FocusActivationObserver()
     private var windows: [WindowSlot: NativeTarget] = [:]
+    private var registeredTitles: [WindowSlot: String] = [:]
     private var associatedSurfaces: [WindowSlot: SurfaceAssociation] = [:]
     private var semanticWindows: [WindowSlot: RegisteredWindow] = [:]
+    // The supervisor serializes presses and their postcondition samples.
+    // Only the last acknowledged verified press in this execution may pin one root.
+    private var pressedWindow: (target: NativeTarget, window: LocatorWindow<AXUIElement>)?
     // Keep the original opt-in decision and raw diagnostics together so a
     // later query can distinguish cached enablement from a new setter attempt.
     private var enabledApps: [NativeApp: SemanticEnablement] = [:]
@@ -4047,6 +4226,7 @@ private final class NativeStore: @unchecked Sendable {
         let target = try (sameAssociation ? windows[slot] : nil)
             ?? NativeTarget(app: app, nativeID: record.id, generation: nextGeneration())
         windows[slot] = target
+        registeredTitles[slot] = title
         associatedSurfaces[slot] = association
         return ["target": target.json, "title": title, "bounds": record.coordinates, "onscreen": record.onscreen]
     }
@@ -4055,6 +4235,7 @@ private final class NativeStore: @unchecked Sendable {
         // Compare only final target generations. A scoped bind leaves other
         // slots present, so their valid observations/AX roots remain usable.
         semanticWindows = currentWindowBindings(semanticWindows, windows: windows) { $0.target }
+        registeredTitles = registeredTitles.filter { windows[$0.key] != nil }
         observations = currentWindowBindings(observations, windows: windows) { $0.target }
     }
 
@@ -4126,7 +4307,10 @@ private final class NativeStore: @unchecked Sendable {
         var associated: [CGWindowID: SurfaceAssociation] = [:]
         var associationErrors: [Int32] = []
         let onScreen = visibleSource.compactMap(cgRecord).filter(\.onscreen)
-        if dtwAccessibilityGranted(request: true), let firstOwned = onScreen.firstIndex(where: { $0.pid == app.pid }) {
+        // Optional attribution can capture other surfaces to establish pixel
+        // ownership. A passive inventory only lists proven client windows.
+        if !dtwPassiveReads, dtwAccessibilityGranted(request: true),
+           let firstOwned = onScreen.firstIndex(where: { $0.pid == app.pid }) {
             // Associated sheets/menus are in front of their client window. Do
             // not probe unrelated hidden windows or applications behind it.
             // AppKit popup menus can own their CG surface in the client process
@@ -4140,7 +4324,7 @@ private final class NativeStore: @unchecked Sendable {
                     try context.deadline.check()
                     try context.verify(app)
                 }, read: {
-                    try associatedClientRoot(record, app: app, context)
+                    try associatedClientRoot(record, app: app, context, proofScope: .inventory)
                 })
                 if let probeError {
                     associationErrors.append(probeError)
@@ -4770,6 +4954,14 @@ private final class NativeStore: @unchecked Sendable {
         return settable.boolValue
     }
 
+    private func protectedLocatorField(_ element: AXUIElement, _ deadline: Deadline) throws -> Bool {
+        if try axAttribute(element, kAXSubroleAttribute, deadline) as? String == kAXSecureTextFieldSubrole {
+            return true
+        }
+        guard let protected = try axAttribute(element, "AXProtectedContent", deadline) else { return false }
+        return CFGetTypeID(protected) != CFBooleanGetTypeID() || (protected as? Bool) != false
+    }
+
     private func regionElementProof(_ element: AXUIElement, root: AXUIElement, target: NativeTarget,
                                     region: CGRect, bounds: CGRect, deadline: Deadline) throws -> RegionElementProof<AXUIElement>? {
         guard let rect = try axRect(element, deadline) else {
@@ -4821,13 +5013,74 @@ private final class NativeStore: @unchecked Sendable {
         }
     }
 
+    private func proveLocatorTitle(_ title: String, root: AXUIElement, target: NativeTarget,
+                                   deadline: Deadline, initial: Bool = false) throws {
+        let rows = try cgWindowRows(deadline, only: target.nativeID)
+        guard rows.count == 1, let record = cgRecord(rows[0]),
+              record.id == target.nativeID, record.pid == target.app.pid,
+              try axWindowID(root, deadline) == target.nativeID,
+              try axAttribute(root, kAXRoleAttribute, deadline) as? String == kAXWindowRole,
+              try locatorTitleMatches(title, surface: rows[0][kCGWindowName as String] as? String,
+                    accessible: axAttribute(root, kAXTitleAttribute, deadline) as? String) else {
+            throw failure(initial ? "selector_unproven" : "scope_changed",
+                          "The complete native window title and AX window could not be confirmed")
+        }
+    }
+
+    private func proveLocatorLineage(_ child: AXUIElement, in observation: NativeObservation,
+                                     deadline: Deadline) throws {
+        guard let scope = observation.locatorScope else { return }
+        guard try locatorLineage(child, container: scope.container?.element, root: observation.root,
+                                 equal: CFEqual, parent: { current in
+            guard try axPID(current, deadline) == observation.target.app.pid,
+                  let role = try axAttribute(current, kAXRoleAttribute, deadline) as? String,
+                  ![kAXWindowRole, kAXApplicationRole, kAXSheetRole, kAXMenuRole, kAXMenuBarRole].contains(role)
+            else { return nil }
+            return axElement(try axAttribute(current, kAXParentAttribute, deadline))
+        }) else {
+            throw failure("scope_changed", "The retained control left its named container or window")
+        }
+    }
+
+    private func proveLocatorScope(_ observation: NativeObservation, child: NativeElement? = nil,
+                                   deadline: Deadline) throws {
+        guard let scope = observation.locatorScope else { return }
+        do {
+            if let window = scope.window {
+                try proveLocatorTitle(window.title, root: observation.root, target: observation.target, deadline: deadline)
+                try window.requireSame(root: observation.root, title: window.title,
+                    document: locatorDocument(axAttribute(observation.root, kAXDocumentAttribute, deadline)),
+                    equal: CFEqual)
+            }
+            if let child {
+                try scope.proveChild(nameIncomplete: child.nameIncomplete, lineage: {
+                    try self.proveLocatorLineage(child.element, in: observation, deadline: deadline)
+                }, identity: {
+                    try self.validateRetainedName(child, deadline: deadline)
+                })
+            }
+            if let container = scope.container {
+                guard try owned(container.element, by: observation.root, target: observation.target, deadline: deadline) else {
+                    throw failure("scope_changed", "The named container left its observed window")
+                }
+                // Check the business label last. Virtualized rows can change it
+                // in place while retaining both the AX group and the button.
+                try validateRetainedName(container, deadline: deadline)
+            }
+        } catch let error as NativeFailure where error.code == "target_changed"
+            || error.attributeFailure?.error == .invalidUIElement {
+            throw failure("scope_changed", "The retained locator identity, role or name changed; observe again")
+        }
+    }
+
     private func discoveryPage(_ observation: inout NativeObservation,
                                binding: String, context: RequestContext) throws -> [String: Any] {
         let window = try validate(observation.target, context, input: false)
         guard CFEqual(window.element, observation.root) else {
             throw failure("target_changed", "Discovery root was replaced")
         }
-        if let scoped = observation.discoveryRoot,
+        try proveLocatorScope(observation, deadline: context.deadline)
+        if observation.locatorScope == nil, let scoped = observation.discoveryRoot,
            try !owned(scoped, by: window.element, target: observation.target, deadline: context.deadline) {
             throw failure("stale_observation", "Discovery subtree or menu left its original scope")
         }
@@ -4874,7 +5127,8 @@ private final class NativeStore: @unchecked Sendable {
                         observation.note("ownership_unproven")
                         continue
                     }
-                    let role = try axAttribute(element, kAXRoleAttribute, pageDeadline) as? String ?? ""
+                    let rawRole = try axAttribute(element, kAXRoleAttribute, pageDeadline)
+                    let role = discoveryRole(rawRole, filtered: observation.query.role != nil, reason: &observation.reason)
                     nodeRole = semanticRole(role)
                     if !CFEqual(element, observation.root), [kAXSheetRole, kAXWindowRole].contains(role) { continue }
                     if !observation.menuScope,
@@ -4898,8 +5152,15 @@ private final class NativeStore: @unchecked Sendable {
                        try axChildCount(element, pageDeadline, required: false) == 0 {
                         observation.note("unsupported_semantic_tree")
                     }
-                    observation.pending.append(.children(element, depth, 0, nil, nil))
+                    let descendantRoot = depth == 0 && observation.locatorScope?.container != nil
+                    let requireChildren = discoveryRequiresChildren(role,
+                        filtered: observation.query.role != nil || observation.locatorScope != nil,
+                        descendantRoot: descendantRoot)
+                    observation.pending.append(.children(element, depth, 0, nil, nil, required: requireChildren))
                     scheduledChildren = true
+                    // Public subtree discovery includes its root. A locator
+                    // scoped to a named container must consider descendants only.
+                    if descendantRoot { continue }
                     let subrole = [kAXButtonRole, kAXRadioButtonRole].contains(role)
                         ? try axAttribute(element, kAXSubroleAttribute, pageDeadline) as? String : nil
                     let normalizedRole = semanticRole(role, subrole: subrole)
@@ -4920,7 +5181,9 @@ private final class NativeStore: @unchecked Sendable {
                         return String(String.UnicodeScalarView(preview.prefix(256)))
                     }
                     let title = try text(kAXTitleAttribute)
-                    let value = try text(kAXValueAttribute)
+                    let protected = try observation.locatorScope != nil && supportsStringValueEditing(role)
+                        && protectedLocatorField(element, pageDeadline)
+                    let value = try protected ? nil : text(kAXValueAttribute)
                     let descriptionRead = try optionalDescription { try text(kAXDescriptionAttribute) }
                     if descriptionRead.unavailable && !textMatch.matched { observation.note("node_unavailable") }
                     let nameIncomplete = title?.isEmpty == false
@@ -4955,9 +5218,11 @@ private final class NativeStore: @unchecked Sendable {
                         declared = names
                         return names
                     }
-                    let press = try pressCapability(element, role: role, enabled: enabled,
+                    var press = try pressCapability(element, role: role, enabled: enabled,
                                                  window: window.element, target: observation.target,
                                                  deadline: pageDeadline, declaredActions: currentActions)
+                    // No selection of a parent row or focus-only substitute.
+                    if observation.locatorScope != nil, press?.directlyPressable != true { press = nil }
                     var menuActions: [String] = []
                     if enabled == true, !observation.menuScope, ![kAXMenuRole, kAXMenuItemRole, kAXMenuBarItemRole].contains(role),
                        let names = try declared ?? (press != nil ? currentActions() : nil) {
@@ -4972,7 +5237,8 @@ private final class NativeStore: @unchecked Sendable {
                                             nameIncomplete: nameIncomplete, value: fields.value,
                                             valueTruncated: truncated.contains(kAXValueAttribute),
                                             enabled: enabled, pressCapability: press,
-                                            canSetValue: try settable(element, role: role, enabled: enabled == true, window: window.element, target: observation.target, deadline: pageDeadline),
+                                            canSetValue: try !protected && (observation.locatorScope == nil || !truncated.contains(kAXValueAttribute))
+                                                && settable(element, role: role, enabled: enabled == true, window: window.element, target: observation.target, deadline: pageDeadline),
                                             menuActions: menuActions, regionProof: regionProof)
                     let size = try rowBytes(row)
                     if bytes + size > 12 * 1_024 {
@@ -4999,9 +5265,9 @@ private final class NativeStore: @unchecked Sendable {
                     // The saved child frame, if any, is visited on a later page.
                     observation.note((error as? NativeFailure)?.code == "geometry_unavailable" ? "geometry_unavailable" : "node_unavailable")
                 }
-            case let .children(element, depth, index, expectedCount, previous):
+            case let .children(element, depth, index, expectedCount, previous, required):
                 do {
-                    let count = try axChildCount(element, pageDeadline)
+                    let count = try axChildCount(element, pageDeadline, required: required)
                     if let expectedCount, expectedCount != count { observation.note("tree_changed") }
                     guard index < count else { continue } // Includes count == 0.
                     guard depth < 64 else { observation.note("depth_limit"); continue }
@@ -5022,7 +5288,8 @@ private final class NativeStore: @unchecked Sendable {
                         observation.pending.removeAll()
                         break
                     }
-                    observation.pending.append(.children(element, depth, index + children.count, count, children.last))
+                    observation.pending.append(.children(element, depth, index + children.count, count,
+                                                         children.last, required: required))
                     observation.pending.append(contentsOf: children.reversed().map { .node($0, depth + 1, 0) })
                 } catch {
                     if let native = error as? NativeFailure, native.code == "deadline_exceeded",
@@ -5039,14 +5306,16 @@ private final class NativeStore: @unchecked Sendable {
         guard CFEqual(final.element, observation.root) else {
             throw failure("target_changed", "Discovery root changed during page construction")
         }
-        if let scoped = observation.discoveryRoot,
+        if observation.locatorScope == nil, let scoped = observation.discoveryRoot,
            try !owned(scoped, by: final.element, target: observation.target, deadline: context.deadline) {
             throw failure("stale_observation", "Discovery subtree or menu changed during page construction")
         }
         for row in rows {
+            try proveLocatorLineage(row.element, in: observation, deadline: context.deadline)
             try validateRegionElement(row, root: final.element, target: observation.target,
                                       bounds: final.cg.bounds, deadline: context.deadline)
         }
+        try proveLocatorScope(observation, deadline: context.deadline)
         try context.deadline.check()
         let hasMore = !observation.pending.isEmpty || observation.buffered != nil
         // One optional focus sample per page, never a per-row AX query.
@@ -5093,11 +5362,9 @@ private final class NativeStore: @unchecked Sendable {
         _ = try validateSurface(target, context)
         guard dtwAccessibilityGranted(request: true) else { let error = dtwPermissionError("accessibility")
             throw failure("permission_required", error["message"] as! String, details: error["details"] as? [String: Any]) }
-        let application = AXUIElementCreateApplication(target.app.pid)
-        let enablement: SemanticEnablement
         let enablementCached = enabledApps[target.app] != nil
-        if let cached = enabledApps[target.app] { enablement = cached }
-        else {
+        let enablement = try semanticEnablement(passive: dtwPassiveReads, cached: enabledApps[target.app]) {
+            let application = AXUIElementCreateApplication(target.app.pid)
             try context.deadline.prepare(application)
             let manualAttemptedAt = ProcessInfo.processInfo.systemUptime
             var result = AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -5117,10 +5384,11 @@ private final class NativeStore: @unchecked Sendable {
             // errors say nothing about ordinary window/tree readability. The
             // actual reads below still prove permission, identity and coverage.
             try context.verify(target.app)
-            enablement = SemanticEnablement(manual: manual, manualResult: manualResult,
-                                            manualAttemptedAt: manual ? manualAttemptedAt : nil,
-                                            enhancedResult: enhancedResult, enhancedAttemptedAt: enhancedAttemptedAt)
+            let enablement = SemanticEnablement(manual: manual, manualResult: manualResult,
+                                                manualAttemptedAt: manual ? manualAttemptedAt : nil,
+                                                enhancedResult: enhancedResult, enhancedAttemptedAt: enhancedAttemptedAt)
             enabledApps[target.app] = enablement
+            return enablement
         }
         let started = ProcessInfo.processInfo.systemUptime
         // Keep the first successful Manual poke's clock in the birth-keyed
@@ -5149,7 +5417,7 @@ private final class NativeStore: @unchecked Sendable {
                 "elapsed_ms":Int((ProcessInfo.processInfo.systemUptime-started)*1000),
                 "manual_opt_in":enablement.manual,
                 "enablement_cached":enablementCached,
-                "manual_setter_result":enablement.manualResult,
+                "manual_setter_result":enablement.manualResult as Any? ?? NSNull(),
                 "enhanced_setter_result":enablement.enhancedResult as Any? ?? NSNull(),
                 "materialization_recheck":materializationUntil != nil,
                 "foreground_readiness":foregroundReadiness != nil,
@@ -5181,7 +5449,7 @@ private final class NativeStore: @unchecked Sendable {
                     let (element, depth, parentRole, parentDecoration) = queue[index]; index += 1
                     let role = try axAttribute(element, kAXRoleAttribute, readiness) as? String ?? ""
                     var decoration = parentDecoration
-                    if manualUntil != nil && role == kAXButtonRole && !decoration {
+                    if (manualUntil != nil || dtwPassiveReads) && role == kAXButtonRole && !decoration {
                         let value = try axAttribute(element, kAXSubroleAttribute, readiness)
                         guard value == nil || value is String else {
                             throw failure("ax_unavailable", "Native window decoration subrole was not a string")
@@ -5228,7 +5496,8 @@ private final class NativeStore: @unchecked Sendable {
                 let sampledAt = ProcessInfo.processInfo.systemUptime
                 var decision = sample.decision(manualOptIn: enablement.manual,
                     elapsed: sampledAt-started,
-                    materializationRemaining: manualUntil.map { $0-sampledAt }, scanComplete: !lastScanTruncated)
+                    materializationRemaining: manualUntil.map { $0-sampledAt }, scanComplete: !lastScanTruncated,
+                    passive: dtwPassiveReads)
                 lastPending = decision != .ready
                 // Expiry during this final sample must not turn an observed
                 // shell into ready. Preserve the attempt even at zero budget.
@@ -5291,7 +5560,9 @@ private final class NativeStore: @unchecked Sendable {
         let query = try NativeQuery(request["query"])
         let source: RetainedSubtree<NativeElement, AXUIElement>?
         let sourceInMenu: Bool
-        if query.scope["kind"] as? String == "subtree" {
+        let kind = query.scope["kind"] as? String
+        var locatorScope: NativeLocatorScope?
+        if kind == "subtree" || kind == "descendants" {
             guard let binding = query.scope["binding"] as? String,
                   let prior = observations[binding], prior.target == target,
                   let retained = prior.elements.first(where: { $0.id == (try? integer(query.scope["element"], "scope.element")) }) else {
@@ -5299,13 +5570,39 @@ private final class NativeStore: @unchecked Sendable {
             }
             source = RetainedSubtree(element: retained, root: prior.root)
             sourceInMenu = prior.menuScope
-        } else { source = nil; sourceInMenu = false }
+            if kind == "descendants" {
+                guard prior.query.isWindowScope, !prior.menuScope,
+                      prior.pending.isEmpty, prior.buffered == nil, prior.reason == nil,
+                      !retained.nameIncomplete, retained.name?.isEmpty == false else {
+                    throw failure("selector_unproven", "Named container needs a complete window query and name")
+                }
+                locatorScope = NativeLocatorScope(window: prior.locatorScope?.window, container: retained)
+            }
+        } else {
+            source = nil
+            sourceInMenu = false
+        }
         guard observations.count < 8 else {
             throw failure("registry_exhausted", "At most eight live semantic queries may be retained")
         }
         semanticWindows.removeValue(forKey: WindowSlot(app: target.app, id: target.nativeID))
         let readinessReason = query.scope["kind"] as? String == "menu" ? nil : try prepareSemantics(target, context)
         let window = try validate(target, context, input: false)
+        if kind == "named_window" {
+            guard let title = registeredTitles[WindowSlot(app: target.app, id: target.nativeID)] else {
+                throw failure("selector_unproven", "Named window has no registered title")
+            }
+            try proveLocatorTitle(title, root: window.element, target: target, deadline: context.deadline, initial: true)
+            let document = try locatorDocument(axAttribute(window.element, kAXDocumentAttribute, context.deadline))
+            if query.scope["after_press"] as? Bool == true {
+                guard let pinned = pressedWindow, pinned.target == target else {
+                    throw failure("scope_changed", "No original press window is retained")
+                }
+                try pinned.window.requireSame(root: window.element, title: title, document: document, equal: CFEqual)
+            }
+            locatorScope = NativeLocatorScope(window: LocatorWindow(root: window.element, title: title,
+                                                                    document: document), container: nil)
+        }
         let root: AXUIElement
         if query.scope["kind"] as? String == "menu" {
             guard let bar = axElement(try axAttribute(AXUIElementCreateApplication(target.app.pid), kAXMenuBarAttribute, context.deadline)),
@@ -5333,6 +5630,7 @@ private final class NativeStore: @unchecked Sendable {
         let binding = UUID().uuidString
         var observation = NativeObservation(target: target, root: window.element, query: query,
                                             discoveryRoot: CFEqual(root, window.element) ? nil : root,
+                                            locatorScope: locatorScope,
                                             menuScope: query.scope["kind"] as? String == "menu" || sourceInMenu,
                                             pending: [.node(root, 0, 0)])
         observation.reason = readinessReason
@@ -5344,13 +5642,127 @@ private final class NativeStore: @unchecked Sendable {
             now: ProcessInfo.processInfo.systemUptime) {
             let reason = try prepareSemantics(target, context, materializationUntil: until)
             let refreshed = try validate(target, context, input: false)
+            if locatorScope != nil && !CFEqual(refreshed.element, window.element) {
+                throw failure("scope_changed", "The named AX window changed during initial discovery")
+            }
             observation = NativeObservation(target: target, root: refreshed.element, query: query,
+                                            locatorScope: locatorScope,
                                             pending: [.node(refreshed.element, 0, 0)])
             observation.reason = reason
             page = try discoveryPage(&observation, binding: binding, context: context)
         }
         observations[binding] = observation
         return page
+    }
+
+    // A successful sample describes one unrotated display and one unobscured
+    // application window. Helpers, sheets and cross-display layouts cannot
+    // establish this restricted projection.
+    private func visualSample(_ request: [String: Any], _ context: RequestContext) throws -> [String: Any] {
+        let target = try NativeTarget(request["target"])
+        let record = try validateSurface(target, context)
+        let unknown = failure("geometry_unavailable", "A stable visual surface could not be proved")
+        guard record.pid == target.app.pid, record.onscreen,
+              let ids = request["elements"] as? [Any], ids.count <= 80 else { throw unknown }
+        var regions: [[String: Any]] = []
+        if let binding = request["binding"] as? String {
+            guard let observation = observations[binding], observation.target == target,
+                  observation.query.isWindowScope, !observation.menuScope else { throw unknown }
+            let window = try validate(target, context, input: false)
+            guard CFEqual(window.element, observation.root), window.cg.bounds == record.bounds,
+                  try axWindowID(window.element, context.deadline) == target.nativeID,
+                  try axAttribute(window.element, kAXRoleAttribute, context.deadline) as? String == kAXWindowRole,
+                  try axRect(window.element, context.deadline) == record.bounds else { throw unknown }
+            let desktop = AXUIElementCreateSystemWide()
+            for raw in ids {
+                let id = try integer(raw, "element")
+                guard let retained = observation.elements.first(where: { $0.id == id }) else { throw unknown }
+                guard retained.role == "button", retained.pressCapability?.directlyPressable == true,
+                      !retained.nameIncomplete, retained.name?.isEmpty == false,
+                      try !protectedLocatorField(retained.element, context.deadline),
+                      try owned(retained.element, by: window.element, target: target, deadline: context.deadline),
+                      let proof = try regionElementProof(retained.element, root: window.element, target: target,
+                        region: record.bounds, bounds: record.bounds, deadline: context.deadline),
+                      record.bounds.contains(proof.element),
+                      proof.viewports.allSatisfy({ $0.1.contains(proof.element) }) else { continue }
+                try validateRetainedName(retained, deadline: context.deadline)
+                let rect = proof.element
+                let inset = rect.insetBy(dx: min(2, rect.width / 4), dy: min(2, rect.height / 4))
+                let probes = [CGPoint(x: rect.midX, y: rect.midY), CGPoint(x: inset.minX, y: inset.minY),
+                              CGPoint(x: inset.maxX, y: inset.minY), CGPoint(x: inset.minX, y: inset.maxY),
+                              CGPoint(x: inset.maxX, y: inset.maxY)]
+                let visible = try probes.allSatisfy { point in
+                    try context.deadline.prepare(desktop)
+                    var hit: AXUIElement?
+                    guard AXUIElementCopyElementAtPosition(desktop, Float(point.x), Float(point.y), &hit) == .success,
+                          let hit, CFEqual(hit, retained.element) else { return false }
+                    return true
+                }
+                if visible {
+                    regions.append(["element": id, "bounds": [rect.minX, rect.minY, rect.width, rect.height]])
+                }
+            }
+        } else if !ids.isEmpty { throw unknown }
+        try context.deadline.check()
+        var displays = [CGDirectDisplayID](repeating: 0, count: 2)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(2, &displays, &count) == .success, count == 1,
+              let display = displays.first, display != 0, CGDisplayRotation(display) == 0,
+              let mode = CGDisplayCopyDisplayMode(display), mode.pixelWidth > 0, mode.pixelHeight > 0 else {
+            throw failure("visual_display_unproven", "A single unrotated display is required for frame matching")
+        }
+        let area = CGDisplayBounds(display)
+        guard area.contains(record.bounds),
+              Double(mode.pixelWidth) / area.width == Double(mode.pixelHeight) / area.height,
+              let stack = dtwVisualStackToken(id: record.id, pid: record.pid, bounds: record.bounds,
+                    display: area, scale: Double(mode.pixelWidth) / area.width, deadline: context.deadline.uptime) else {
+            throw failure("visual_stack_unproven", "Could not prove the window was completely unobscured")
+        }
+        try context.verify(target.app)
+        try context.deadline.check()
+        return ["target": target.json, "stack_token": stack, "bounds": record.coordinates,
+                "display": display, "display_bounds": [area.minX, area.minY, area.width, area.height],
+                "pixel_width": mode.pixelWidth, "pixel_height": mode.pixelHeight, "regions": regions]
+    }
+
+    // Optional recovery hints. Restrict to nearby named group ancestors of
+    // ambiguous buttons on the same retained window. Never sample AXValue.
+    private func groupHints(_ request: [String: Any], _ context: RequestContext) throws -> [String: Any] {
+        let target = try NativeTarget(request["target"])
+        let empty: [String: Any] = ["target": target.json]
+        guard let token = request["binding"] as? String, let page = observations[token],
+              page.target == target, page.query.isWindowScope, !page.menuScope,
+              let ids = request["elements"] as? [Any], ids.count == 2 else { return empty }
+        let window = try validate(target, context, input: false)
+        guard CFEqual(window.element, page.root) else { return empty }
+        var nodes: [AXUIElement] = []
+        for raw in ids {
+            let id = try integer(raw, "element")
+            guard let item = page.elements.first(where: { $0.id == id }), item.role == "button",
+                  !item.nameIncomplete, item.name?.isEmpty == false,
+                  try axPID(item.element, context.deadline) == target.app.pid else { return empty }
+            try validateRetainedName(item, deadline: context.deadline)
+            nodes.append(item.element)
+        }
+        // Identical intermediate groups ("Row actions") provide no hint.
+        // Walk the two group chains together and stop at the first difference.
+        for _ in 0..<4 {
+            var groups: [String] = []
+            for index in nodes.indices {
+                guard let group = axElement(try axAttribute(nodes[index], kAXParentAttribute, context.deadline)),
+                      try axPID(group, context.deadline) == target.app.pid,
+                      try axAttribute(group, kAXRoleAttribute, context.deadline) as? String == kAXGroupRole,
+                      try owned(group, by: page.root, target: target, deadline: context.deadline) else { return empty }
+                let title = try axAttribute(group, kAXTitleAttribute, context.deadline) as? String
+                let name = title?.isEmpty == false ? title : try axAttribute(group, kAXDescriptionAttribute, context.deadline) as? String
+                guard let name, !name.isEmpty, name.unicodeScalars.prefix(81).count <= 80 else { return empty }
+                groups.append(name)
+                nodes[index] = group
+            }
+            if CFEqual(nodes[0], nodes[1]) { return empty }
+            if groups[0] != groups[1] { return ["target": target.json, "groups": groups] }
+        }
+        return empty
     }
 
     private func readText(_ request: [String: Any], _ context: RequestContext) throws -> [String: Any] {
@@ -5481,6 +5893,16 @@ private final class NativeStore: @unchecked Sendable {
                                            windowID: { try axWindowID($0, deadline,
                                                traceStage: traceStage.map { "\($0).current" }) })
         })
+    }
+
+    // A private image comparison predates input. No foreground activation
+    // or app-local key-window preparation may replace its receiver.
+    private func requireFrameFocus(_ target: NativeTarget, _ window: AXUIElement,
+                                   _ context: RequestContext) throws {
+        guard try windowServerFrontmost(target.app.pid, context.deadline),
+              try focused(target, window, context.deadline) else {
+            throw failure("stale_scene", "The checked window must already be the focused receiver")
+        }
     }
 
     private func ownsForegroundInput(_ scope: ForegroundInput, _ deadline: Deadline,
@@ -5617,7 +6039,7 @@ private final class NativeStore: @unchecked Sendable {
     }
 
     private func establishFocus(_ target: NativeTarget, _ context: RequestContext, changed: inout Bool,
-                                allowActivation: Bool = true) throws -> CandidateWindow {
+                                request: [String: Any], allowActivation: Bool = true) throws -> CandidateWindow {
         let window = try validate(target, context, phase: .preRaise)
         if try coordinateMenuSurface(role: axAttribute(window.element, kAXRoleAttribute, context.deadline) as? String,
             associated: associatedSurfaces[WindowSlot(app: target.app, id: target.nativeID)] != nil) {
@@ -5689,19 +6111,23 @@ private final class NativeStore: @unchecked Sendable {
         var unconfirmedRaise: AXError?
         guard let _: Bool = try dtwWithInputAdmission({
             try checkActivation(requireTarget: false)
-            changed = true // Fronting itself may have effects even if focus is never proven.
             // Use CUA's exact-window primitive even when hover starts the
             // execution. App-only activation can leave AppKit without a key
             // window for menu shortcuts later in the same execution.
             trace("front_process_requested")
-            guard dtwSetFrontProcess(target.app.pid, focusID) else {
+            let accepted = try locatorFocusEffect(request, changed: &changed) {
+                dtwSetFrontProcess(target.app.pid, focusID)
+            }
+            guard accepted else {
                 throw failure("focus_failed", "WindowServer did not accept exact foreground activation")
             }
             trace("front_process_returned")
             try checkActivation(requireTarget: true)
             trace("raise_requested")
             let raiseStarted = ProcessInfo.processInfo.systemUptime
-            let raised = AXUIElementPerformAction(focusWindow, kAXRaiseAction as CFString)
+            let raised = try locatorFocusEffect(request, changed: &changed) {
+                AXUIElementPerformAction(focusWindow, kAXRaiseAction as CFString)
+            }
             traceSemanticFailure(["operation":"focus_raise", "phase":"returned", "pid":target.app.pid,
                 "window":target.nativeID, "activation_window":focusID, "ax_error":raised.rawValue,
                 "elapsed_ms":(ProcessInfo.processInfo.systemUptime - raiseStarted) * 1_000])
@@ -5725,7 +6151,9 @@ private final class NativeStore: @unchecked Sendable {
                 if ready { trace("activation_already_confirmed"); return }
                 trace("activate_requested")
                 guard let app = NSRunningApplication(processIdentifier: target.app.pid),
-                      app.activate(options: []) else { throw failure("focus_failed", "Application activation was not accepted") }
+                      try locatorFocusEffect(request, changed: &changed, { app.activate(options: []) }) else {
+                    throw failure("focus_failed", "Application activation was not accepted")
+                }
                 trace("activate_returned")
             }
             return true
@@ -5967,11 +6395,12 @@ private final class NativeStore: @unchecked Sendable {
                 nativeFilePanelTarget: request["reason"] as? String == "native_open_panel_click" ? target : nil,
                 target: target)
             do {
+                try checkLocatorAdmission(request)
                 if let target, let window {
                     stage = "capture_target"
                     try trackForegroundInput(target, window.element, context)
                     stage = "establish_target"
-                    _ = try establishFocus(target, context, changed: &changed)
+                    _ = try establishFocus(target, context, changed: &changed, request: request)
                 } else {
                     guard !executionFocusObserver.invalidated(epoch) else {
                         throw failure("focus_changed", "Foreground changed before windowless activation")
@@ -5981,8 +6410,7 @@ private final class NativeStore: @unchecked Sendable {
                         guard let application = NSRunningApplication(processIdentifier: app.pid), !application.isTerminated else {
                             throw failure("app_changed", "Windowless application exited before focus")
                         }
-                        changed = true
-                        guard application.activate(options: []) else {
+                        guard try locatorFocusEffect(request, changed: &changed, { application.activate(options: []) }) else {
                             throw failure("focus_unproven", "Windowless application activation was not accepted")
                         }
                     }
@@ -6031,6 +6459,7 @@ private final class NativeStore: @unchecked Sendable {
     }
 
     fileprivate func endExecution() -> [String: Any] {
+        pressedWindow = nil
         displayGuard.finish()
         confirmedEditor = nil
         endInputScope()
@@ -6132,9 +6561,10 @@ private final class NativeStore: @unchecked Sendable {
             }
             let visual = request["visual"] as? Bool == true
             let executionScoped = request["_execution_foreground"] as? Bool == true || executionScopeActive()
-            let allowActivation = !executionScoped && request["_allow_activation"] as? Bool != false
+            let allowActivation = !executionScoped && request["_frame_check"] as? Bool != true
+                && request["_allow_activation"] as? Bool != false
             let window: CandidateWindow? = visual ? nil : try establishFocus(target, context, changed: &changed,
-                                                                           allowActivation: allowActivation)
+                                                                           request: request, allowActivation: allowActivation)
             let surface = try window?.cg ?? establishVisualFocus(target, context,
                 allowActivation: allowActivation, changed: &changed)
             if executionScoped { foregroundInput?.executionScoped = true }
@@ -6376,6 +6806,77 @@ private final class NativeStore: @unchecked Sendable {
         try requireRetainedSemanticName(element.name, current: fields.name, unavailable: description.unavailable)
     }
 
+    // Re-use the normal, bounded AX walk without publishing a capability.
+    // The controller has already rejected a pre-existing receipt. Refresh
+    // that proof here, after the app lease and any foreground preparation.
+    private func proveFinalAbsence(_ request: [String: Any], in source: NativeObservation,
+                                   context: RequestContext) throws {
+        guard let raw = request["_locator_absent"] else { return }
+        let unproven = failure("condition_unproven", "Could not recheck receipt absence before the press")
+        guard let predicate = raw as? [String: Any], let role = predicate["role"] as? String,
+              let name = predicate["name"] as? String, !name.isEmpty, name.unicodeScalars.count <= 256,
+              let window = source.locatorScope?.window, !window.title.isEmpty else { throw unproven }
+        try checkLocatorAdmission(request)
+        let query = try NativeQuery(["role": role, "limit": 80, "scope": ["kind": "named_window"]])
+        var sample = NativeObservation(target: source.target, root: source.root, query: query,
+                                       locatorScope: NativeLocatorScope(window: window, container: nil),
+                                       pending: [.node(source.root, 0, 0)])
+        let binding = UUID().uuidString
+        for _ in 0..<128 {
+            try checkLocatorAdmission(request)
+            guard !dtwInputStopping() else { throw failure("native_stopping", "Receipt check cancelled") }
+            let offset = sample.elements.count
+            do {
+                _ = try discoveryPage(&sample, binding: binding, context: context)
+            } catch let error as NativeFailure where ["native_stopping", "screen_locked", "deadline_exceeded",
+                                                       "permission_denied", "target_changed", "scope_changed"].contains(error.code) {
+                throw error
+            } catch {
+                throw unproven
+            }
+            for row in sample.elements.dropFirst(offset) {
+                guard !row.nameIncomplete, row.role.utf8.elementsEqual(role.utf8) else { throw unproven }
+                if let observed = row.name, observed.utf8.elementsEqual(name.utf8) {
+                    throw failure("condition_already_true", "The receipt appeared before the press")
+                }
+            }
+            guard sample.reason == nil else { throw unproven }
+            if sample.pending.isEmpty && sample.buffered == nil { return }
+        }
+        throw unproven
+    }
+
+    // Called again after optional foreground preparation and cue resolution,
+    // just before the first setter or AXPress. Never re-resolve a changed row.
+    private func proveLocatorInput(_ observation: NativeObservation, _ request: [String: Any], element: NativeElement,
+                                   window: CandidateWindow, setter: Bool, deadline: Deadline) throws {
+        guard observation.locatorScope != nil || request["_locator_input"] as? Bool == true else { return }
+        try checkLocatorAdmission(request)
+        guard CFEqual(window.element, observation.root), element.enabled == true,
+              let enabled = try axAttribute(element.element, kAXEnabledAttribute, deadline),
+              CFGetTypeID(enabled) == CFBooleanGetTypeID(), enabled as? Bool == true else {
+            throw failure("scope_changed", "The retained control or its enabled state changed before input")
+        }
+        if setter {
+            guard element.canSetValue, !element.valueTruncated, let observed = element.value,
+                  try !protectedLocatorField(element.element, deadline),
+                  let role = try axAttribute(element.element, kAXRoleAttribute, deadline) as? String,
+                  try settable(element.element, role: role, enabled: true, window: window.element,
+                               target: observation.target, deadline: deadline),
+                  let current = try axAttribute(element.element, kAXValueAttribute, deadline) as? String,
+                  current.utf8.elementsEqual(observed.utf8) else {
+                throw failure("scope_changed", "The scoped field value or writability changed before input")
+            }
+        } else {
+            guard element.pressCapability?.directlyPressable == true,
+                  try actions(element.element, deadline).contains(kAXPressAction) else {
+                throw failure("scope_changed", "The retained control no longer supports a direct press")
+            }
+        }
+        try proveLocatorScope(observation, child: element, deadline: deadline)
+        try deadline.check()
+    }
+
     private func validateEditableMeaning(_ element: NativeElement, role: String, deadline: Deadline) throws {
         func preview(_ attribute: String) throws -> String? {
             let raw = try axAttribute(element.element, attribute, deadline)
@@ -6575,7 +7076,8 @@ private final class NativeStore: @unchecked Sendable {
         var setterAcknowledged = false
         do {
             guard let binding = request["binding"] as? String,
-                  let observation = observations.removeValue(forKey: binding) else { throw failure("stale_observation", "Native observation was retired or consumed") }
+                  var observation = observations.removeValue(forKey: binding) else { throw failure("stale_observation", "Native observation was retired or consumed") }
+            observation.locatorScope = NativeLocatorScope.forInput(request, retained: observation.locatorScope)
             let context = try RequestContext(request)
             let target = try NativeTarget(request["target"])
             observations = observations.filter { $0.value.target != target }
@@ -6587,6 +7089,7 @@ private final class NativeStore: @unchecked Sendable {
             guard CFEqual(window.element, observation.root) else {
                 throw failure("stale_observation", "Original AX root changed before setValue; observe again")
             }
+            try proveLocatorInput(observation, request, element: element, window: window, setter: true, deadline: context.deadline)
             let enabled = try axAttribute(element.element, kAXEnabledAttribute, context.deadline) as? Bool == true
             let role = try axAttribute(element.element, kAXRoleAttribute, context.deadline) as? String ?? ""
             guard try settable(element.element, role: role, enabled: enabled, window: window.element, target: target, deadline: context.deadline) else { throw failure("element_not_settable", "Current AXValue writability or ownership changed") }
@@ -6609,7 +7112,12 @@ private final class NativeStore: @unchecked Sendable {
                     }
                     guard let focus = try dtwWithInputAdmission({
                         try self.requireExecutionForeground(request, target, context)
-                        try self.validateRetainedName(element, deadline: context.deadline)
+                        if observation.locatorScope == nil {
+                            try self.validateRetainedName(element, deadline: context.deadline)
+                        }
+                        try self.proveLocatorInput(observation, request, element: element, window: window, setter: true,
+                                                   deadline: context.deadline)
+                        try checkLocatorAdmission(request)
                         self.executionFocus?.anchor.admitInput()
                         dispatched = true
                         return AXUIElementSetAttributeValue(element.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -6641,7 +7149,12 @@ private final class NativeStore: @unchecked Sendable {
                 if webControl, try !self.valueReceiverMatches(element.element, target: target, deadline: context.deadline) {
                     throw failure("target_changed", "The exact text receiver changed before value input; no value payload was sent")
                 }
-                try self.validateRetainedName(element, deadline: context.deadline)
+                if observation.locatorScope == nil {
+                    try self.validateRetainedName(element, deadline: context.deadline)
+                }
+                try self.proveLocatorInput(observation, request, element: element, window: ready, setter: true,
+                                           deadline: context.deadline)
+                try checkLocatorAdmission(request)
                 self.executionFocus?.anchor.admitInput()
                 dispatched = true
                 return AXUIElementSetAttributeValue(element.element, kAXValueAttribute as CFString, value as CFString)
@@ -6654,8 +7167,9 @@ private final class NativeStore: @unchecked Sendable {
                   let actual = try axAttribute(element.element, kAXValueAttribute, context.deadline) as? String else {
                 throw failure("value_unconfirmed", "The native setter accepted the value but its control could not be read back")
             }
-            guard actual == value else {
-                throw failure("value_mismatch", "The native setter accepted the value but the same control reported a different value; inspect before another action")
+            try requireSetterReadback(value, actual: actual, scope: observation.locatorScope,
+                                      sameRoot: CFEqual(current.element, observation.root)) {
+                try self.proveLocatorScope(observation, child: element, deadline: context.deadline)
             }
             var receipt: [String: Any] = ["dispatch": "dispatched", "evidence": "confirmed", "postcondition": "element_value_set"]
             if let cueAnchor, cueAnchor.matches(ready) {
@@ -7182,6 +7696,9 @@ private final class NativeStore: @unchecked Sendable {
             }
             var result = try scopedAXAction(kAXPressAction, element: hit.element, request: request,
                                             target: target, context: context) {
+                if request["_frame_check"] as? Bool == true {
+                    try self.requireFrameFocus(target, root, context)
+                }
                 let current = try self.validateSurface(target, context)
                 guard current.bounds == surface.bounds,
                       let live = try associatedClientRoot(current, app: target.app, context), client.matches(live) else {
@@ -7250,11 +7767,13 @@ private final class NativeStore: @unchecked Sendable {
     }
 
     private func press(_ request: [String: Any]) -> [String: Any] {
+        pressedWindow = nil
         do {
             guard let binding = request["binding"] as? String,
-                  let observation = observations.removeValue(forKey: binding) else {
+                  var observation = observations.removeValue(forKey: binding) else {
                 throw failure("stale_observation", "Native observation was retired or consumed")
             }
+            observation.locatorScope = NativeLocatorScope.forInput(request, retained: observation.locatorScope)
             let context = try RequestContext(request)
             let target = try NativeTarget(request["target"])
             observations = observations.filter { $0.value.target != target }
@@ -7267,6 +7786,7 @@ private final class NativeStore: @unchecked Sendable {
             guard CFEqual(window.element, observation.root) else {
                 throw failure("stale_observation", "Original AX root changed before press; observe again")
             }
+            try proveLocatorInput(observation, request, element: element, window: window, setter: false, deadline: context.deadline)
             let role = try axAttribute(element.element, kAXRoleAttribute, context.deadline) as? String ?? ""
             let enabled = try axAttribute(element.element, kAXEnabledAttribute, context.deadline) as? Bool
             let menuAction = try menuOwned(element.element, target: target, deadline: context.deadline)
@@ -7321,17 +7841,30 @@ private final class NativeStore: @unchecked Sendable {
                         : self.menuDestinationBound(target, deadline: context.deadline)
                     guard ready else { throw failure("target_changed", "App menu destination changed before dispatch") }
                 }
-                try self.validateRetainedName(element, deadline: context.deadline)
+                if observation.locatorScope == nil {
+                    try self.validateRetainedName(element, deadline: context.deadline)
+                }
                 if !menuAction {
                     cueAnchor = self.prepareSemanticCue(request, observation: observation, action: actionElement,
                                                         window: finalWindow, deadline: context.deadline)
                 }
+                let ready = try locatorPressWindow(finalWindow, verify: request["_locator_absent"] != nil,
+                    proveAbsence: {
+                        try self.proveFinalAbsence(request, in: observation, context: context)
+                    }, validateForInput: {
+                        let current = try self.validate(target, context, input: true)
+                        try self.requireExecutionForeground(request, target, context)
+                        return current
+                    })
+                try self.proveLocatorInput(observation, request, element: element, window: ready, setter: false,
+                                           deadline: context.deadline)
             }, setTimeout: {
                 AXUIElementSetMessagingTimeout(actionElement, $0)
             }, dispatch: {
                 // The gate refuses before entry. Once entered, AX may already
                 // have delivered effects, regardless of its eventual error.
-                return dtwWithInputAdmission {
+                return try dtwWithInputAdmission {
+                    try checkLocatorAdmission(request)
                     self.executionFocus?.anchor.admitInput()
                     if let selection {
                         return AXUIElementSetAttributeValue(selection, kAXSelectedAttribute as CFString, kCFBooleanTrue)
@@ -7342,6 +7875,10 @@ private final class NativeStore: @unchecked Sendable {
                     return AXUIElementPerformAction(element.element, kAXPressAction as CFString)
                 }
             })
+            if result["dispatch"] as? String == "dispatched", request["_locator_absent"] != nil,
+               let pinned = observation.locatorScope?.window {
+                pressedWindow = (target, pinned)
+            }
             var readbackWindow: CandidateWindow?
             if textReceiver, result["dispatch"] as? String == "dispatched" {
                 do {
@@ -7435,12 +7972,22 @@ private final class NativeStore: @unchecked Sendable {
                 let target = try NativeTarget(request["target"])
                 let surface = try validateSurface(target, context)
                 let window: CandidateWindow?
-                if request["visual"] as? Bool == true { window = nil }
+                if request["_frame_check"] as? Bool == true {
+                    guard request["_allow_activation"] as? Bool == false else {
+                        throw failure("stale_scene", "A checked image cannot authorize application activation")
+                    }
+                    let current = try validate(target, context, input: false)
+                    try requireFrameFocus(target, current.element, context)
+                    window = current
+                } else if request["visual"] as? Bool == true { window = nil }
                 else {
                     do { window = try validate(target, context) }
                     catch let error as NativeFailure where error.code == "semantic_window_unavailable" { window = nil }
                 }
                 let isMenu = try window.map { try axAttribute($0.element, kAXRoleAttribute, context.deadline) as? String == kAXMenuRole } ?? false
+                if isMenu && request["_frame_check"] as? Bool == true {
+                    throw failure("stale_scene", "A checked image cannot authorize a process-only menu click")
+                }
                 try requireExecutionForeground(request, target, context)
                 let executionScoped = request["_execution_foreground"] as? Bool == true || executionScopeActive()
                 try trackForegroundInput(target, isMenu ? nil : window?.element, context,
@@ -7461,6 +8008,9 @@ private final class NativeStore: @unchecked Sendable {
                     }
                     let current = try validateSurface(target, validation.context)
                     guard dtwAccessibilityGranted() else {throw failure("permission_required","Accessibility access is no longer granted")}
+                    if let frameWindow = validation.frameWindow {
+                        try requireFrameFocus(target, frameWindow, validation.context)
+                    }
                     if let admitted = validation.chromeHover {
                         guard let live = try chromeWebHover(target, point: admitted.point, context: validation.context),
                               live.focused, CFEqual(admitted.area, live.area) else {
@@ -7483,17 +8033,20 @@ private final class NativeStore: @unchecked Sendable {
                 backgroundValidation = nil
                 if !keyboard {
                     let current = try validateSurface(target, context)
-                    guard dtwAccessibilityGranted(request: true) else {
-                        let error = dtwPermissionError("accessibility")
+                    let checkedFrame = request["_frame_check"] as? Bool == true
+                    guard dtwAccessibilityGranted(request: !checkedFrame) else {
+                        let error = dtwPermissionError("accessibility", passive: checkedFrame)
                         throw failure("permission_required", error["message"] as! String, details:error["details"] as? [String:Any])
                     }
+                    let frameWindow = checkedFrame ? try validate(target, context, input: false) : nil
+                    if let frameWindow { try requireFrameFocus(target, frameWindow.element, context) }
                     // AX is optional for ordinary visual input. Only a proven
                     // native Open panel selects its separately verified route.
                     let framework = try inputFramework(target, context)
                     var openPanel = false
                     var pointerKeyWindow = false
                     var middleClickWindow: AXUIElement?
-                    if framework == "appkit", let window = try? validate(target, context, input: false) {
+                    if framework == "appkit", let window = frameWindow ?? (try? validate(target, context, input: false)) {
                         openPanel = nativeRemoteFilePanel(
                             role: (try? axAttribute(window.element, kAXRoleAttribute, context.deadline)) as? String,
                             identifier: (try? axAttribute(window.element, kAXIdentifierAttribute, context.deadline)) as? String)
@@ -7538,7 +8091,7 @@ private final class NativeStore: @unchecked Sendable {
                     if request["consume"] as? Bool == true {
                         backgroundValidation = BackgroundInputValidation(target:target, deadlineMilliseconds:milliseconds,
                             keyboard:false, context:context, window:middleClickWindow,
-                            chromeHover: hover.flatMap { $0.focused ? $0 : nil })
+                            chromeHover: hover.flatMap { $0.focused ? $0 : nil }, frameWindow: frameWindow?.element)
                     }
                     return ["target":target.json,"bounds":current.coordinates,"surface_owner":surfaceOwner(target),
                             "input_framework":framework,"native_open_panel":openPanel,
@@ -7627,6 +8180,8 @@ private final class NativeStore: @unchecked Sendable {
             case "probe_window_state": return try probeWindowState(request, context)
             case "observe": return try readOnlySemantics { try observe(request, context) }
             case "observe_next": return try readOnlySemantics { try observeNext(request, context) }
+            case "visual_sample": return try readOnlySemantics { try visualSample(request, context) }
+            case "group_hints": return try groupHints(request, context)
             case "read_text": return try readText(request, context)
             case "resolve_scroll_anchor": return try scrollAnchor(request, context, validating: false)
             case "validate_scroll_anchor": return try scrollAnchor(request, context, validating: true)
@@ -7690,7 +8245,7 @@ public func dtwNativeCall(_ input: UnsafePointer<CChar>?) -> UnsafeMutablePointe
            data.count <= 1_048_576,
            let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             nativeStore.lock.lock()
-            result = nativeStore.call(request)
+            result = dtwWithReadLimit(request) { nativeStore.call(request) }
             nativeStore.lock.unlock()
         } else { result = failure("invalid_request", "Native request must be a JSON object under 1 MiB").json }
         guard let data = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]) else {

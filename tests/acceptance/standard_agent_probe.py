@@ -21,9 +21,11 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -157,10 +159,27 @@ def process_table():
     return result
 
 
+def transport_environment(output, env):
+    """Only the supervisor selects a fresh private trace. Never change the MCP command."""
+    private = {'DTW_EXECUTION_TRACE_FILE', 'DTW_EXECUTION_RUN_ID', 'DTW_ACCEPTANCE_RUN_ID'}
+    # Explicit subprocess mappings may use byte keys on POSIX. Windows
+    # environment names are case insensitive.
+    source = os.environ if env is None else env
+    child = {k: v for k, v in source.items() if os.fsdecode(k).upper() not in private}
+    run_id = os.environ.get('DTW_ACCEPTANCE_RUN_ID')
+    if run_id and os.name == 'posix':
+        require(re.fullmatch(r'[A-Za-z0-9_.-]{1,96}', run_id), 'invalid private trace run ID')
+        directory = output.resolve(strict=True) / 'execution-trace'
+        directory.mkdir(mode=0o700)
+        require(directory.stat().st_mode & 0o777 == 0o700, 'trace directory is not private')
+        child.update(DTW_EXECUTION_RUN_ID=run_id, DTW_EXECUTION_TRACE_FILE=str(directory / 'events.jsonl'))
+    return child
+
+
 class Mcp:
     # receipt()/execute() retain legacy-result compatibility coverage. The
     # lifecycle Session probe uses only rpc()/tool() and advertised tools.
-    def __init__(self, binary, output, *, mcp_args=(), env=None, cwd=None):
+    def __init__(self, binary, output, *, env=None, cwd=None):
         self.output = output
         self.serial = 0
         self.messages = queue.Queue()
@@ -171,10 +190,11 @@ class Mcp:
         self.exec_summaries = {}
         self.projection_checks = []
         self.lock = threading.Lock()
+        env = transport_environment(output, env)
         self.transcript = (output / "mcp.jsonl").open("w")
         self.stderr = (output / "dtw-stderr.log").open("w")
         try:
-            self.child = subprocess.Popen([str(binary), "mcp", *mcp_args], stdin=subprocess.PIPE,
+            self.child = subprocess.Popen([str(binary), "mcp"], stdin=subprocess.PIPE,
                                           stdout=subprocess.PIPE, stderr=self.stderr,
                                           text=True, bufsize=1, env=env, cwd=cwd)
         except BaseException:
@@ -187,6 +207,7 @@ class Mcp:
     def _record(self, direction, message):
         with self.lock:
             self.transcript.write(json.dumps({"direction": direction,
+                                             "at_us": time.monotonic_ns() // 1000,
                                              "at_unix_ms": int(time.time() * 1000),
                                              "message": message}, ensure_ascii=False) + "\n")
             self.transcript.flush()

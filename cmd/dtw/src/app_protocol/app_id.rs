@@ -3,7 +3,7 @@ use super::wire::WireError;
 use serde_json::{json, Value};
 pub fn schema() -> Value {
     json!({"type":"string","minLength":1,"maxLength":4096,
-        "description":"Exact app value returned by apps. Existing absolute .app paths on macOS and .exe paths on Windows also work."})
+        "description":"Exact app from apps."})
 }
 pub fn parse(value: &Value) -> Result<String, WireError> {
     value

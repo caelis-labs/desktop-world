@@ -207,6 +207,7 @@ pub(super) fn run(
         limits,
         cancel,
         calls,
+        Arc::new(AtomicBool::new(false)),
     )
 }
 
@@ -217,6 +218,7 @@ pub(super) fn run_with_session(
     limits: Limits,
     cancel: Arc<AtomicBool>,
     calls: SyncSender<HostCall>,
+    discard_frame: Arc<AtomicBool>,
 ) -> Outcome {
     #[cfg(test)]
     if let Some(counter) = session["id"].as_str().and_then(|id| {
@@ -240,6 +242,7 @@ pub(super) fn run_with_session(
         calls,
         &console,
         &used,
+        discard_frame,
         &terminal,
     );
     let console = std::mem::take(&mut *console.lock().unwrap_or_else(|e| e.into_inner()));
@@ -261,6 +264,7 @@ fn run_inner(
     calls: SyncSender<HostCall>,
     console: &Arc<Mutex<Console>>,
     used: &Arc<AtomicU32>,
+    discard_frame: Arc<AtomicBool>,
     terminal: &Arc<Mutex<Option<Failure>>>,
 ) -> Result<Success, Failure> {
     if let Some(failure) = stop_reason(cancel, limits.deadline, terminal) {
@@ -319,6 +323,11 @@ fn run_inner(
                 .map_err(internal)?
             };
             globals.set("__host", host).map_err(internal)?;
+            let discard = Function::new(ctx.clone(), move || {
+                discard_frame.store(true, Ordering::Release)
+            })
+            .map_err(internal)?;
+            globals.set("__discardFrame", discard).map_err(internal)?;
             let done = {
                 let settled = settled.clone();
                 let terminal = terminal.clone();
@@ -501,13 +510,17 @@ fn host_call(
         );
     }
     used.fetch_add(1, Ordering::SeqCst);
+    // A VM validation failure counts as a call but never reaches the
+    // coordinator. Keep this distinction private to the VM bridge. A
+    // provider may report the very same error code after doing work.
+    let reject_argument = |code: &str, message: String| {
+        crate::acceptance_trace::rejected_argument(number, op);
+        json!({"ok":false,"argument_rejected":true,"error":bounded_message(message),
+               "code":code,"call":number})
+        .to_string()
+    };
     if args.len() > JSON_LIMIT {
-        return failure_reply(
-            Failure::new("exception", "host arguments exceed 64 KiB")
-                .code("argument_limit")
-                .at(op, line, number),
-            false,
-        );
+        return reject_argument("argument_limit", "host arguments exceed 64 KiB".into());
     }
     let parsed = serde_json::from_str(args)
         .map_err(|_| "unsupported app operation or invalid exact arguments".to_owned())
@@ -519,16 +532,12 @@ fn host_call(
     let args: Value = match parsed {
         Ok(value) => value,
         Err(message) => {
-            return failure_reply(
-                Failure::new("exception", message)
-                    .code(if op.starts_with("scene.") {
-                        "invalid_arguments"
-                    } else {
-                        "invalid_args"
-                    })
-                    .at(op, line, number),
-                false,
-            )
+            let code = if op.starts_with("scene.") {
+                "invalid_arguments"
+            } else {
+                "invalid_args"
+            };
+            return reject_argument(code, message);
         }
     };
     let (reply, receiver) = mpsc::sync_channel(1);

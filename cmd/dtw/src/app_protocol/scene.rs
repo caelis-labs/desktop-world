@@ -5,6 +5,8 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
 
+mod visual;
+
 const ACTION_READ_DELAY: Duration = Duration::from_millis(1_200);
 const FOREGROUND_CLICK_READ_DELAY: Duration = Duration::from_millis(220);
 const MAX_DISPLAY_IDENTITIES: usize = 32_768;
@@ -20,6 +22,7 @@ pub(super) struct SceneState {
     pub(super) active: Option<String>,
     // Last image returned to the script. Private refreshes never replace it.
     raster: Option<Raster>,
+    frame: Option<visual::Frame>,
     pixels: bool,
     capture_options: CaptureOptions,
     projected: Option<Value>,
@@ -109,6 +112,13 @@ struct LayerPixels {
     height: u32,
     rgba: Vec<u8>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureIntent {
+    Observe,
+    Explicit,
+    FrameCheck,
+}
+
 struct Raster {
     masked: bool,
     bounds: [f64; 4],
@@ -158,7 +168,21 @@ fn failed(mut error: wire::WireError) -> Work {
         state_update: None,
     }
 }
-fn data(value: Value) -> Work {
+// Use only for point checks that end before any focus or pointer preparation.
+fn refused_point(error: wire::WireError) -> Work {
+    let mut work = Work::action(ActionReceipt {
+        outcome: ActionOutcome::rejected(Error::NativeFailure {
+            code: error.code.clone(),
+            message: error.message.clone(),
+        }),
+        provider_outcome: None,
+        interruption: None,
+    });
+    work.completed.error = Some(error);
+    work
+}
+
+pub(super) fn data(value: Value) -> Work {
     Work {
         completed: Completed {
             value: Some(value),
@@ -298,7 +322,7 @@ fn project_text(entry: &mut Value, field: &str, value: &Value, native_incomplete
     entry[format!("{field}_{revision}")] = json!(format!("{:x}", Sha256::digest(text.as_bytes())));
 }
 
-fn public_element(element: &Value, needle: Option<&str>) -> Value {
+pub(super) fn public_element(element: &Value, needle: Option<&str>) -> Value {
     let role = element["role"].as_str().unwrap_or("");
     let mut entry = json!({"enabled":element["enabled"]});
     // A shortened role cannot be used as an exact selector.
@@ -465,6 +489,15 @@ impl<B: Backend + 'static> Coordinator<B> {
             Ok(v) => v,
             Err(e) => return failed(e),
         };
+        self.scene_submission(submitted, deadline, before)
+    }
+
+    fn scene_submission(
+        &self,
+        submitted: Submit,
+        deadline: Instant,
+        before: Option<NewWindowBaseline>,
+    ) -> Work {
         let mut work = match &submitted.command {
             Command::PressSelected {
                 selector,
@@ -488,6 +521,22 @@ impl<B: Backend + 'static> Coordinator<B> {
         let publication = std::mem::replace(&mut work.publication, Publication::None);
         apply_publication(&mut self.state.lock().unwrap(), publication);
         work
+    }
+    pub(super) fn selected_instance(&self) -> Option<AppInstance> {
+        let state = self.state.lock().unwrap();
+        state
+            .scene
+            .active
+            .as_ref()
+            .and_then(|w| state.windows.get(w))
+            .map(|target| target.app.clone())
+            .or_else(|| {
+                state
+                    .scene
+                    .pending_new_window
+                    .as_ref()
+                    .map(|before| before.instance.clone())
+            })
     }
     pub(super) fn scene_receiver(
         &self,
@@ -613,6 +662,15 @@ impl<B: Backend + 'static> Coordinator<B> {
         work
     }
     pub(super) fn scene_call(&self, id: &str, op: &str, args: &Value, deadline: Instant) -> Work {
+        let action = super::operations::find(op.trim_start_matches("scene."))
+            .is_some_and(|operation| operation.action);
+        // Even a denied input or malformed refresh spends the explicit match.
+        // Ordinary, unframed pixel scripts keep their existing raster behavior.
+        let frame = if action || op == "scene.capture" {
+            self.state.lock().unwrap().scene.frame.take()
+        } else {
+            None
+        };
         let startup_unconfirmed = self.state.lock().unwrap().scene.startup_unconfirmed;
         if startup_unconfirmed && !self.runtime.instances().is_empty() {
             self.state.lock().unwrap().scene.startup_unconfirmed = false;
@@ -640,10 +698,19 @@ impl<B: Backend + 'static> Coordinator<B> {
                 ));
             }
         }
-        if super::operations::find(op.trim_start_matches("scene."))
-            .is_some_and(|operation| operation.action)
-        {
+        if action {
             self.state.lock().unwrap().scene.continuation = None;
+            if let Some(error) = self.input_denial(id, "target") {
+                return Work::action(ActionReceipt {
+                    outcome: ActionOutcome::rejected(error),
+                    provider_outcome: None,
+                    interruption: None,
+                });
+            }
+        }
+        if args.get("locator").is_some() {
+            let request = wire::locator(&op["scene.".len()..], args).expect("validated locator");
+            return self.scoped_selection(id, request, deadline);
         }
         if op == "scene.click"
             && args["modifiers"]
@@ -759,22 +826,7 @@ impl<B: Backend + 'static> Coordinator<B> {
         if implicit {
             // Focus is app-instance-local. A background sibling's focus hint
             // must never redirect input from the instance selected by the view.
-            let selected_instance = {
-                let state = self.state.lock().unwrap();
-                state
-                    .scene
-                    .active
-                    .as_ref()
-                    .and_then(|w| state.windows.get(w))
-                    .map(|target| target.app.clone())
-                    .or_else(|| {
-                        state
-                            .scene
-                            .pending_new_window
-                            .as_ref()
-                            .map(|before| before.instance.clone())
-                    })
-            };
+            let selected_instance = self.selected_instance();
             let wait = self.state.lock().unwrap().scene.window_wait_pending;
             let until = (Instant::now()
                 + if wait {
@@ -795,7 +847,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                     }) && !self.runtime.instances().is_empty()
                         && Instant::now() + Duration::from_millis(80) < deadline
                     {
-                        std::thread::sleep(Duration::from_millis(80));
+                        crate::runtime::probe_delay(Duration::from_millis(80));
                         work = self.scene_atomic(id, "windows", json!({}), deadline);
                     }
                     if work.completed.error.is_some() {
@@ -806,7 +858,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                     if rows.iter().any(|row| row["visible"] == true) || Instant::now() >= until {
                         break rows;
                     }
-                    std::thread::sleep(
+                    crate::runtime::probe_delay(
                         Duration::from_millis(20)
                             .min(until.saturating_duration_since(Instant::now())),
                     );
@@ -819,6 +871,18 @@ impl<B: Backend + 'static> Coordinator<B> {
                     "target_changed",
                     "The selected application instance lost its window; inspect the returned view",
                 ));
+            }
+            if matches!(op, "scene.click" | "scene.setValue")
+                && self.runtime.single_window_selector_writes()
+                && selected
+                    .as_deref()
+                    .is_some_and(|w| !self.sole_selector_window(&rows, w))
+            {
+                return Work::action(ActionReceipt {
+                    outcome: ActionOutcome::rejected(Error::UnsupportedCapability),
+                    provider_outcome: None,
+                    interruption: None,
+                });
             }
             if keyboard || op == "scene.focus" {
                 before = self
@@ -933,14 +997,27 @@ impl<B: Backend + 'static> Coordinator<B> {
                 method = if setter { "setValue" } else { "press" }.into();
                 options["window_ref"] = json!(window);
             } else {
-                options = match self.scene_resolve_points(
-                    id,
-                    std::slice::from_ref(args),
-                    args["unit"] == "fraction",
-                    deadline,
-                ) {
-                    Ok(mut mapped) => mapped.remove(0),
-                    Err(e) => return failed(e),
+                options = if args.get("frame").is_some() {
+                    match self.scene_frame_click(id, args, frame, deadline) {
+                        Ok((mapped, baseline)) => {
+                            before = Some(baseline);
+                            mapped
+                        }
+                        Err(e) => return refused_point(e),
+                    }
+                } else {
+                    match self.scene_resolve_points(
+                        id,
+                        std::slice::from_ref(args),
+                        args["unit"] == "fraction",
+                        deadline,
+                    ) {
+                        Ok(mut mapped) => mapped.remove(0),
+                        Err(e) if matches!(e.code.as_str(), "capture_required" | "stale_scene") => {
+                            return refused_point(e)
+                        }
+                        Err(e) => return failed(e),
+                    }
                 };
                 for key in ["button", "count", "modifiers"] {
                     if let Some(v) = args.get(key) {
@@ -1008,10 +1085,28 @@ impl<B: Backend + 'static> Coordinator<B> {
             && options.get("selector").is_some()
             && options["selector"]["scope"] != "menu";
         let work = self.scene_atomic_with_baseline(id, &method, options, deadline, before);
+        self.finish_scene_input(
+            &work,
+            &method,
+            input_window,
+            follows_scene,
+            coordinate_input,
+        );
+        work
+    }
+
+    pub(super) fn finish_scene_input(
+        &self,
+        work: &Work,
+        method: &str,
+        input_window: Option<String>,
+        follows_scene: bool,
+        coordinate_input: bool,
+    ) {
         // Keep the scene mapping for the next requested action. Its native
         // binding is consumed; preflight renews it without replaying this input.
         let mut state = self.state.lock().unwrap();
-        let editor_ready = matches!(method.as_str(), "press" | "keypress")
+        let editor_ready = matches!(method, "press" | "keypress")
             && work.completed.error.is_none()
             && work.completed.receipt.as_ref().is_some_and(|r| {
                 r.interruption.is_none()
@@ -1023,7 +1118,7 @@ impl<B: Backend + 'static> Coordinator<B> {
             // Focus readback already waited for this editor. Select-all
             // preserves it. Other shortcuts still need the settling delay.
             state.scene.read_after = None;
-        } else if matches!(method.as_str(), "press" | "click" | "keypress")
+        } else if matches!(method, "press" | "click" | "keypress")
             && work
                 .completed
                 .receipt
@@ -1069,14 +1164,13 @@ impl<B: Backend + 'static> Coordinator<B> {
         {
             state.scene.pixels = true;
         }
-        work
     }
     fn scene_wait_for_update(&self, id: &str, deadline: Instant) -> Result<(), Error> {
         let until = self.state.lock().unwrap().scene.read_after;
         if let Some(until) = until {
             while Instant::now() < until {
                 self.check_execution_wait(id, deadline)?;
-                std::thread::sleep(
+                crate::runtime::probe_delay(
                     Duration::from_millis(20).min(
                         until
                             .min(deadline)
@@ -1196,7 +1290,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                 if let Err(reason) = self.check_execution_wait(id, deadline) {
                     return Work::read_error(reason);
                 }
-                std::thread::sleep(
+                crate::runtime::probe_delay(
                     Duration::from_millis(20).min(wake.saturating_duration_since(Instant::now())),
                 );
             }
@@ -1267,7 +1361,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                     false
                 };
                 if !has_candidate || Instant::now() >= until {
-                    std::thread::sleep(
+                    crate::runtime::probe_delay(
                         Duration::from_millis(20)
                             .min(until.saturating_duration_since(Instant::now())),
                     );
@@ -1302,7 +1396,7 @@ impl<B: Backend + 'static> Coordinator<B> {
             last_projection = state.scene.projection();
             drop(state);
             last = Some(work);
-            std::thread::sleep(
+            crate::runtime::probe_delay(
                 Duration::from_millis(20).min(until.saturating_duration_since(Instant::now())),
             );
         }
@@ -1663,8 +1757,14 @@ impl<B: Backend + 'static> Coordinator<B> {
                     "Geometry changed at the requested point; inspect the returned view before new input",
                 ));
             }
-            let mut fresh = match self.scene_capture(id, &rows, single_point, false, None, deadline)
-            {
+            let mut fresh = match self.scene_capture(
+                id,
+                &rows,
+                single_point,
+                CaptureIntent::Observe,
+                None,
+                deadline,
+            ) {
                 Ok(capture) => capture,
                 Err(e)
                     if !refreshed
@@ -1674,7 +1774,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                     // A popup can join the scene between inventory and capture.
                     // Refresh reads once before admission; no input has occurred.
                     refreshed = true;
-                    std::thread::sleep(Duration::from_millis(80));
+                    crate::runtime::probe_delay(Duration::from_millis(80));
                     continue;
                 }
                 Err(e) => {
@@ -1808,9 +1908,10 @@ impl<B: Backend + 'static> Coordinator<B> {
                 .error
                 .as_ref()
                 .is_some_and(|e| matches!(e.code.as_str(), "target_changed" | "stale_window"))
+            && (!explicit_pixels || self.capture_is_pure_read(id))
             && Instant::now() + Duration::from_millis(80) < deadline
         {
-            std::thread::sleep(Duration::from_millis(80));
+            crate::runtime::probe_delay(Duration::from_millis(80));
             work = self.scene_look_inner(id, args, explicit_pixels, after, 1, deadline);
         }
         if work.completed.error.is_some()
@@ -1893,7 +1994,7 @@ impl<B: Backend + 'static> Coordinator<B> {
         // A successful semantic read can retain the script's image mapping,
         // independently of automatic image presentation. Coordinate input still
         // refreshes pixels and proves geometry/instance before every dispatch.
-        let (wait_for_window, previous_raster, previous_nodes) = {
+        let (wait_for_window, previous_raster, previous_nodes, previous_frame) = {
             let mut state = self.state.lock().unwrap();
             let nodes = std::mem::take(&mut state.scene.nodes);
             let raster = state.scene.raster.take();
@@ -1915,6 +2016,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                 std::mem::take(&mut state.scene.window_wait_pending),
                 raster,
                 nodes,
+                state.scene.frame.take(),
             )
         };
         let mut startup = None;
@@ -1944,6 +2046,9 @@ impl<B: Backend + 'static> Coordinator<B> {
                     "stale_cursor",
                     "The original app instance is unavailable; start a fresh look",
                 ));
+            }
+            if let Some(error) = self.input_denial(id, "launch") {
+                return Work::read_error(error);
             }
             let work = self.scene_atomic(id, "launch", json!({}), deadline);
             startup = work.completed.receipt.as_ref().map(wire::receipt);
@@ -2002,7 +2107,7 @@ impl<B: Backend + 'static> Coordinator<B> {
             {
                 break value;
             }
-            std::thread::sleep(
+            crate::runtime::probe_delay(
                 Duration::from_millis(40).min(until.saturating_duration_since(Instant::now())),
             );
         };
@@ -2080,7 +2185,15 @@ impl<B: Backend + 'static> Coordinator<B> {
         }
         semantic_windows.truncate(32);
         let state = self.state.lock().unwrap();
-        let visual_followup = after && state.scene.pixels;
+        // A failed verification or a strict action cannot silently authorize
+        // a screenshot. Explicit capture still goes through the focus fence.
+        let implicit_pixels = state
+            .jobs
+            .iter()
+            .find(|job| job.submitted.request_id == id)
+            .and_then(|job| job.script.as_ref())
+            .is_some_and(|run| !run.read_only && !(after && run.semantic_followup));
+        let visual_followup = implicit_pixels && after && state.scene.pixels;
         let capture_options = if explicit_pixels {
             CaptureOptions {
                 region: capture_region(&args["region"]),
@@ -2496,7 +2609,8 @@ impl<B: Backend + 'static> Coordinator<B> {
         let pixel_mode = pending.is_none()
             && (explicit_pixels
                 || visual_followup
-                || (!interactive
+                || (implicit_pixels
+                    && !interactive
                     && !continuing
                     && subtree.is_none()
                     && !visible.is_empty()
@@ -2538,6 +2652,14 @@ impl<B: Backend + 'static> Coordinator<B> {
         let mut image = None;
         let mut image_info = None;
         if pixel_mode && !visible.is_empty() {
+            let alignment = (explicit_pixels && args["boxes"] == true)
+                .then(|| self.visual_before(&visible, &coverage, &nodes, deadline));
+            if let Some(Err(reason)) = &alignment {
+                let failure = wire::core_error(reason);
+                if terminal_read_error(&failure.code) {
+                    return failed(failure);
+                }
+            }
             let foreground_crop = capture_options.region.map(|region| ForegroundCrop {
                 region,
                 previous_bounds: (!explicit_pixels)
@@ -2557,7 +2679,11 @@ impl<B: Backend + 'static> Coordinator<B> {
                     id,
                     &visible,
                     None,
-                    explicit_pixels,
+                    if explicit_pixels {
+                        CaptureIntent::Explicit
+                    } else {
+                        CaptureIntent::Observe
+                    },
                     foreground_crop,
                     deadline,
                 )
@@ -2610,8 +2736,29 @@ impl<B: Backend + 'static> Coordinator<B> {
                     if changed {
                         info["coordinate_reset"] = json!(true);
                     }
+                    let frame = if let Some(before) = alignment {
+                        match self.visual_after(before, &raster, &mut info, deadline) {
+                            Ok(frame) => Some(frame),
+                            Err(reason) => {
+                                let failure = wire::core_error(&reason);
+                                if terminal_read_error(&failure.code) {
+                                    return failed(failure);
+                                }
+                                info["alignment"] =
+                                    json!(if reason == Error::UnsupportedCapability {
+                                        "unsupported"
+                                    } else {
+                                        "unknown"
+                                    });
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     image_info = Some(info);
                     let mut state = self.state.lock().unwrap();
+                    state.scene.frame = frame;
                     if self.runtime.uses_foreground_capture() {
                         let anchor = &raster.layers[0];
                         state.scene.viewport =
@@ -2631,7 +2778,11 @@ impl<B: Backend + 'static> Coordinator<B> {
                     state.scene.capture_options = options;
                 }
                 Err(e) => {
-                    if terminal_read_error(e["code"].as_str().unwrap_or("")) {
+                    // A focus request is a separate input boundary. Preserve
+                    // its first failure, including a failed post-focus read.
+                    if terminal_read_error(e["code"].as_str().unwrap_or(""))
+                        || (explicit_pixels && !self.capture_is_pure_read(id))
+                    {
                         return failed(wire::WireError {
                             code: e["code"].as_str().unwrap().into(),
                             message: e["message"].as_str().unwrap_or("Image read failed").into(),
@@ -2643,7 +2794,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                         && Instant::now() + Duration::from_millis(80) < deadline
                     {
                         self.state.lock().unwrap().scene.raster = None;
-                        std::thread::sleep(Duration::from_millis(80));
+                        crate::runtime::probe_delay(Duration::from_millis(80));
                         let mut retried =
                             self.scene_look(id, args, explicit_pixels, after, 1, deadline);
                         if let (Some(startup), Some(value)) =
@@ -2660,6 +2811,8 @@ impl<B: Backend + 'static> Coordinator<B> {
         } else if pending.is_none() {
             let mut state = self.state.lock().unwrap();
             if !visible.is_empty() {
+                state.scene.frame =
+                    previous_frame.filter(|frame| frame.matches(&visible, &coverage));
                 state.scene.raster = previous_raster;
             } else if explicit_pixels {
                 image_info = Some(json!({"error":{"code":"no_visible_window",
@@ -2773,12 +2926,23 @@ impl<B: Backend + 'static> Coordinator<B> {
         id: &str,
         rows: &[Value],
         point: Option<[f64; 2]>,
-        prepare_focus: bool,
+        intent: CaptureIntent,
         crop: Option<ForegroundCrop>,
         deadline: Instant,
     ) -> Result<Raster, Value> {
         if self.runtime.uses_foreground_capture() {
-            return self.scene_capture_foreground(id, rows, prepare_focus, crop, deadline);
+            if intent == CaptureIntent::FrameCheck {
+                return Err(
+                    json!({"code":"stale_scene","message":"A frame match cannot prepare foreground capture"}),
+                );
+            }
+            return self.scene_capture_foreground(
+                id,
+                rows,
+                intent == CaptureIntent::Explicit,
+                crop,
+                deadline,
+            );
         }
         // For a single-point preflight only surfaces that could receive that
         // point need pixels. Apply the same filter to the post-capture inventory
@@ -2797,6 +2961,7 @@ impl<B: Backend + 'static> Coordinator<B> {
         }
         let mut layers = Vec::new();
         let mut decoded_bytes = 0usize;
+        let mut masked = false;
         for row in &capture_rows {
             let rect = bounds(row);
             if capture_rows.len() > 1 && rect.is_none() {
@@ -2805,7 +2970,18 @@ impl<B: Backend + 'static> Coordinator<B> {
                 );
             }
             let window = row["window_ref"].as_str().unwrap();
-            let work = self.scene_atomic(id, "capture", json!({"window_ref":window}), deadline);
+            let mut submitted =
+                wire::script_submit(&self.app_ref, id, "capture", &json!({"window_ref":window}))
+                    .map_err(|e| error_json(&e))?;
+            if intent == CaptureIntent::FrameCheck {
+                submitted.command = Command::FrameCheck;
+            }
+            let work = self.scene_submission(submitted, deadline, None);
+            masked |= work
+                .completed
+                .value
+                .as_ref()
+                .is_some_and(|v| v["image"]["masked"] == true);
             let pixels = captured_layer(work)?;
             decoded_bytes += pixels.rgba.len();
             if decoded_bytes > 64 * 1024 * 1024 {
@@ -2870,7 +3046,9 @@ impl<B: Backend + 'static> Coordinator<B> {
                     .any(|r| r["window_ref"] == v.1 && bounds(r) == Some(v.2))
                     .then_some(v.0)
             });
-        Raster::new(layers, viewport).map_err(image_encoding_error)
+        let mut raster = Raster::new(layers, viewport).map_err(image_encoding_error)?;
+        raster.masked = masked;
+        Ok(raster)
     }
     fn scene_capture_foreground(
         &self,
@@ -3195,6 +3373,7 @@ impl Raster {
     }
 
     fn encode(&self) -> Result<String, Value> {
+        let _stage = crate::acceptance_trace::stage("encode");
         let bounds = self.area;
         let transform = self.transform();
         let (width, height) = (self.width, self.height);
@@ -3216,12 +3395,9 @@ impl Raster {
                         continue;
                     }
                     let dest = &mut rgba[(py as usize * width as usize + px as usize) * 4..][..4];
-                    let pixels = &layer.pixels;
-                    let lx = ((sx - layer.bounds[0]) / layer.bounds[2] * f64::from(pixels.width))
-                        as usize;
-                    let ly = ((sy - layer.bounds[1]) / layer.bounds[3] * f64::from(pixels.height))
-                        as usize;
-                    let source = &pixels.rgba[(ly * pixels.width as usize + lx) * 4..][..4];
+                    let source = layer.sample(sx, sy).ok_or_else(|| {
+                        image_encoding_error("Invalid source pixel in layer transform".into())
+                    })?;
                     if source[3] == 0 {
                         continue;
                     }

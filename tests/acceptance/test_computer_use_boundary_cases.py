@@ -195,8 +195,11 @@ class BoundaryTests(unittest.TestCase):
         self.cases.state = Mock(return_value=target)
         self.cases.native = Mock(return_value=native)
         self.cases.client = SimpleNamespace(execute=Mock(return_value=(
-            {'execution_id': 'sibling-reject', 'failure': {'code': 'stale_scene'},
-             'effects': {'dispatch': {'not_dispatched': 1}}}, {'isError': True})))
+            {'execution_id': 'sibling-reject', 'error': {'code': 'stale_scene'},
+             'failure': dict(call=1, operation='scene.click', code='stale_scene', dispatch='not_dispatched'),
+             'effects': {'dispatch': {'not_dispatched': 1},
+                         'issues': [dict(call=1, operation='scene.click', code='stale_scene',
+                                         dispatch='not_dispatched')]}}, {'isError': True})))
         with patch('computer_use_boundary_cases.subprocess.Popen') as launch:
             result = self.cases.R03()
         self.assertTrue(result['sibling_rejected'])
@@ -217,6 +220,61 @@ class BoundaryTests(unittest.TestCase):
         self.assertFalse(unsupported['sibling_rejection_verified'])
         self.assertTrue(unsupported['both_business_states_unchanged'])
         self.assertNotIn('expected_tool_errors', unsupported)
+
+        # Membership reconciliation discards the old raster before a point
+        # can be mapped. An issue without dispatch evidence is never a pass.
+        issue = dict(call=1, operation='scene.click', code='capture_required')
+        for i, change in enumerate(({}, {'dispatch': {'unknown': 1}}, {'dispatch': {'dispatched': 1}},
+                                    {'focus_preparation': {'attempted': True}}, {'interrupted': True},
+                                    {'issues': [issue, issue]})):
+            self.cases.output = self.cases.output.parent / f'capture-{i}'
+            self.cases.output.mkdir()
+            self.cases.client.execute.return_value = (
+                dict(execution_id='no-binding', failure=dict(issue), error=dict(code=issue['code']),
+                     effects=dict({'issues': [issue]}, **change)), {'isError': True})
+            with patch('computer_use_boundary_cases.subprocess.Popen'):
+                if change:
+                    with self.assertRaises(AssertionError):
+                        self.cases.R03()
+                else:
+                    result = self.cases.R03()
+                    self.assertIn('capture_required', result['unavailable'])
+                    self.assertFalse(result['sibling_rejection_verified'])
+                    self.assertTrue(result['both_business_states_unchanged'])
+                    self.assertNotIn('expected_tool_errors', result)
+
+        # A new candidate can retain the original error and add a full
+        # refusal receipt. Require agreement on the call, outcome and count.
+        rejected = dict(issue, dispatch='not_dispatched')
+        for i, corruption in enumerate(('', 'wrong_issue', 'missing_dispatch', 'unknown',
+                                        'attempted_focus', 'unsettled', 'second_click')):
+            self.cases.output = self.cases.output.parent / f'refusal-{i}'
+            self.cases.output.mkdir()
+            receipt = dict(execution_id='bound-refusal', error=dict(code='capture_required'),
+                           failure=dict(rejected), effects=dict(issues=[dict(rejected)],
+                                                                dispatch=dict(not_dispatched=1)))
+            if corruption == 'wrong_issue':
+                receipt['effects']['issues'][0]['call'] = 2
+            if corruption == 'missing_dispatch':
+                del receipt['failure']['dispatch']
+            if corruption == 'unknown':
+                receipt['effects']['dispatch']['unknown'] = 1
+            if corruption == 'attempted_focus':
+                receipt['failure']['diagnostics'] = dict(focus_preparation=dict(attempted=True))
+            if corruption == 'unsettled':
+                receipt['execution_unsettled'] = True
+            if corruption == 'second_click':
+                receipt['effects']['dispatch']['not_dispatched'] = 2
+            self.cases.client.execute.return_value = (receipt, {'isError': True})
+            with patch('computer_use_boundary_cases.subprocess.Popen'):
+                if corruption:
+                    with self.assertRaises(AssertionError):
+                        self.cases.R03()
+                else:
+                    result = self.cases.R03()
+                    self.assertTrue(result['sibling_rejected'])
+                    self.assertEqual(result['expected_tool_errors'], ['bound-refusal'])
+                    self.assertIn('foreign-occlusion', result['unavailable'])
 
     def test_background_uses_default_auto_and_requires_proof(self):
         self.cases.focus_observer = Path('/owned/observer')

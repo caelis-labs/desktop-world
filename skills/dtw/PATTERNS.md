@@ -55,10 +55,48 @@ await save.waitFor({state:'enabled',timeout:2000});
 await save.click();
 ```
 
-Each use resolves the query again. `Save` will not match `Save As` here. Two
-buttons both named `Save` are still ambiguous; inspect the returned view rather
-than taking the first. The field readback verifies the local value, not the save.
-Check the application's confirmation or persisted result without repeating the click.
+Each use resolves the query again. `Save` excludes `Save As` here. Two
+`Save` buttons are still ambiguous. Check the application's confirmation
+or persisted result separately from the field value.
+
+## Resolve repeated controls safely
+
+Use a business key. Discard row positions after a reorder. Inspect groups
+with `await app.look({full:true,role:'group'})` and follow `semantics.next`.
+Duplicate names or incomplete evidence cannot identify a unique parent.
+
+For an approved macOS edit, bind the document title and the exact group.
+
+```javascript
+const summary = app.getByRole('text_field',{name:'Summary',exact:true,
+  inWindow:{title:'Ledger desk'},within:{role:'group',name:'Ledger 137'}});
+await summary.setValue('Reviewed locally');
+return (await summary.waitFor({value:'Reviewed locally'})).element.value;
+```
+
+For a single press, use the [verified example](SKILL.md#act-on-a-known-target)
+when the platform and app expose the receipt. A compact return keeps
+`effects.verifications` and omits the full view on success. If the title,
+parent, control or receipt cannot be proven, keep every constraint and stop.
+
+### Recover a lost reply
+
+Record the intended change before submitting. After a disconnect, reacquire
+the original app, document and key. Discard old IDs and frames. Start with
+`await app.look({full:true})`. Check the durable record or history. A button
+that remains available does not authorize another press.
+
+In the owned Ledger fixture, `Check receipt` queries history without submitting
+a review. It still requires permission for a click. When that inspection is
+authorized, use a separate call on the original record.
+
+```javascript
+await app.getByRole('button',{name:'Check receipt',exact:true}).click();
+return (await app.getByRole('static_text',{name:'Confirmed · 137',exact:true})
+  .waitFor({state:'attached',timeout:2000})).element.name;
+```
+
+Report any unresolved intent and preserve the original dispatch evidence.
 
 ## Replace a value or trigger typing behavior
 
@@ -104,24 +142,25 @@ point. Start with a pixel-only capture when you need a screenshot.
 await app.capture();
 ```
 
-When the current image leaves the target unclear or too small to choose a
-safe point, capture an area that includes it and any nearby targets you need.
-This example crops the bottom-right quarter. DTW can resize the resulting PNG.
+If needed, crop to the bottom-right quarter. DTW may resize the PNG.
 
 ```javascript
 await app.capture({region:{x:0.5,y:0.5,width:0.5,height:0.5}});
 ```
 
-Inspect the returned PNG, then choose a point in the next `exec`. If the
-target is at the center of that crop, use this call.
+For [guarded input](API.md#guarded-images) on macOS, use an already focused
+window. Request `await app.capture({semantics:true,boxes:true})`. Inspect the matching
+PNG. Only use validated regions. Pass the exact frame string and the chosen
+PNG pixel coordinates as literal data in the next `exec` on this connection.
+Use `await app.click({x,y,frame,guard:'unchanged_patch'})`. A refusal
+consumes the frame. Stop and reobserve, keeping the guard.
 
-```javascript
-await app.click({x:0.5,y:0.5,unit:'fraction'});
-```
+For an ordinary visual click, if the point lies at the center of the
+current crop, use `await app.click({x:0.5,y:0.5,unit:'fraction'})`.
 
 Fractional points use the returned image or crop, excluding margins around a
 preview. For raw pixels use `image.width` and `image.height`. DTW maps the point
-through crop and scaling. Use this same PNG for nearby targets as long as its
+through crop and scaling. For unguarded clicks reuse this PNG only while its
 content and coordinate mapping still apply. Each new crop uses the full
 canvas as its reference.
 Use `capture()` for a full image again, or `look()` to switch the automatic
@@ -221,6 +260,8 @@ new action. A new MCP request executes new work.
 | `capture_required`, `stale_scene`, `outside_app` | Inspect the attached image if available. Otherwise capture again. Choose a point from the current image. |
 | `view.image.error` | The read produced no usable coordinate binding. Resolve the reported capture problem, or use a proven native control from `look()`. |
 | `target_changed`, `selector_ambiguous`, `selector_unproven` | Use a targeted `look()` to find the current control. Inspect role, name, and scope before choosing an ID or locator. |
+| `condition_already_true`, `condition_unproven` | The verified click stopped before dispatch. Check the original receipt and document. |
+| `verification_unknown`, `verification_unsatisfied` | Stop writes and [inspect the original record](#recover-a-lost-reply). |
 | `text_delivery_unconfirmed` | Inspect the intended field by value or screenshot before typing again or submitting. |
 | `focus_changed`, `element_not_editable` | Read the intended field, focus and value. Account for any partial text before deciding how to continue. |
 | `native_input_busy` | Let the other operation settle. Read the app again before deciding whether the change is still needed. |

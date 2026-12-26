@@ -5,7 +5,7 @@ use super::{
     State, Work,
 };
 use crate::{
-    computer::{ActionOutcome, Backend},
+    computer::{ActionOutcome, Backend, DispatchState},
     runtime::ActionReceipt,
 };
 use serde_json::{json, Value};
@@ -48,11 +48,14 @@ struct Step {
     operation: String,
     action: bool,
     completed: bool,
+    // Once a capture asks for focus, even a refusal ends its pure-read retry budget.
+    capture_focus_requested: bool,
     receipt: Option<ActionReceipt>,
     error: Option<WireError>,
     inventory: Option<Value>,
     discovery: Option<Value>,
     resolution: Option<Value>,
+    verification: Option<Value>,
 }
 impl Step {
     fn json(&self) -> Value {
@@ -62,6 +65,9 @@ impl Step {
             "inventory":self.inventory});
         if let Some(discovery) = &self.discovery {
             value["discovery"] = discovery.clone();
+        }
+        if let Some(sample) = &self.verification {
+            value["verification"] = sample.clone();
         }
         if let Some(resolution) = &self.resolution {
             value["resolution"] = resolution.clone();
@@ -73,8 +79,15 @@ impl Step {
 pub(super) struct AppRun {
     pub deadline: Instant,
     pub(super) cancel: Arc<AtomicBool>,
+    // Only the VM prelude can set this bit. It cannot dispatch a host call
+    // or increment the call counter for an argument rejected locally.
+    pub(super) discard_frame: Arc<AtomicBool>,
     steps: Vec<Step>,
     receipt_bytes: usize,
+    pub(super) read_only: bool,
+    // A locator never grants permission to fall back to pixels. Keep this
+    // per execution so a previous visual turn cannot widen its final read.
+    pub(super) semantic_followup: bool,
     pub(super) failure: Option<Value>,
     pub state_committed: bool,
     pub(super) shutdown_error: Option<WireError>,
@@ -86,8 +99,11 @@ impl AppRun {
         Self {
             deadline,
             cancel: Arc::new(AtomicBool::new(false)),
+            discard_frame: Arc::new(AtomicBool::new(false)),
             steps: Vec::new(),
             receipt_bytes: 0,
+            read_only: false,
+            semantic_followup: false,
             failure: None,
             state_committed: false,
             shutdown_error: None,
@@ -118,6 +134,29 @@ fn scene_action(op: &str) -> bool {
 }
 
 impl<B: Backend + 'static> Coordinator<B> {
+    pub(super) fn input_denial(&self, id: &str, stage: &'static str) -> Option<Error> {
+        let fenced = self
+            .state
+            .lock()
+            .unwrap()
+            .jobs
+            .iter()
+            .find(|job| job.submitted.request_id == id)
+            .and_then(|job| job.script.as_ref())
+            .is_some_and(|run| run.read_only);
+        if !fenced {
+            return None;
+        }
+        self.record_resolution(
+            id,
+            json!({"kind":"input_policy","stage":stage,"status":"refused"}),
+        );
+        Some(Error::NativeFailure {
+            code: "observation_only".into(),
+            message: format!("Unresolved verification. Only passive reads are allowed ({stage})"),
+        })
+    }
+
     /// A direct operation uses the same reservation, facade, receipts and cleanup
     /// as scripts. The app scene and native bindings outlive this per-call record.
     pub(super) fn execute_app(&self, submitted: &wire::Submit) -> Work {
@@ -222,7 +261,10 @@ impl<B: Backend + 'static> Coordinator<B> {
     }
 
     pub(super) fn settle_app_execution(&self, id: &str) {
-        if let Err(error) = self.runtime.finish_execution() {
+        let start = crate::acceptance_trace::now_us();
+        let settled = self.runtime.finish_execution();
+        crate::acceptance_trace::cleanup(start, settled.is_ok());
+        if let Err(error) = settled {
             self.record_shutdown_error(Some(error), Some(id));
             self.close();
         }
@@ -245,6 +287,12 @@ impl<B: Backend + 'static> Coordinator<B> {
             .script
             .as_ref()
             .unwrap();
+        // The VM numbers rejected arguments too, including ones caught in JS.
+        // A missing final host step cannot preserve an earlier frame match.
+        let unrecorded_call = run.discard_frame.load(Ordering::Acquire)
+            || value["calls"].as_u64().is_some_and(|calls| {
+                calls > run.steps.last().map_or(0, |step| u64::from(step.number))
+            });
         if let Some(step) = run
             .steps
             .last()
@@ -271,6 +319,16 @@ impl<B: Backend + 'static> Coordinator<B> {
             if agent_surface && super::projection::shows_view(&value, completed.error.is_some()) {
                 state.scene.publish();
             }
+        }
+        if agent_surface {
+            if unrecorded_call || completed.error.is_some() {
+                state.scene.invalidate_frame();
+            }
+            let image = completed
+                .image
+                .as_ref()
+                .and_then(|_| value.pointer_mut("/view/image"));
+            state.scene.publish_frame(image);
         }
         drop(state);
         completed.value = Some(value);
@@ -306,6 +364,7 @@ impl<B: Backend + 'static> Coordinator<B> {
         last_image: &mut Option<Arc<String>>,
         last_capture: &mut Option<Value>,
     ) -> Result<Value, HostError> {
+        let mut trace = crate::acceptance_trace::call(call.number, call.op);
         let receipt_query = call.op == "session.result";
         let parsed = wire::script_submit(&self.app_ref, id, call.op, call.args);
         let scene_call = call.op.starts_with("scene.");
@@ -314,6 +373,8 @@ impl<B: Backend + 'static> Coordinator<B> {
         } else {
             parsed.as_ref().is_ok_and(|s| is_action(&s.command))
         };
+        #[cfg(target_os = "macos")]
+        let _passive;
         if scene_call && action {
             *last_image = None;
             *last_capture = None;
@@ -328,6 +389,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                 .unwrap();
             run.view = None;
             run.snapshot = None;
+            run.semantic_followup = call.args.get("locator").is_some();
         }
         {
             let mut state = self.state.lock().unwrap();
@@ -339,24 +401,37 @@ impl<B: Backend + 'static> Coordinator<B> {
                 .script
                 .as_mut()
                 .unwrap();
+            #[cfg(target_os = "macos")]
+            {
+                _passive = run
+                    .read_only
+                    .then(crate::backends::macos::PassiveCall::enter);
+            }
             if run.receipt_bytes >= MAX_STEP_RECEIPT_BYTES {
                 return Err(HostError::new(
                     "Step receipt memory budget exhausted; prior receipts are retained and no new operation was dispatched",
                     "receipt_limit",
                 ));
             }
+            let missing_call =
+                call.number.saturating_sub(1) != run.steps.last().map_or(0, |step| step.number);
             run.steps.push(Step {
                 number: call.number,
                 line: call.line,
                 operation: call.op.into(),
                 action,
                 completed: false,
+                capture_focus_requested: false,
                 receipt: None,
                 error: None,
                 inventory: None,
                 discovery: None,
                 resolution: None,
+                verification: None,
             });
+            if scene_call && (run.discard_frame.swap(false, Ordering::AcqRel) || missing_call) {
+                state.scene.invalidate_frame();
+            }
         }
         let mut work = if scene_call {
             self.scene_call(id, call.op, call.args, deadline)
@@ -427,7 +502,11 @@ impl<B: Backend + 'static> Coordinator<B> {
                 },
             }
         };
-        let response = if let Some(error) = &work.completed.error {
+        trace.settle(
+            work.completed.error.is_some(),
+            work.completed.receipt.as_ref().map(|r| &r.outcome),
+        );
+        let mut response = if let Some(error) = &work.completed.error {
             // The implicit, read-only follow-up is a separate receipt. Let
             // the VM settle the original result even if the UI is unreadable.
             // Interruption and a closed execution still end the whole script.
@@ -480,14 +559,12 @@ impl<B: Backend + 'static> Coordinator<B> {
                         capture["observation"]["windows"] == snapshot["windows"]
                     })
             });
-        if scene_call
-            && !preserve_capture
-            && (condition_wait
-                || matches!(
-                    call.op,
-                    "scene.look" | "scene.capture" | "scene.after" | "scene.waitForNewWindow"
-                ))
-        {
+        let refresh = condition_wait
+            || matches!(
+                call.op,
+                "scene.look" | "scene.capture" | "scene.after" | "scene.waitForNewWindow"
+            );
+        if refresh && !preserve_capture {
             *last_image = None;
             *last_capture = None;
         }
@@ -496,9 +573,14 @@ impl<B: Backend + 'static> Coordinator<B> {
             *last_capture = Some(json!({"step":call.number,"observation":work.completed.value}));
         }
         let mut state = self.state.lock().unwrap();
+        if scene_call && work.completed.error.is_some() {
+            state.scene.invalidate_frame();
+        }
         let projected = state.scene.projection();
-        let text_read_failed =
-            call.op == "scene.readText" && work.completed.error.is_some() && projected.is_none();
+        // Locator waits and text reads don't publish a new view. A failure
+        // must not present a previous PNG or its retired frame as current.
+        let failed_read =
+            matches!(call.op, "scene.readText" | "scene.waitFor") && work.completed.error.is_some();
         let run = state
             .jobs
             .iter_mut()
@@ -507,13 +589,19 @@ impl<B: Backend + 'static> Coordinator<B> {
             .script
             .as_mut()
             .unwrap();
-        if scene_call
-            && (condition_wait
-                || matches!(
-                    call.op,
-                    "scene.look" | "scene.capture" | "scene.after" | "scene.waitForNewWindow"
-                ))
+        // A failed match consumes the frame. A separate public capture is
+        // required before pixels can guide another attempt.
+        if call.op == "scene.click"
+            && call.args.get("frame").is_some()
+            && work
+                .completed
+                .receipt
+                .as_ref()
+                .is_some_and(|r| r.outcome.dispatch == DispatchState::NotDispatched)
         {
+            run.semantic_followup = true;
+        }
+        if refresh {
             let wait_timeout = (call.op == "scene.waitForNewWindow" || condition_wait)
                 && work
                     .completed
@@ -534,7 +622,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                 }
             }
         }
-        if text_read_failed {
+        if failed_read {
             run.snapshot = None;
             run.view = None;
             *last_image = None;
@@ -567,11 +655,18 @@ impl<B: Backend + 'static> Coordinator<B> {
             .as_mut()
             .filter(|resolution| scene_call && resolution["status"] == "ambiguous")
         {
-            let selector = &call.args["selector"];
+            let selector = match resolution["stage"].as_str() {
+                Some("within") => &call.args["locator"]["within"],
+                Some("window") => &Value::Null,
+                _ => call.args.get("locator").unwrap_or(&call.args["selector"]),
+            };
             resolution["observation_query"] = json!({
                 "role":selector["role"],
                 "text":selector.get("text").or_else(|| selector.get("name"))
             });
+        }
+        if let (Some(sample), Ok(data)) = (&step.verification, &mut response) {
+            data["verification"] = sample.clone();
         }
         step.receipt = work.completed.receipt;
         step.error = work.completed.error;
@@ -584,27 +679,63 @@ impl<B: Backend + 'static> Coordinator<B> {
         response
     }
 
+    pub(super) fn record_verification(
+        &self,
+        id: &str,
+        before: &str,
+        after: &str,
+        status: &str,
+        fence: bool,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(run) = state
+            .jobs
+            .iter_mut()
+            .find(|job| job.submitted.request_id == id)
+            .and_then(|job| job.script.as_mut())
+        {
+            run.read_only |= fence;
+            if let Some(step) = run.steps.last_mut().filter(|s| !s.completed) {
+                if fence || matches!(status, "already_true" | "unproven") {
+                    if let Some(progress) = &mut step.resolution {
+                        progress["stage"] = json!("verify");
+                    }
+                }
+                step.verification = Some(
+                    json!({"call":step.number,"predicate":"appeared","before":before,"after":after,"status":status}),
+                );
+            }
+        }
+    }
+
     /// Replace bounded progress on the current host call, including before an
     /// input exists. Cancellation and a later action failure retain this proof.
     pub(super) fn record_resolution(&self, id: &str, progress: Value) {
-        self.try_record_resolution(id, progress);
+        self.with_active_step(id, |step| step.resolution = Some(progress));
     }
 
-    pub(super) fn try_record_resolution(&self, id: &str, progress: Value) -> bool {
+    pub(super) fn reserve_capture_focus(&self, id: &str) -> bool {
+        self.with_active_step(id, |step| {
+            !std::mem::replace(&mut step.capture_focus_requested, true)
+        })
+        .unwrap_or(false)
+    }
+
+    pub(super) fn capture_is_pure_read(&self, id: &str) -> bool {
+        self.with_active_step(id, |step| !step.capture_focus_requested)
+            .unwrap_or(false)
+    }
+
+    fn with_active_step<T>(&self, id: &str, f: impl FnOnce(&mut Step) -> T) -> Option<T> {
         let mut state = self.state.lock().unwrap();
-        if let Some(step) = state
+        state
             .jobs
             .iter_mut()
             .find(|job| job.submitted.request_id == id)
             .and_then(|job| job.script.as_mut())
             .and_then(|run| run.steps.last_mut())
             .filter(|step| !step.completed)
-        {
-            step.resolution = Some(progress);
-            true
-        } else {
-            false
-        }
+            .map(f)
     }
 
     pub(super) fn stop_execution(&self, id: &str, reason: Error) {

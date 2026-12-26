@@ -3,9 +3,10 @@
 DTW discovers running applications with an attributable X11 window and a subset
 of installed XDG desktop entries. It reads window metadata and unobstructed client
 pixels, and uses XTest for foreground focus, coordinate click, hover, same-window
-content drag, wheel steps and mapped keyboard input. With a proven single window,
-AT-SPI supports semantic inspection, UTF-16 text pages, native button activation
-and editable text replacement.
+content drag, wheel steps and mapped keyboard input. AT-SPI semantic reads and
+UTF-16 text pages work with one proven window or two uniquely paired windows.
+Native button activation and editable text replacement require one proven
+window. These semantic operations do not request XTest foreground input.
 
 The release matrix builds Linux x86_64 and arm64 natively on Ubuntu 24.04 with
 glibc 2.39. A local Fedora candidate records its own distro, libc and ELF
@@ -135,16 +136,55 @@ Run the probes on the managed executable. Use the Python interpreter with the
 distribution's GTK 3 GI bindings. AT-SPI also needs D-Bus, its activation
 environment helper and the installed registry. Install xmodmap for the private
 Unicode insertion, spare exhaustion and keyboard restoration checks. The
-lifecycle probe compiles a
-small native X11 fixture and registers it in a private XDG directory. Both use
+lifecycle probe uses a C compiler and libc headers to build a small native
+X11 fixture and registers it in a private XDG directory. Both use
 private Xvfb/Openbox (or KWin) displays.
 
 ```sh
 python3 tests/acceptance/linux_atspi_probe.py \
   --binary "$binary" --output "$run/atspi" > "$run/atspi.jsonl"
+python3 tests/acceptance/linux_atspi_probe.py --scoped-refusal-only \
+  --binary "$binary" --output "$run/refusal" > "$run/refusal.jsonl"
 python3 tests/acceptance/linux_lifecycle_probe.py \
   --binary "$binary" --artifacts "$run/lifecycle" > "$run/lifecycle.jsonl"
 ```
+
+The separate `--scoped-refusal-only` run uses one GTK document and then
+opens a second owned document with identical button and editor names.
+The named original window must remain readable, with no actions exposed on
+the paired view. In each layout, group and named-window click and setValue
+must return `unsupported_capability` before preparation or delivery. The GTK
+loop publishes independent counters for changes to either editor, key events
+and clicks. A changed X11 keymap also fails the run.
+
+Use the same executable for the paired read check. Each sibling must match
+its own title and geometry, expose no actions and reject ambiguous pairings.
+Both roots must still correspond to the original X11 inventory. The proof
+compares both XIDs and lifetimes, the owning process instance, exact titles
+and client geometry. An internally consistent later pair cannot replace the
+original binding. The probe audits each request and its receipt, including
+the warm-up, readback and expected refusal. An unknown outcome fails the run.
+
+The probe tries a plain button locator and a field locator while both windows
+are open. Both writes must stop before dispatch. A selector write requires the
+same single window at the initial inventory and on both sides of each read.
+If one window goes away, a pending selector cannot switch to the remaining
+window. A fresh call after a new observation may use the single-window contract.
+The provider checks the original ancestry and the X11 inventory again after
+the metadata reads and before mutation. Separate D-Bus and X11 calls are
+not atomic. Group and named-window writes remain unsupported.
+
+```sh
+python3 tests/acceptance/linux_atspi_pair_probe.py --repeat 20 \
+  --binary "$binary" --output "$run/pair"
+```
+
+`--repeat` is the total count. Each trial gets a new Xvfb display, D-Bus
+session, GTK fixture and MCP connection. A warm trial makes an extra
+read-only query on its own connection after discovery. The OS cache is
+unchanged. Check `summary.json` for all twenty trials, ten of each start.
+Every trial must leave the editors, keymap and click counts unchanged.
+The two-trial CI check covers one of each start.
 
 The AT-SPI probe checks native reads, editable text readback and button events.
 It exercises split-surrogate offsets, protected fields and multiple-window

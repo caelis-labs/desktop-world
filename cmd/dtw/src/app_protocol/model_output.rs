@@ -13,11 +13,27 @@ pub(super) fn render(data: &mut Value, direct_receipt: bool) -> Option<String> {
     if root.contains_key("error") && !root.contains_key("execution_id") {
         root.remove("version");
     }
+    // The same verification travels in a directly returned receipt and in
+    // the trusted ledger. Keep one copy only when the ledger shows it in full.
+    // Never rewrite arbitrary script values or rely on array position.
+    let repeated = direct_receipt
+        && root
+            .get("result")
+            .and_then(|r| r.get("verification"))
+            .filter(|v| v["call"].is_u64())
+            .is_some_and(|v| {
+                root.get("effects")
+                    .and_then(|e| e["verifications"].as_array())
+                    .is_some_and(|items| items.contains(v))
+            });
     if let Some(receipt) = root
         .get_mut("result")
         .filter(|_| direct_receipt)
         .and_then(Value::as_object_mut)
     {
+        if repeated {
+            receipt.remove("verification");
+        }
         compact_receipt(receipt);
     }
     let error_message = root
@@ -193,6 +209,31 @@ fn compact_view(view: &mut Map<String, Value>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_an_identical_visible_protocol_verification_is_shown_once() {
+        let check = json!({"call":2,"predicate":"appeared","before":"absent","after":"present","status":"satisfied"});
+        let data = json!({"result":{"verification":check,"outcome":{"dispatch":"dispatched"}},
+            "effects":{"verifications":[{"call":1},check]}});
+        let mut rendered = data.clone();
+        render(&mut rendered, true);
+        assert!(rendered["result"].get("verification").is_none());
+        assert_eq!(rendered["effects"], data["effects"]);
+        assert_eq!(rendered["result"]["outcome"], data["result"]["outcome"]);
+        let mut custom = data.clone();
+        render(&mut custom, false);
+        assert_eq!(custom, data);
+        for checks in [
+            json!([]),
+            json!([{"call":2,"status":"unknown"}]),
+            Value::Null,
+        ] {
+            let mut changed = data.clone();
+            changed["effects"]["verifications"] = checks;
+            render(&mut changed, true);
+            assert_eq!(changed["result"]["verification"], check);
+        }
+    }
 
     #[test]
     fn shutdown_errors_keep_nested_details_and_native_line_breaks() {

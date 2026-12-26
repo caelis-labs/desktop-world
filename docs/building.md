@@ -3,6 +3,10 @@
 The source tree contains the rewrite only. Its supported slices and remaining work
 are recorded in the [product matrix](product-matrix.md).
 
+Build once per target. Use the same executable for `dtw mcp`, [native
+validation](next-validation.md) and package staging. The bundled Skill
+describes the operations available on each provider.
+
 ## Fast development checks
 
 With Rust 1.98.0 (including rustfmt) and Python 3.11+:

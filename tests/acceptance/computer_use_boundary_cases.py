@@ -25,6 +25,14 @@ def owned_workers(table, parent):
                 ('--dtw-native-worker', '--dtw-scene-worker'))}
 
 
+def interruption_interval(operation):
+    """Bracket the client's flush/pipe close, never infer server receipt time."""
+    clock = time.get_clock_info('monotonic').implementation
+    start = time.monotonic_ns() // 1000
+    operation()
+    return {'clock': clock, 'start_us': start, 'end_us': time.monotonic_ns() // 1000}
+
+
 class BoundaryCases:
     def _boundary_native(self):
         self.run("await app.click('Native controls');")
@@ -132,7 +140,7 @@ class BoundaryCases:
         request, offset, held = self._begin_held_drag('cancel-held-drag')
         require(gesture_counts(self.events('gesture')[offset:])['up'] == 0,
                 'Drag already released before cancellation notification')
-        self.client.cancel(request)
+        interval = interruption_interval(lambda: self.client.cancel(request))
         wait_until(lambda: gesture_counts(self.events('gesture')[offset:])['up'] > 0)
         # Ordinary fresh read, with a new request ID; never await/replay the input.
         recovery, boundary = self._cleanup_read(self.client.transport, request, 'cancel')
@@ -143,7 +151,7 @@ class BoundaryCases:
         require(recovery.get('status') == 'completed', recovery)
         return {'request_id': request, 'held_at_cancel': held, 'events': counts,
                 'pressed_mouse_buttons': 0, 'recovery': recovery, 'input_replayed': False,
-                'partial_path': partial, 'interruption_boundary': boundary}
+                'partial_path': partial, 'interruption_boundary': boundary, 'cancel_interval': interval}
 
     def R02(self):
         request, offset, held = self._begin_held_drag('eof-held-drag')
@@ -154,8 +162,13 @@ class BoundaryCases:
         require(workers, 'No exact owned native worker observed during active drag')
         require(gesture_counts(self.events('gesture')[offset:])['up'] == 0,
                 'Drag already released before EOF; active-gesture cleanup unproven')
-        # close() sends EOF first, then waits/reaps and retains forced cleanup.
-        cleanup = old.close()
+        # Separate stdin EOF from process teardown. The second close is
+        # idempotent; the original worker snapshot above remains authoritative.
+        pipe = getattr(child, 'stdin', None)
+        try:
+            interval = interruption_interval(pipe.close) if pipe is not None and not pipe.closed else None
+        finally:
+            cleanup = old.close()
         require(cleanup.get('returncode') == 0 and not cleanup.get('forced')
                 and cleanup.get('native_workers_reaped') is True, cleanup)
         def workers_reaped():
@@ -164,6 +177,7 @@ class BoundaryCases:
                        for pid, command in workers.items())
         wait_until(workers_reaped)
         require(child.poll() is not None, 'Exact MCP process survived EOF')
+        reaped_us = time.monotonic_ns() // 1000
         wait_until(lambda: self.state()['pressed_mouse_buttons'] == 0)
         # Runner cleanup owns cases.client, including this replacement connection.
         self.client = AppClient(binary, self.output / 'mcp-after-eof')
@@ -175,7 +189,8 @@ class BoundaryCases:
         return {'request_id': request, 'held_at_eof': held, 'events': counts,
                 'mcp_pid': child.pid, 'workers': workers, 'cleanup': cleanup,
                 'fixture_alive': True, 'recovery': recovery, 'input_replayed': False,
-                'partial_path': partial, 'interruption_boundary': boundary}
+                'partial_path': partial, 'interruption_boundary': boundary, 'eof_interval': interval,
+                'workers_reaped_us': reaped_us}
 
     def R03(self):
         self._boundary_native()
@@ -203,7 +218,7 @@ class BoundaryCases:
             # No intervening DTW read: the old canvas still belongs to the original instance.
             data, response = self.client.execute(self.app, 'await app.click(' + json.dumps(point) + ');', allow_error=True)
             code = data.get('failure', {}).get('code') or data.get('error', {}).get('code')
-            require(response.get('isError') is True and code in ('stale_scene', 'look_required'), data)
+            require(response.get('isError') is True and code in ('stale_scene', 'look_required', 'capture_required'), data)
             keys = ('counter', 'note', 'saved_note', 'saves', 'audit_count', 'slider', 'reviewed', 'selection')
             require(all(self.native()[key] == target['native'][key] for key in keys), self.native())
             require(all(peer.state()['native'][key] == before[key] for key in keys), peer.state())
@@ -212,18 +227,27 @@ class BoundaryCases:
                             for phase in ('click', 'double_click', 'right_click', 'drag', 'up')), final)
             require(isinstance(data.get('execution_id'), str), data)
             proof.update(sibling_pid=sibling['pid'], observation=data, both_business_states_unchanged=True)
-            if code == 'look_required' and not data.get('effects'):
-                proof.update(unavailable='Public look_required rejection lacks dispatch/focus-preparation evidence; '
-                             'unchanged independent business states do not prove the not_dispatched contract.',
+            # Reconciliation may already have discarded the image when
+            # membership changes. A public precondition failure with no
+            # dispatch receipt remains unverified, even with a quiet oracle.
+            failure, effects = data.get('failure', {}), data.get('effects', {})
+            issue = dict(call=1, operation='scene.click', code=code)
+            require(not failure.get('diagnostics', {}).get('focus_preparation')
+                    and not data.get('execution_unsettled'), data)
+            if code == 'look_required' or (code == 'capture_required' and not failure.get('dispatch')):
+                if code == 'capture_required':
+                    require(effects == {'issues': [issue]} and data.get('error', {}).get('code') == code
+                            and all(failure.get(k) == v for k, v in issue.items()), data)
+                else:
+                    require(not effects, data)
+                proof.update(unavailable=f'Public {code} rejection lacks dispatch/focus-preparation evidence. '
+                             'Unchanged independent business states do not prove the not_dispatched contract.',
                              sibling_rejection_verified=False)
                 return proof
-            require(code == 'stale_scene', data)
-            dispatch = data.get('effects', {}).get('dispatch', {})
-            require(dispatch.get('not_dispatched') == 1 and not dispatch.get('dispatched')
-                    and not dispatch.get('unknown'), data)
-            preparation = data.get('effects', {}).get('focus_preparation', {})
-            require(not preparation.get('attempted') and not preparation.get('interrupted')
-                    and not any(preparation.get('dispatch', {}).values()), data)
+            issue['dispatch'] = 'not_dispatched'
+            require(data.get('error', {}).get('code') == code and all(failure.get(k) == v for k, v in issue.items())
+                    and effects == {'dispatch': {'not_dispatched': 1}, 'issues': [issue]}
+                    and type(effects['dispatch']['not_dispatched']) is int, data)
             proof.update(expected_tool_errors=[data['execution_id']],
                          sibling_rejected=True, both_business_states_unchanged=True,
                          unavailable='Same-bundle sibling refusal verified; foreign-occlusion subtarget remains '

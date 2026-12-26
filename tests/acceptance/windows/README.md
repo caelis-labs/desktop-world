@@ -18,6 +18,10 @@ python -X utf8 .\app_protocol_probe.py `
   --dtw '<package>\bin\dtw.exe' --installed-package '<package>' `
   --output '<new-baseline-directory>'
 
+python -X utf8 .\app_protocol_probe.py `
+  --dtw '<package>\bin\dtw.exe' --installed-package '<package>' `
+  --scoped-refusal-only --output '<new-scoped-refusal-directory>'
+
 python -X utf8 .\feature_audit.py `
   --dtw '<package>\bin\dtw.exe' --installed-package '<package>' `
   --output '<new-feature-directory>'
@@ -33,6 +37,67 @@ argument also accepts an installed Edge executable. Browser tests use a temporar
 guest profile and a loopback page; they check the owned top window before input.
 They do not automate an existing user's browser document.
 
+The optional `--scoped-refusal-only` run verifies the capability boundary on
+one disposable WinForms process. It uses the real Increment and Message
+controls with `within` and `inWindow`. A zero-timeout click inside the
+missing group must return `wait_timeout` at the `within` stage. A grouped
+setValue and both named-window actions must return `unsupported_capability`
+at the window stage. Each case requires exactly one `not_dispatched`, no
+focus preparation, unchanged independent state and no input or mutation
+events through shutdown.
+
+### Owned grouped-button checks
+
+From this directory in a source checkout, run all checks on the same
+executable. Use fresh private directories. The fixture requires the .NET
+Framework compiler, creates its own controls and writes a local event
+journal. The `--compile-only --output <directory>` CI run builds the fixture
+and leaves the executable and compiler logs without running a GUI trial.
+
+```powershell
+python -X utf8 .\ledger_probe.py --dtw '<candidate>\dtw.exe' --repeat 10 `
+  --output '<new-ledger-directory>'
+python -X utf8 .\ledger_probe.py --dtw '<candidate>\dtw.exe' --repeat 10 `
+  --rebind-during-read --output '<new-in-flight-directory>'
+python -X utf8 .\capture_preparation_probe.py --dtw '<candidate>\dtw.exe' `
+  --output '<new-occlusion-directory>'
+```
+
+The main ledger run tests unscoped ambiguity, the unique group, duplicate
+and missing groups, a missing child with a matching neighbor, a disabled
+control and a reordered list. Each trial checks the original control handles
+and the final state after quit. Reorder rebinds the original controls before
+a new lookup.
+
+The separate `--rebind-during-read` control exchanges 137 and 139 on the
+fourth armed button name read. This is the final UIA proof on the tested
+WinForms provider. A different provider may make a different number of
+reads. Require the recorded rebind, `scope_changed` at the target stage,
+one `not_dispatched` and zero writes. A missing injection cannot pass.
+
+With the owned cover in front, `capture_preparation_probe.py` first reads
+the background window using UIA. The windows share a title but hold different
+seed text. The probe requires the original document's text and controls, no
+PNG or input effects, fresh fixture publications and the same foreground
+owner at both endpoints. This check cannot exclude a transient focus change.
+The same connection then requests a capture and checks foreground preparation,
+masked cover pixels and rejection of stale input.
+
+Each mode alternates ten fresh fixtures, starting cold. The supervisor
+observes the original groups and buttons before arranging any change. For
+a cold start it closes the observer and uses a fresh MCP connection whose
+first `exec` is the tested action. For a warm start the action follows those
+two reads on the same connection. The runner stops on a failure and retains
+the partial report. Unrun cases remain gaps.
+
+The grouped button route requires a retained UIA group and button whose
+native HWND captions exactly match their UIA names. Missing or divergent
+captions fail closed. After the last potentially blocking UIA checks it rechecks
+the foreground root, owner PID, generations of all three handles, enabled
+state, group ancestry and both captions before Invoke. This reduces the dispatch race.
+Timing, unresponsive applications, foreground changes, native handle reuse
+and competing desktop input still need Windows evidence.
+
 | Entry | Independently checked contracts |
 | --- | --- |
 | `app_protocol_probe.py` | App admission, current app methods and compact observation, complete fixture semantics, returned-view deduplication, bounded unchanged delta, semantic action, Unicode/keyboard/save bytes, native modal bounds/order and foreground capture |
@@ -40,10 +105,15 @@ They do not automate an existing user's browser document.
 | `feature_audit.py` | Installed/running discovery and coverage, semantic IDs and selectors, clicks and pointer gestures, wheel effects, stale geometry, menus and modals, instance routing, composed layered pixels and automatic per-pixel tooltip readback, closing and starting apps, cancellation and retransmission |
 | `browser_feature_audit.py` | Delayed navigation readback, element IDs across filters, guarded typing, empty-field Unicode, selection replacement, terminal caret, literal label/U+FFFC content, multiline text, semantic save/click, both wheel axes, independently owned native Open dialog, Escape and normal browser quit |
 
-The WinForms fixture publishes atomic state and an event journal; the observer
-shares deletion so reading does not interfere with replacement. Business effects
-are checked against counters, exact UTF-8 saved bytes, physical foreground flags
-and screenshot pixels. Browser effects come from the page's independent HTTP
+The WinForms fixture publishes atomic state and an event journal. For live
+inspection, `windows.transport.read` opens `state.json` with `FILE_SHARE_DELETE`.
+Other readers can block the fixture's next atomic replacement if they omit
+that sharing mode. Business effects are checked against counters, exact UTF-8
+saved bytes, physical foreground flags and screenshot pixels.
+For the two-instance stacking check the foreground
+fixture can activate its peer after verifying the peer's executable and title.
+Both foreground flags must agree before checking the reported order and pixels.
+Browser effects come from the page's independent HTTP
 journal, with a read-only Win32 proof for its native file dialog. Dispatch or an
 image signature alone never passes an effect assertion.
 
@@ -62,6 +132,8 @@ The source checkout also contains the Windows native shell of the shared
 lifecycle. `computer_use_probe.py` checks cold input, dense focused discovery,
 Unicode commit, exact long-text UTF-16 paging, stale reads, checkbox, read-only
 menu, same-instance modal sequences and real Open/Save/overwrite cancellation.
+N04 replaces the read-only text field's HWND after paging while retaining its
+name and text. The new observation must return a new ID and reject the old one.
 Unselected scenarios remain `not_run`; this is a direct-script core, not the
 complete macOS benchmark or model image-channel acceptance.
 
@@ -71,8 +143,10 @@ python -X utf8 tests/acceptance/windows/observe_run.py --observer C:\Temp\dtw-ob
 ```
 
 Use `computer_use_probe.py --protocol-only` for the delayed native form.
-It checks view shapes, reuse of IDs after filtered reads, delayed readback, a title
-wait with an owned titleless overlay, and one independent submission. Separate
+Repeated dense views may change only the traversal cursor. A repeated complete
+query must return `unchanged`. The probe also checks reuse of IDs after filtered
+reads, delayed readback, a title wait with an owned titleless overlay, and one
+independent submission. Separate
 wrong-field and dropped-character cases must both stop before Enter. A fixture
 checkbox verifies image fractions through physical
 pointer input. The same fixture and scripts run under DSH ACP with

@@ -97,10 +97,42 @@ fn desktop_read(operation: &str) -> bool {
             | "observe"
             | "observe_next"
             | "read_text"
+            | "group_hints"
+            | "visual_sample"
             | "probe_window_state"
             | "capture"
             | "prove_associated_surface"
     )
+}
+
+pub(super) fn passive_operation(request: &Value) -> bool {
+    let op = request["operation"].as_str().unwrap_or("");
+    if matches!(op, "release" | "end_input_scope" | "end_execution") {
+        return true;
+    }
+    // A request to read the target is not authority to sample a different
+    // window for attribution, even when only its alpha would be returned.
+    if op == "prove_associated_surface" || request.get("_visual_probe").is_some() {
+        return false;
+    }
+    // Input hints can acquire a display assertion, start presentation, or
+    // prepare activation even before a payload arrives. Reject them on reads.
+    (desktop_read(op)
+        || matches!(
+            op,
+            "catalog" | "discover_apps" | "resolve_app" | "application_exited" | "validate"
+        ))
+        && [
+            "_defer_foreground",
+            "_execution_foreground",
+            "_execution_guard",
+            "_allow_activation",
+            "_scroll_guard",
+            "_semantic_presentation",
+            "_cursor_endpoint",
+        ]
+        .iter()
+        .all(|key| request.get(*key).is_none())
 }
 
 fn desktop_refusal(operation: &str, get_state: impl FnOnce() -> i32) -> Option<Value> {
@@ -290,7 +322,12 @@ impl BackgroundValidationFailures {
                     // the addressed-event callback carries it through a C ABI.
                     if matches!(
                         cause["error"].as_str(),
-                        Some("focus_changed" | "screen_locked" | "desktop_unavailable")
+                        Some(
+                            "focus_changed"
+                                | "stale_scene"
+                                | "screen_locked"
+                                | "desktop_unavailable"
+                        )
                     ) {
                         result[field]["code"] = cause["error"].clone();
                     }
@@ -421,6 +458,13 @@ fn click_can_follow_focus(result: &Value) -> bool {
     result["dispatch"] == "dispatched" && result.get("error").is_none()
 }
 
+pub(super) fn frame_focus_refusal() -> Value {
+    rejected(
+        json!({"error":"stale_scene","message":"The checked image cannot authorize a focus change. Inspect the target again before input"}),
+        "click",
+    )
+}
+
 /// A decline is an explicit, side-effect-free preflight result. An unknown or
 /// dispatched result never selects another route, even with a malformed flag.
 fn background_result(mut result: Value, allow_fallback: bool) -> BackgroundAttempt {
@@ -509,6 +553,9 @@ fn background(
         "pointer_point":if op == "drag" { json!([request["path"][0]["x"],request["path"][0]["y"]]) }
             else { json!([request["screen_x"],request["screen_y"]]) },
         "deadline_unix_ms":request["deadline_unix_ms"]});
+    if request["_frame_check"] == true && !middle_click {
+        check["_frame_check"] = json!(true);
+    }
     if op == "type_text" && (request.get("binding").is_some() || request.get("element").is_some()) {
         check["binding"] = request["binding"].clone();
         check["element"] = request["element"].clone();
@@ -519,6 +566,9 @@ fn background(
     let before = native(&check, false);
     if let Err(error) = validate_reply(&before, &request["target"]) {
         return BackgroundAttempt::Completed(rejected(error, &op));
+    }
+    if request["_frame_check"] == true && before["pointer_key_window_required"] == true {
+        return BackgroundAttempt::Completed(frame_focus_refusal());
     }
     request["surface_owner"] = before["surface_owner"].clone();
     if request.get("bounds").is_some() && request["bounds"] != before["bounds"] {
@@ -707,6 +757,9 @@ fn background(
         "input_framework":before["input_framework"].as_str().unwrap_or("unknown"),"native_modal":native_modal,
         "directed_chrome_hover":directed_chrome_hover,
         "screen_x":x,"screen_y":y,"window_x":x-left,"window_y":y-top});
+    if request["_frame_check"] == true {
+        input["frame_check"] = json!(true);
+    }
     for key in ["count", "button", "delta_x", "delta_y", "text", "keys"] {
         if let Some(value) = request.get(key) {
             input[key] = value.clone();
@@ -766,11 +819,28 @@ fn background(
 }
 
 fn dispatch(request: Value, leased: &mut bool, scene_worker: bool) -> Value {
+    let restricted = request["_passive_read"] == true;
+    if restricted && !passive_operation(&request) {
+        return json!({"error":"observation_only","message":super::PASSIVE_DENIAL,
+            "dispatch":"not_dispatched","evidence":"unverified"});
+    }
     let _execution = super::execution_guard::Scope::new(&request, remaining(&request), || {
         TERMINATING.load(Ordering::Relaxed)
     });
-    let proofs = super::associated_proof::Scope::new(scene_worker && *leased, remaining(&request));
-    let mut result = dispatch_request(request, leased, scene_worker, native);
+    let proofs = super::associated_proof::Scope::new(
+        scene_worker && *leased,
+        remaining(&request),
+        restricted,
+    );
+    let mut result = dispatch_request(request, leased, scene_worker, |call, scene| {
+        if restricted && call["_passive_read"] != true {
+            // Include any helper reads synthesized inside this worker.
+            let mut tightened = call.clone();
+            tightened["_passive_read"] = json!(true);
+            return native(&tightened, scene);
+        }
+        native(call, scene)
+    });
     proofs.finish(&mut result);
     if let Some(error) = super::execution_guard::failure() {
         result["error"] = error["error"].clone();
@@ -974,7 +1044,11 @@ fn dispatch_request(
             BackgroundAttempt::NotApplicable => None,
         }
     };
-    if !middle_click
+    // Physical delivery can still use an already-focused window. It cannot
+    // activate a window or request a second attempt after the frame comparison.
+    let frame_check = op == "click" && request["_frame_check"] == true;
+    if !frame_check
+        && !middle_click
         && request["_defer_foreground"] == true
         && request["_execution_foreground"] != true
     {
@@ -1057,7 +1131,8 @@ fn dispatch_request(
         // preparation and the eventual focus check both enforce this flag, so
         // losing foreground after preflight cannot turn hover into activation.
         request["_allow_activation"] = json!(
-            !middle_click
+            !frame_check
+                && !middle_click
                 && request["_execution_foreground"] != true
                 && super::input_route::allows_activation(
                     foreground_reason.as_deref().unwrap_or("explicit_focus")
@@ -1146,6 +1221,9 @@ fn dispatch_owned(
     request["pid"] = before["surface_owner"]["pid"].clone();
     request["surface_owner"] = before["surface_owner"].clone();
     request["window_id"] = request["target"]["native_id"].clone();
+    if request.get("_visual_probe").is_some() {
+        request["_confirmed_bounds"] = before["bounds"].clone();
+    }
     if matches!(op.as_str(), "click" | "move" | "drag") {
         let mut focus = request.clone();
         focus["operation"] = json!("focus");
@@ -1281,12 +1359,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn passive_workers_refuse_effects_before_dispatch_and_keep_cleanup_available() {
+        for op in [
+            "catalog",
+            "discover_apps",
+            "resolve_app",
+            "application_exited",
+            "validate",
+            "windows",
+            "bind_window",
+            "observe",
+            "observe_next",
+            "read_text",
+            "group_hints",
+            "visual_sample",
+            "probe_window_state",
+            "capture",
+            "release",
+            "end_input_scope",
+            "end_execution",
+        ] {
+            assert!(passive_operation(&json!({"operation":op})), "{op}");
+        }
+        for op in [
+            "prove_associated_surface",
+            "launch_app",
+            "quit_app",
+            "close_window",
+            "focus",
+            "focus_app",
+            "keypress",
+            "keypress_app",
+            "press",
+            "type_text",
+            "set_value",
+            "show_menu",
+            "invoke_menu",
+            "select_option",
+            "scroll",
+            "click",
+            "drag",
+            "move",
+            "prepare_foreground",
+            "begin_execution_focus",
+            "validate_background",
+            "try_native_point_press",
+            "try_sheet_cancel",
+            "try_native_window_move",
+            "future_operation",
+        ] {
+            assert!(!passive_operation(&json!({"operation":op})), "{op}");
+            for scene in [false, true] {
+                let mut leased = false;
+                let result = dispatch(
+                    json!({"operation":op,"_passive_read":true}),
+                    &mut leased,
+                    scene,
+                );
+                assert_eq!(result["error"], "observation_only");
+                assert_eq!(result["dispatch"], "not_dispatched");
+                assert!(!leased);
+            }
+        }
+        for flag in [
+            "_defer_foreground",
+            "_execution_guard",
+            "_cursor_endpoint",
+            "_visual_probe",
+        ] {
+            assert!(!passive_operation(
+                &json!({"operation":"capture",(flag):true})
+            ));
+        }
+    }
+
+    #[test]
     fn lock_blocks_new_work_without_stranding_cleanup_or_reporting_empty_views() {
         for op in [
             "windows",
             "observe",
             "observe_next",
             "read_text",
+            "group_hints",
+            "visual_sample",
             "capture",
             "launch_app",
             "focus",
@@ -1492,6 +1647,109 @@ mod tests {
             });
             assert!(matches!(result, BackgroundAttempt::Completed(_)));
             assert_eq!(calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn frame_checked_click_stops_before_changing_the_key_window() {
+        use super::super::{CapturePolicy, ClickOptions, PixelBinding, PixelPoint};
+        let target = json!({"app":{"pid":17,"generation":18},"native_id":19});
+        for policy in [CapturePolicy::Fresh, CapturePolicy::FrameCheck] {
+            let pixels = PixelBinding {
+                bounds: json!([0, 0, 100, 100]),
+                width: 100,
+                height: 100,
+                policy,
+            };
+            let mut request = pixels
+                .click_request(
+                    target.clone(),
+                    PixelPoint { x: 40.5, y: 45.5 },
+                    ClickOptions::default(),
+                )
+                .unwrap();
+            request["_defer_foreground"] = json!(true);
+            request["deadline_unix_ms"] = json!(now_ms() + 3000);
+            let seen = RefCell::new(Vec::new());
+            let reply = dispatch_request(request, &mut true, true, |sent, _| {
+                let operation = sent["operation"].as_str().unwrap();
+                seen.borrow_mut().push(operation.to_owned());
+                assert_eq!(
+                    sent["_frame_check"] == true,
+                    policy == CapturePolicy::FrameCheck
+                );
+                match operation {
+                    "validate_background" => json!({"target":target,"bounds":pixels.bounds,
+                        "surface_owner":target["app"],"input_framework":"appkit",
+                        "pointer_key_window_required":true}),
+                    "try_native_point_press" => json!({"native_point":false}),
+                    _ => panic!("unexpected focus change or payload via {operation}"),
+                }
+            });
+            assert_eq!(reply["dispatch"], "not_dispatched");
+            if policy == CapturePolicy::FrameCheck {
+                assert_eq!(*seen.borrow(), ["validate_background"]);
+                assert_eq!(reply["error"], "stale_scene");
+                assert!(reply.get("foreground_plan").is_none());
+            } else {
+                assert_eq!(
+                    *seen.borrow(),
+                    ["validate_background", "try_native_point_press"]
+                );
+                assert_eq!(
+                    reply["foreground_plan"]["reason"],
+                    "native_pointer_key_window"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frame_checked_physical_click_can_only_use_the_current_focus() {
+        let target = json!({"app":{"pid":71,"generation":81},"native_id":91});
+        let proof = json!({"target":target,"bounds":[0,0,100,100],"surface_owner":target["app"],
+            "input_framework":"appkit","native_open_panel":true});
+        for owned in [false, true] {
+            for focused in [false, true] {
+                let request = json!({"operation":"click","target":target,"bounds":proof["bounds"],
+                    "screen_x":42.5,"screen_y":60.0,"button":"left","count":1,
+                    "_frame_check":true,"_defer_foreground":true,"_execution_foreground":owned,
+                    "deadline_unix_ms":now_ms() + 3000});
+                let seen = RefCell::new(Vec::new());
+                let reply = dispatch_request(request, &mut true, true, |sent, _| {
+                    let op = sent["operation"].as_str().unwrap();
+                    seen.borrow_mut().push(op.to_owned());
+                    if matches!(op, "prepare_foreground" | "focus" | "click") {
+                        assert_eq!(sent["_frame_check"], true);
+                        assert_eq!(sent["_execution_foreground"], owned);
+                        assert_eq!(sent["_allow_activation"], false);
+                    }
+                    match op {
+                        "validate_background" | "validate" => proof.clone(),
+                        "try_native_point_press" => json!({"native_point":false}),
+                        "prepare_foreground" if !focused => json!({"error":"stale_scene"}),
+                        "prepare_foreground" => proof.clone(),
+                        "focus" => json!({"dispatch":"dispatched","evidence":"confirmed"}),
+                        "click" => json!({"dispatch":"dispatched","evidence":"unverified"}),
+                        "end_input_scope" => json!({"ended":true}),
+                        _ => panic!("unexpected input via {op}"),
+                    }
+                });
+                assert!(reply.get("foreground_plan").is_none());
+                let mut expected = vec![
+                    "validate_background",
+                    "try_native_point_press",
+                    "prepare_foreground",
+                ];
+                if focused {
+                    assert_eq!(reply["dispatch"], "dispatched");
+                    expected.extend(["validate", "focus", "click", "end_input_scope"]);
+                } else {
+                    assert_eq!(reply["dispatch"], "not_dispatched");
+                    assert_eq!(reply["error"], "stale_scene");
+                }
+                assert_eq!(*seen.borrow(), expected);
+            }
         }
     }
 
@@ -2019,8 +2277,8 @@ pub fn worker_entry() -> bool {
         if TERMINATING.load(Ordering::Relaxed) {
             break;
         }
-        let result =
-            json!({"request_id":request_id,"result":dispatch(request,&mut leased,scene_worker)});
+        let result = json!({"request_id":request_id,
+            "result":dispatch(request,&mut leased,scene_worker)});
         if writeln!(output, "{result}")
             .and_then(|_| output.flush())
             .is_err()

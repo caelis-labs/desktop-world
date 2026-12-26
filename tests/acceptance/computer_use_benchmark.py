@@ -5,15 +5,49 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import time
 import traceback
 
 from app_client import AppClient, artifact_identity, require
+from cursor_audit import POLICY_VERSION as HISTORICAL_POLICY
+from execution_evidence import natural, read_rows, write_metrics
+from input_impact import POLICY_VERSION
 from standard_agent_probe import wait_until
 
 FIXTURE = Path(__file__).resolve().parents[1] / 'fixtures/computer-use-app'
+
+
+def settle_and_close(client, fixture):
+    # Stop the original transport while its receiver still exists. Closing
+    # a foreground fixture first can transfer focus or hide a late dispatch.
+    transport = None
+    clock = {}
+    try:
+        if client is not None:
+            transport = client.close()
+    except Exception as error:
+        transport = {'error': str(error)}
+    clean = (transport is not None and transport.get('returncode') == 0
+             and not transport.get('forced') and transport.get('native_workers_reaped') is True)
+    try:
+        run_id = os.environ.get('DTW_ACCEPTANCE_RUN_ID')
+        if clean and run_id and fixture.child and fixture.child.poll() is None:
+            # Record this boundary prospectively, before asking AppKit to
+            # quit. All MCP and worker cleanup remains in the measured span.
+            closed = time.monotonic_ns() // 1000
+            time.sleep(.1)
+            clock = dict(run_id=run_id, reaped_us=closed, fixture_pid=fixture.child.pid,
+                         teardown_us=time.monotonic_ns() // 1000)
+    finally:
+        try:
+            fixture_cleanup = fixture.close()
+        except Exception as error:
+            fixture_cleanup = {'passed': False, 'error': str(error)}
+    return {'fixture': fixture_cleanup, 'mcp': transport, 'passed': fixture_cleanup['passed'] and clean,
+            'supervisor': clock}
 
 
 def fixture_module():
@@ -54,6 +88,48 @@ class BenchmarkReport:
     def snapshot(self):
         return summarize(self.data)
 
+    def check_journals(self, fixture):
+        """After shutdown, retain late/duplicate effects even on a failed case."""
+        for row in self.data['cases']:
+            if row['id'] not in ('N03', 'B03') or row['status'] in ('blocked', 'not_run'):
+                continue
+            native = row['id'] == 'N03'
+            expected = {'commit-note': 1} if native else {137: 1}
+            try:
+                if native:
+                    events = read_rows(fixture.output / 'native-events.jsonl')
+                    state = fixture.state()
+                    birth = state['process_birth']
+                    require(events and events[0]['kind'] == 'launch' and events[-1]['kind'] == 'quit'
+                            and state['case'] == fixture.case and state['pid'] == fixture.child.pid
+                            and natural(birth) and birth > 0
+                            and all(natural(e['sequence']) and e['sequence'] == i and e['pid'] == state['pid']
+                                    and e['process_birth'] == birth
+                                    for i, e in enumerate(events, 1)), 'Incomplete owned AppKit journal')
+                    commits = [e for e in events if e['kind'] == 'commit-note']
+                    require(state['native']['saves'] == len(commits)
+                            and all(e['saves'] == i for i, e in enumerate(commits, 1)),
+                            'AppKit journal and saved state disagree')
+                    writes = [e['kind'] for e in commits]
+                else:
+                    events = read_rows(fixture.output / 'web/events.jsonl')
+                    state = fixture.web_state()
+                    require(state['case'] == fixture.case and natural(state['events']) and state['events'] == len(events)
+                            and all(natural(e['seq']) and e['seq'] == i for i, e in enumerate(events, 1)),
+                            'Incomplete owned web journal')
+                    writes = [e['data']['id'] for e in events
+                              if e['type'] == '/api/catalogue-review' and e['error'] is None]
+                    require(state['catalogue_reviews'] == dict.fromkeys(map(str, writes), True),
+                            'Web journal and reviewed rows disagree')
+                row['business_metrics'] = write_metrics(writes, expected)
+            except (AssertionError, AttributeError, OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
+                row['business_metrics'] = write_metrics(None, expected)
+                row['business_metrics']['evidence_gap'] = str(error)
+            predicate = row['business_metrics']['business_write_predicate']
+            if predicate is not True and row['status'] == 'passed':
+                row.update(original_status='passed', status='inconclusive' if predicate is None else 'failed')
+                self.data['clean_run'] = False
+
 
 def summarize(original):
     data = copy.deepcopy(original)
@@ -72,11 +148,18 @@ def summarize(original):
     data['core_automation_passed'] = clean and all(row['status'] in {'passed', 'pending_review'}
         or row.get('original_status') == 'pending_review' for row in core)
     data['core_passed'] = clean and data.get('clean_run') is True and all(row['status'] == 'passed' for row in core)
-    data['target_baseline_passed'] = clean and data.get('clean_run') is True and all(row['status'] == 'passed' for row in data['cases'])
     pointer = {row['id']: row['status'] for row in data['cases'] if row['profile'] == 'pointer'}
+    policy = data.get('cursor_policy', {})
+    version = data.get('policy_version', policy.get('version'))
+    valid_policy = (policy.get('version') == version and policy.get('passed') is True
+        and pointer.get('P02') == 'passed' and (version == HISTORICAL_POLICY
+        or (version == POLICY_VERSION and policy.get('status') == 'passed'
+            and policy.get('evidence_gaps') == [] and policy.get('violations') == []
+            and bool(policy.get('calls')) and policy.get('exec_intervals') == len(policy['calls']))))
+    data['target_baseline_passed'] = (clean and valid_policy and data.get('clean_run') is True
+        and all(row['status'] == 'passed' for row in data['cases']))
     data['acceptance_passed'] = (data['core_passed'] and pointer.get('P01') == 'passed'
-        and pointer.get('P02') == 'passed' and pointer.get('P03') == 'passed'
-        and data.get('cursor_policy', {}).get('passed') is True)
+        and valid_policy and pointer.get('P03') == 'passed')
     if data.get('selected_scenarios'):
         selected = [row for row in data['cases'] if row['id'] in data['selected_scenarios']]
         data['targeted_automation_passed'] = (clean and bool(selected)
@@ -84,8 +167,7 @@ def summarize(original):
         data['targeted_passed'] = (data['targeted_automation_passed']
             and (data.get('clean_run') is True or data.get('expected_errors_verified') is True)
             and all(row['status'] == 'passed' for row in selected))
-        data['targeted_acceptance_passed'] = (data['targeted_passed']
-            and data.get('cursor_policy', {}).get('passed') is True)
+        data['targeted_acceptance_passed'] = data['targeted_passed'] and valid_policy
     return data
 
 
@@ -465,24 +547,11 @@ def run_benchmark(args):
         report.data['setup_error'] = {'error': str(error), 'traceback': traceback.format_exc()}
         raise
     finally:
-        try:
-            fixture_cleanup = fixture.close()
-        except Exception as error:
-            fixture_cleanup = {'passed': False, 'error': str(error)}
-        finally:
-            transport = None
-            try:
-                if client is not None:
-                    transport = client.close()
-            except Exception as error:
-                transport = {'error': str(error)}
-        transport_passed = (transport is not None and transport.get('returncode') == 0
-            and not transport.get('forced') and transport.get('native_workers_reaped') is True)
-        report.data['cleanup'] = {'fixture': fixture_cleanup, 'mcp': transport,
-            'passed': fixture_cleanup['passed'] and transport_passed}
+        report.data['cleanup'] = settle_and_close(client, fixture)
         report.data['tool_errors'] = [entry for entry in client.metrics if entry['is_error']] if client else []
         report.data['clean_run'] = (report.data['cleanup']['passed'] and not report.data['tool_errors']
             and report.data['setup_error'] is None)
+        report.check_journals(fixture)
         publish()
     result = report.snapshot()
     print(json.dumps({key: result[key] for key in ('baseline', 'counts', 'core_passed', 'target_baseline_passed')}))

@@ -568,3 +568,25 @@ fn wait_after_confirmed_quit_never_cold_starts_the_application() {
     let life = life.lock().unwrap();
     assert_eq!((life.launches, life.quits), (1, 1));
 }
+
+#[test]
+fn strict_actions_cannot_launch_a_stopped_app_but_an_ordinary_look_can() {
+    let life = Arc::new(Mutex::new(Life::default()));
+    let server = Server::new(Installed {
+        provider: Provider {
+            life: life.clone(),
+            mock: MockBackend::new(),
+        },
+    });
+    for source in [
+        "await app.getByRole('button',{inWindow:{title:'Old'}}).click()",
+        "await app.getByRole('button',{within:{role:'group',name:'Old'}}).click()",
+    ] {
+        let strict = run(&server, source);
+        assert!(strict.is_error, "{}", strict.data);
+        assert_eq!(life.lock().unwrap().launches, 0);
+    }
+    let cold = run(&server, "await app.look()");
+    assert!(!cold.is_error, "{}", cold.data);
+    assert_eq!(life.lock().unwrap().launches, 1);
+}

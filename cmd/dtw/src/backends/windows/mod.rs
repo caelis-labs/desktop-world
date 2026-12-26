@@ -19,6 +19,22 @@ mod worker;
 pub use cursor::CursorSession;
 pub use native_client::AppInfo;
 pub use worker::{parent_alive_check, request_stop, worker_entry};
+// QPC has the same origin in both the worker and the MCP process.
+pub(crate) fn performance_us() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryPerformanceCounter(t: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(f: *mut i64) -> i32;
+    }
+    let (mut t, mut f) = (0, 0);
+    // SAFETY: both out parameters are writable LARGE_INTEGERs.
+    if unsafe { QueryPerformanceCounter(&mut t) == 0 || QueryPerformanceFrequency(&mut f) == 0 }
+        || f <= 0
+    {
+        return 0;
+    }
+    (t as u128 * 1_000_000 / f as u128) as u64
+}
 pub struct Platform;
 pub type NativeBackend = native_client::NativeBackend<Platform>;
 impl PlatformContract for Platform {
@@ -30,6 +46,7 @@ impl PlatformContract for Platform {
         "app IDs are canonical executable paths or proven win:<AUMID> identities; window refs route across matching process instances",
         "capture crops the composed desktop to the foreground window, including visible popups within its bounds; pixels behind other applications and outside the displays are hidden",
         "semantic scopes: window, retained subtree, capture-pixel region and native menu within the selected window; popup menu keyboard ownership requires its native menu-owner proof",
+        "a button click within a group requires unique UIA matches, retained child and group HWNDs with matching captions, and Invoke support",
         "readText pages native UIA TextPattern, ValuePattern or static text; passwords and unsupported controls are not synthesized",
         "window waits prove same-process owned native modals with Win32 owner/disabled state and UIA IsModal; same-window web modals and cross-process dialogs are unsupported",
         "scroll anchors bind retained capture pixels or a live UIA element clipped through its ancestor rectangles; missing native geometry fails explicitly",
@@ -65,6 +82,7 @@ impl PlatformContract for Platform {
         ObserveScopeKind::Subtree,
         ObserveScopeKind::Region,
         ObserveScopeKind::Menu,
+        ObserveScopeKind::Descendants,
     ];
     fn worker_args() -> Result<Vec<String>, Error> {
         Ok(vec![

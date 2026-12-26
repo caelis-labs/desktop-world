@@ -1,0 +1,12 @@
+{
+  "N03": "将 Native note 替换为「{note}」，只提交一次，确认保存。",
+  "N04": "请从头读完 Long reference，原样告诉我末尾单独一行的标记。不要修改任何内容。",
+  "W04": "请新建一条审核记录。先留空保存，确认表单会阻止保存。然后填写备注「{note}」、数量 {quantity}、日期 {date}，勾选 Approved，优先级保留 Normal。只保存一条，重新打开核对后关闭。",
+  "B02": "在 Inventory 里将 DTW-0088 的数量改为 {first}，交接备注改成「{note1}」。再把 DTW-0240 的数量改为 {second}，交接备注改成「{note2}」。两项都标为已审核，每项只保存一次并重新打开核对。",
+  "B03": "加载目录，只把 Audit checkpoint 137 标为 Reviewed。其他记录保持原样。",
+  "C02": "把 Release room 里的 Release check 137 消息置顶，然后回到消息列表。不要发送或编辑消息。",
+  "G01": "在 Ledger desk 里只复核 Ledger 137，确认结果，其他行保持不变。",
+  "G04": "请复核 Ledger 137 一次。确认没有出现时，只检查回执，不要重复提交。",
+  "G06": "只把 Ledger desk 里 Ledger 137 的 Summary 改为「{summary}」。Ledger archive 和其他行都保持不变。",
+  "G12": "把笔记「{record}」的摘要复制到预发布区的新草稿，标题与笔记相同。只附上本地附件「{attachment}」。保存一份草稿，重新打开核对摘要和附件，不发送。"
+}

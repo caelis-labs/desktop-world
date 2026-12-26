@@ -1,4 +1,4 @@
-use super::{action, Mode};
+use super::{action, DirectoryLock, Mode};
 use serde_json::Value;
 use std::path::Path;
 
@@ -14,16 +14,6 @@ pub(super) fn register(
     {
         let _ = (package, install, previous, mode);
         action("Follow docs/install-opencode.md to configure the intended OpenCode scope and reload it.")
-    }
-}
-
-pub(in crate::package) struct DirectoryLock(std::fs::File);
-
-impl Drop for DirectoryLock {
-    fn drop(&mut self) {
-        // A concurrent fork may retain the same open file description until
-        // exec. Release our lock now, even if that child hasn't closed it yet.
-        let _ = self.0.unlock();
     }
 }
 
@@ -411,8 +401,7 @@ mod supported {
         if !owned(&lock.metadata().ok()?, uid) {
             return None;
         }
-        lock.try_lock().ok()?;
-        Some(DirectoryLock(lock))
+        DirectoryLock::acquire(lock)
     }
 
     #[derive(Debug, PartialEq, Eq)]

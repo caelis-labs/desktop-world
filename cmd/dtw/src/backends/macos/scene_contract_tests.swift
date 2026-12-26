@@ -1,10 +1,66 @@
 // Append after Input.swift, Native.swift, Scene.swift. No desktop/AX/SCK reads.
+private let priorReadLimit = dtwPassiveReads
+dtwWithReadLimit(["_passive_read": true]) {
+    precondition(dtwPassiveReads)
+    dtwWithReadLimit(["_passive_read": false]) {
+        precondition(dtwPassiveReads)
+        var samples = 0
+        let associated = try? AssociationProofScope.full.provePixels {
+            samples += 1
+            return true
+        }
+        if associated != false || samples != 0 {
+            print("Passive association attempted a window sample")
+            exit(1)
+        }
+        precondition(!permissionGranted("accessibility", request: true,
+           preflight: { false }, prompt: { preconditionFailure("fenced read opened a prompt") }))
+    }
+}
+precondition(dtwPassiveReads == priorReadLimit)
 private let cursorLevel = Int(CGWindowLevelForKey(.cursorWindow))
 private let cursorExecutable = windowServerExecutable
 precondition(isSystemCursor(layer: cursorLevel, executable: { cursorExecutable }))
 precondition(!isSystemCursor(layer: cursorLevel, executable: { "/Applications/Fake.app/Contents/MacOS/WindowServer" }))
 precondition(!isSystemCursor(layer: cursorLevel, executable: { nil }))
 precondition(!isSystemCursor(layer: cursorLevel - 1, executable: { cursorExecutable }))
+private let frameArea = CGRect(x: -50, y: 20, width: 400, height: 210)
+private func frameWindow(_ id: UInt32, _ bounds: CGRect, _ alpha: Double = 1) -> [String: Any] {
+    [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: Int32(401),
+     kCGWindowLayer as String: 0, kCGWindowAlpha as String: alpha,
+     kCGWindowBounds as String: bounds.dictionaryRepresentation]
+}
+private func dtwUnobscuredSurface(_ rows: [[String: Any]], id: CGWindowID, pid: pid_t, bounds: CGRect) -> Bool {
+    visualStack(rows, id: id, pid: pid, bounds: bounds)?.isEmpty == true
+}
+private let frameTarget = frameWindow(7, frameArea)
+private let frameObstruction = frameWindow(8, CGRect(x: 200, y: 110, width: 1, height: 1), 0.001)
+precondition(dtwUnobscuredSurface([frameTarget, frameObstruction], id: 7, pid: 401, bounds: frameArea))
+precondition(!dtwUnobscuredSurface([frameObstruction, frameTarget], id: 7, pid: 401, bounds: frameArea))
+precondition(!dtwUnobscuredSurface([[:], frameTarget], id: 7, pid: 401, bounds: frameArea))
+precondition(!dtwUnobscuredSurface([frameTarget], id: 7, pid: 400, bounds: frameArea))
+precondition(!dtwUnobscuredSurface([frameTarget], id: 7, pid: 401, bounds: frameArea.offsetBy(dx: 1, dy: 0)))
+precondition(!dtwUnobscuredSurface([frameWindow(7, frameArea, 0.99)], id: 7, pid: 401, bounds: frameArea))
+precondition(!dtwUnobscuredSurface([frameWindow(9, frameArea, 0), frameTarget], id: 7, pid: 401, bounds: frameArea))
+// Padding is not an alpha channel. A single nonzero alpha even at the
+// last logical pixel must invalidate the entire overlap.
+private func syntheticSurface(_ order: CGBitmapInfo, _ format: CGImageAlphaInfo, byte: Int? = nil) -> CGImage {
+    var bytes = [UInt8](repeating: 0, count: 24)
+    bytes[11] = 255
+    if let byte { bytes[byte] = 1 }
+    return CGImage(width: 2, height: 2, bitsPerComponent: 8, bitsPerPixel: 32,
+                   bytesPerRow: 12, space: CGColorSpaceCreateDeviceRGB(),
+                   bitmapInfo: order.union(CGBitmapInfo(rawValue: format.rawValue)),
+                   provider: CGDataProvider(data: Data(bytes) as CFData)!, decode: nil,
+                   shouldInterpolate: false, intent: .defaultIntent)!
+}
+precondition(fullyTransparent(syntheticSurface(.byteOrder32Little, .premultipliedFirst)))
+precondition(fullyTransparent(syntheticSurface(.byteOrder32Big, .premultipliedLast)))
+precondition(!fullyTransparent(syntheticSurface(.byteOrder32Little, .premultipliedFirst, byte: 19)))
+precondition(!fullyTransparent(syntheticSurface(.byteOrder32Big, .premultipliedLast, byte: 19)))
+precondition(!fullyTransparent(syntheticSurface(.byteOrder32Big, .premultipliedFirst, byte: 16)))
+precondition(!fullyTransparent(syntheticSurface(.byteOrder32Big, .noneSkipLast)))
+print("Unobscured single-surface alignment controls passed with synthetic window rows and alpha planes")
 private let cover = Window(pid:1,id:1,layer:9,rank:0,rect:CGRect(x:0,y:0,width:100,height:100))
 precondition(transparentCovers([cover], permitted:{true}, sample:{_ in 0}))
 precondition(!transparentCovers([cover], permitted:{true}, sample:{_ in 1}))
@@ -246,7 +302,7 @@ private let accessGate = PermissionRequests()
 private var accessGranted = false
 private var accessPrompts = 0
 private func checkTestAccess(_ request: Bool) -> Bool {
-    permissionGranted("accessibility", request: request, gate: accessGate,
+    permissionGranted("accessibility", request: request, gate: accessGate, passive: false,
         preflight: { accessGranted }, prompt: { accessPrompts += 1 })
 }
 precondition(!checkTestAccess(false) && accessPrompts == 0)
@@ -256,10 +312,30 @@ accessGranted = true
 precondition(checkTestAccess(true) && accessPrompts == 1)
 accessGranted = false
 precondition(!checkTestAccess(true) && accessPrompts == 1)
-precondition(!permissionGranted("screen_recording", request: true, gate: accessGate,
+precondition(!permissionGranted("screen_recording", request: true, gate: accessGate, passive: false,
     preflight: { false }, prompt: { accessPrompts += 1 }))
 precondition(accessPrompts == 2)
 print("Permission preflight, first request, denied and changed grant controls passed; no OS prompts")
+
+for capability in ["accessibility", "screen_recording"] {
+    let gate = PermissionRequests()
+    var prompts = 0
+    for granted in [false, true, false] {
+        let actual = permissionGranted(capability, request: true, gate: gate, passive: true,
+            preflight: { granted }, prompt: { prompts += 1 })
+        precondition(actual == granted && prompts == 0)
+    }
+    let denied = dtwPermissionError(capability, passive: true, host: nil)
+    precondition(denied["error"] as? String == "permission_required")
+    precondition((denied["details"] as? [String: Any])?["prompt_requested"] as? Bool == false)
+    precondition((denied["message"] as? String)?.contains("does not request access") == true)
+    precondition(!permissionGranted(capability, request: true, gate: gate, passive: false,
+        preflight: { false }, prompt: { prompts += 1 }))
+    precondition(prompts == 1)
+    let ordinary = dtwPermissionError(capability, passive: false, host: nil)
+    precondition((ordinary["details"] as? [String: Any])?["prompt_requested"] as? Bool == true)
+}
+print("Passive permission checks never request or consume a prompt; no OS access")
 
 // No window rectangle can establish cross-Space physical hit ownership.
 let displayA=CGRect(x:0,y:0,width:1920,height:1080)
@@ -276,10 +352,11 @@ print("Physical display ownership controls passed; spanning and offscreen points
 private let physicalTarget = CGPoint(x: -500.5, y: 100.25)
 private func checkPhysicalPreparation(location: CGPoint?, warpResult: CGError = .success,
                                       associationResult: CGError = .success,
+                                      frameCheck: Bool = false,
                                       expected: Bool, calls: [String]) {
     var actual: [String] = []
     var changed = false
-    let result = dtwPreparePhysicalPointer(physicalTarget, changed: &changed, location: {
+    let result = dtwPreparePhysicalPointer(physicalTarget, changed: &changed, frameCheck: frameCheck, location: {
         actual.append("read"); return location
     }, warp: { point in
         actual.append("warp"); precondition(point == physicalTarget); return warpResult
@@ -292,6 +369,11 @@ private func checkPhysicalPreparation(location: CGPoint?, warpResult: CGError = 
                  (changed ? "unknown" : "not_dispatched"))
 }
 checkPhysicalPreparation(location: physicalTarget, expected: true, calls: ["read"])
+checkPhysicalPreparation(location: CGPoint(x: physicalTarget.x + 2, y: physicalTarget.y - 2),
+                         frameCheck: true, expected: true, calls: ["read"])
+checkPhysicalPreparation(location: CGPoint(x: physicalTarget.x, y: physicalTarget.y + 2.01),
+                         frameCheck: true, expected: false, calls: ["read"])
+checkPhysicalPreparation(location: nil, frameCheck: true, expected: false, calls: ["read"])
 checkPhysicalPreparation(location: CGPoint(x: physicalTarget.x, y: physicalTarget.y + 0.25),
                          expected: true, calls: ["read", "warp", "associate"])
 checkPhysicalPreparation(location: nil, expected: true, calls: ["read", "warp", "associate"])
@@ -299,9 +381,21 @@ checkPhysicalPreparation(location: .zero, warpResult: .failure,
                          expected: false, calls: ["read", "warp"])
 checkPhysicalPreparation(location: .zero, associationResult: .failure,
                          expected: false, calls: ["read", "warp", "associate"])
+// Identical geometry across the warp is insufficient. A hover can turn a
+// previously transparent cover opaque before a single click.
+private var firstClickValidated = false
+private let blockedAfterWarp = dtwClickSequence(count: 1, validateNext: {
+    firstClickValidated = true
+    return ["error": "stale_observation"]
+}, pair: { _ in preconditionFailure("click admitted beneath opaque cover") },
+   between: { preconditionFailure("no delay before the first check") })
+precondition(firstClickValidated && blockedAfterWarp?["error"] as? String == "stale_observation")
+precondition(dtwScenePointerDispatch(posted: false, changed: true) == "unknown")
 // A partial sequence still reports uncertainty when no prep warp was needed.
 private var emittedClick = false
-private let partialClick = dtwClickSequence(count: 2, validateNext: { ["error": "target_changed"] },
+private let partialClick = dtwClickSequence(count: 2, validateNext: {
+    emittedClick ? ["error": "target_changed"] : nil
+},
     pair: { index in precondition(index == 1); emittedClick = true; return true }, between: {})
 precondition(partialClick?["error"] as? String == "target_changed")
 precondition(dtwScenePointerDispatch(posted: false, changed: emittedClick) == "unknown")

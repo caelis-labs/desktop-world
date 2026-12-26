@@ -527,10 +527,34 @@ fn comparison_id_reuse_cannot_renew_a_consumed_native_object() {
 }
 
 #[test]
+fn script_prototypes_cannot_suppress_automatic_action_readback() {
+    let (server, catalog) = agent();
+    let reply = exec(
+        &server,
+        "own_flag",
+        "Object.prototype.argument_rejected=true; await app.look(); await app.typeText('hello');",
+    );
+    assert!(!reply.is_error, "{}", reply.data);
+    assert!(reply.data["value"]["view"].is_object());
+    assert_eq!(reply.data["value"]["observation"]["status"], "observed");
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn invalid_local_read_arguments_do_not_cancel_pending_action_readback() {
-    for read in ["look", "capture"] {
+    for read in [
+        "look({full:NaN})",
+        "capture({full:NaN})",
+        "look({full:1})",
+        "capture({full:1})",
+        "look({limit:0})",
+    ] {
         let (server, catalog) = agent();
-        let reply = exec(&server, "bad_local_read", &format!("await app.look(); await app.typeText('hello'); try {{ await app.{read}({{full:NaN}}); }} catch {{}}"));
+        let reply = exec(
+            &server,
+            "bad_local_read",
+            &format!("await app.look(); await app.typeText('hello'); try {{ await app.{read}; }} catch {{}}"),
+        );
         assert!(!reply.is_error, "{}", reply.data);
         let ops: Vec<_> = reply.data["script"]["steps"]
             .as_array()

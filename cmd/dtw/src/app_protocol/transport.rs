@@ -33,7 +33,8 @@ impl NativeFactory {
         retire_unavailable_catalog(&self.catalog)?;
         let mut slot = self.catalog.lock().unwrap();
         if slot.is_none() {
-            *slot = Some(Arc::new(NativeBackend::spawn()?));
+            let reader = NativeBackend::spawn()?;
+            *slot = Some(Arc::new(reader));
         }
         Ok(slot.as_ref().unwrap().clone())
     }
@@ -103,12 +104,17 @@ impl Factory for NativeFactory {
         self.reader()?
             .resolve_target(app_id, Duration::from_secs(8))
     }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn resolve_scope(
+        &self,
+        app_id: &str,
+        left: Duration,
+    ) -> Result<crate::computer::ApplicationTarget, Error> {
+        self.reader()?
+            .resolve_target(app_id, left.min(Duration::from_secs(8)))
+    }
     fn connect(&self) -> Result<NativeBackend, Error> {
-        #[cfg(target_os = "macos")]
-        {
-            NativeBackend::spawn_with_cursor(self.cursor.clone())
-        }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             NativeBackend::spawn_with_cursor(self.cursor.clone())
         }
@@ -347,9 +353,18 @@ mod tests {
 
     #[test]
     fn removed_input_modes_are_rejected_before_starting_the_service() {
-        for mode in ["auto", "background-only"] {
-            let args = ["mcp", "--input-policy", mode].map(str::to_owned);
-            assert_eq!(run(&args).unwrap_err().code, "invalid_arguments");
+        for args in [
+            &["mcp", "--input-policy", "auto"][..],
+            &["mcp", "--input-policy", "background-only"],
+            &["mcp", "--observe-only"],
+            &["mcp", "--no-foreground"],
+            &["mcp", "--observe-only", "--no-foreground"],
+            &["mcp", "--unknown"],
+        ] {
+            let args = args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+            let error = run(&args).unwrap_err();
+            assert_eq!(error.code, "invalid_arguments");
+            assert!(!error.message.contains("--"));
         }
     }
 }

@@ -4,6 +4,8 @@
 (() => {
   "use strict";
   const host = globalThis.__host;
+  const discardFrame = globalThis.__discardFrame;
+  delete globalThis.__discardFrame;
   const finish = globalThis.__done;
   const emit = globalThis.__log;
   const parse = JSON.parse;
@@ -97,7 +99,15 @@
     const invalid = (reason, path) => fail(`${label} ${reason} at ${path}`, "invalid_json");
     const enter = (value, depth, objectField, path, parent, key) => {
       if (++nodes > 32768 || depth > 64) invalid("exceeds JSON traversal limit", path);
-      if (omitUndefinedProperties && objectField && value === undefined) return;
+      if (omitUndefinedProperties && objectField && value === undefined) {
+        if ((label === "getByRole options" && (depth !== 1 || (key !== "name" && key !== "exact"))) ||
+            (label === "waitFor options" && (depth !== 1 || (key !== "timeout" && key !== "state" && key !== "value"))))
+          fail("A supplied constraint must have a value", "invalid_arguments");
+        if (label === "host arguments" && (key === "within" || key === "inWindow" ||
+            key === "locator" || key === "verify" || key === "frame" || key === "guard" || key === "boxes"))
+          fail("A supplied constraint must have a value", "invalid_arguments");
+        return;
+      }
       if (value === null || typeof value === "string" || typeof value === "boolean" || typeof value === "number") {
         if (typeof value === "number" && !finite(value)) invalid("contains a non-finite number", path);
         define(parent, key, {value, enumerable:true, writable:true, configurable:true});
@@ -137,19 +147,27 @@
     if (bytes(text) > limit) fail(`${label} exceeds ${limit} bytes`, "output_limit");
     return text;
   };
-  const call = (op, args) => {
+  const call = (op, args, locator = false) => {
     if (!accepting) {
       phaseViolation = true;
       fail("app calls are unavailable during script settlement", "invalid_phase");
     }
     const line = lineOf(new ErrorClass().stack);
     const encoded = encode(args, "host arguments", 65536, true);
-    // A locally rejected argument never starts a read and cannot settle a
-    // preceding action's readback. Clear dirty only at the host handoff.
-    if (agent && op !== "scene.waitFor" && !(op === "scene.wait" && typeof args.ms === "number")) dirty = sceneActions[op] === true;
+    if (!locator && (op === "scene.click" || op === "scene.setValue")) {
+      const checked = parse(encoded);
+      if (checked && typeof checked === "object" && descriptor(checked, "locator"))
+        fail("Use app.getByRole for locator options", "invalid_arguments");
+    }
     const action = agent && sceneActions[op] === true;
-    if (action) lastActionReceipt = null;
     const reply = parse(host(op, encoded, line));
+    // Only a call handed to the coordinator can request or settle readback.
+    // Preserve a preceding action across rejected arguments. Check the own
+    // property so a script cannot forge this marker on Object.prototype.
+    if (agent && !descriptor(reply, "argument_rejected")) {
+      if (op !== "scene.waitFor" && !(op === "scene.wait" && typeof args.ms === "number")) dirty = action;
+      if (action) lastActionReceipt = null;
+    }
     if (!reply.ok) {
       throw dtwError(`${op} failed: ${reply.error}`, reply.code, op, reply.call, line,
         descriptor(reply, "details")?.value ?? null);
@@ -199,7 +217,9 @@
   if (agent) {
     const surface = create(null);
     const locatorOptions = (value, label, allowed) => {
-      const options = parse(encode(value, label, 65536, true));
+      // A supplied constraint must never disappear through JSON's undefined omission.
+      const legacy = label === "getByRole options" || label === "waitFor options";
+      const options = parse(encode(value, label, 65536, legacy));
       if (!options || typeof options !== "object" || isArray(options)) {
         fail(`${label} must be an object`, "invalid_arguments");
       }
@@ -210,33 +230,76 @@
       setPrototype(options, null);
       return options;
     };
+    const bounded = (value, limit) => {
+      if (typeof value !== "string" || !value.length) return false;
+      let n = 0;
+      for (let i = 0; i < value.length; i++) {
+        const c = apply(charAt, value, [i]);
+        if (!c || ++n > limit) return false;
+        if (c >= 0xd800 && c <= 0xdbff) {
+          const low = apply(charAt, value, [++i]);
+          if (!(low >= 0xdc00 && low <= 0xdfff)) return false;
+        } else if (c >= 0xdc00 && c <= 0xdfff) return false;
+      }
+      return true;
+    };
+    // Local argument errors are caught before the Rust call counter ever
+    // advances. Revoke frame matching even when the script handles the error.
+    // The synchronous body runs before the returned promise settles.
+    const sceneMethod = body => freeze(async (...args) => {
+      try { return body(args); }
+      catch (error) { discardFrame(); throw error; }
+    });
     const getByRole = (...args) => {
       const role = args.length ? args[0] : undefined;
-      if (args.length > 2 || typeof role !== "string" || !role.length) {
-        fail("getByRole requires a role and optional name and exact options", "invalid_arguments");
+      if (args.length > 2 || !bounded(role, 64)) {
+        fail("Use getByRole(role, {name, exact, within, inWindow}) or getByRole(role)", "invalid_arguments");
       }
       const selector = args.length === 2 && args[1] !== undefined
-        ? locatorOptions(args[1], "getByRole options", {name:true, exact:true})
+        ? locatorOptions(args[1], "getByRole options", {name:true, exact:true, within:true, inWindow:true})
         : create(null);
       if ((selector.name !== undefined && (typeof selector.name !== "string" || !selector.name.length))
           || (selector.exact !== undefined && typeof selector.exact !== "boolean")) {
         fail("getByRole name must be a nonempty string and exact must be Boolean", "invalid_arguments");
       }
+      if (selector.within !== undefined) {
+        const parent = locatorOptions(selector.within, "within", {role:true, name:true});
+        if (!bounded(parent.role,64) || !bounded(parent.name,256))
+          fail("within requires an exact role and name", "invalid_arguments");
+        selector.within = freeze(parent);
+      }
+      if (selector.inWindow !== undefined) {
+        const window = locatorOptions(selector.inWindow, "inWindow", {title:true});
+        if (!bounded(window.title,256)) fail("inWindow requires an exact title", "invalid_arguments");
+        selector.inWindow = freeze(window);
+      }
       selector.role = role;
+      freeze(selector);
+      const scoped = selector.within !== undefined || selector.inWindow !== undefined;
       const locator = create(null);
-      locator.click = freeze(async (...args) => {
-        if (args.length) fail("Locator click takes no arguments", "invalid_arguments");
-        return call("scene.click", {selector});
+      locator.click = sceneMethod(args => {
+        if (args.length > 1) fail("Locator click takes one optional options object", "invalid_arguments");
+        if (!scoped && !args.length) return call("scene.click", {selector});
+        const options = args.length ? locatorOptions(args[0], "click options", {timeout:true,verify:true}) : create(null);
+        if (!scoped && !ownKeys(options).length) return call("scene.click", {selector});
+        options.locator = selector;
+        return call("scene.click", options, true);
       });
-      locator.setValue = freeze(async (...args) => {
-        if (args.length !== 1) fail("Locator setValue takes one value", "invalid_arguments");
-        return call("scene.setValue", {selector, value:args[0]});
+      locator.setValue = sceneMethod(args => {
+        if (args.length < 1 || args.length > 2) fail("Locator setValue takes a value and optional options", "invalid_arguments");
+        if (!scoped && args.length === 1) return call("scene.setValue", {selector,value:args[0]});
+        const options = args.length === 2 ? locatorOptions(args[1], "setValue options", {timeout:true}) : create(null);
+        if (!scoped && !ownKeys(options).length) return call("scene.setValue", {selector,value:args[0]});
+        options.locator = selector;
+        options.value = args[0];
+        return call("scene.setValue", options, true);
       });
-      locator.waitFor = freeze(async (...args) => {
+      locator.waitFor = sceneMethod(args => {
         if (args.length !== 1) fail("Locator waitFor takes one options object", "invalid_arguments");
         const options = locatorOptions(args[0], "waitFor options", {state:true, value:true, timeout:true});
-        options.selector = selector;
-        return call("scene.waitFor", options);
+        if (scoped) options.locator = selector;
+        else options.selector = selector;
+        return call("scene.waitFor", options, true);
       });
       return freeze(locator);
     };
@@ -246,7 +309,7 @@
         define(surface, metadata.publicName, {value:freeze(getByRole), enumerable:true});
         continue;
       }
-      const method = async (...args) => {
+      const method = sceneMethod(args => {
         if (args.length > 1) fail(`app.${op} takes one argument`, "invalid_arguments");
         let options = args.length ? args[0] : {};
         if (op === "wait" && typeof options === "number") options = {ms:options};
@@ -255,9 +318,8 @@
         if (op === "keypress" && typeof options === "string") options = {keys:apply(split, options, ["+"])};
         if (op === "keypress" && isArray(options)) options = {keys:options};
         if (op === "click" && typeof options === "string") options = apply(regexpExec, targetId, [options]) !== null ? {target:options} : {selector:{text:options}};
-        const result = call(`scene.${op}`, options);
-        return result;
-      };
+        return call(`scene.${op}`, options);
+      });
       define(surface, op, {value:freeze(method), enumerable:true});
     }
     define(globalThis, "app", {value:freeze(surface), writable:false, configurable:false});

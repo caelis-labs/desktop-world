@@ -55,9 +55,16 @@ impl CaptureGeometryStage {
     }
 }
 
-fn fresh_capture_reply(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CapturePolicy {
+    Fresh,
+    FrameCheck,
+}
+
+fn capture_reply(
     target: &WindowTarget,
     call: &CallContext<'_>,
+    policy: CapturePolicy,
     mut capture: impl FnMut(Value, &CallContext<'_>) -> Result<Value, (Error, bool)>,
 ) -> Result<Value, Error> {
     let request = json!({"operation":"capture","target":target_json(target)});
@@ -66,7 +73,10 @@ fn fresh_capture_reply(
             return Err(Error::TimedOut);
         }
         let reply = capture(request.clone(), call).map_err(|(error, _)| error)?;
-        if attempt == 0 && CaptureGeometryStage::from_reply(&reply).is_some() {
+        if policy == CapturePolicy::Fresh
+            && attempt == 0
+            && CaptureGeometryStage::from_reply(&reply).is_some()
+        {
             // Discard this entire frame. The next invocation binds and validates
             // the same target from scratch under the original live budget.
             continue;
@@ -96,6 +106,49 @@ pub struct NativeBackend {
     cursor_operation: AtomicU64,
 }
 
+// Verification and reads after an unresolved action must stay passive.
+// Copy the guard into every private RPC, including helper processes.
+thread_local! { static PASSIVE_CALL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
+#[must_use]
+pub(crate) struct PassiveCall(bool, std::marker::PhantomData<*const ()>);
+impl PassiveCall {
+    pub(crate) fn enter() -> Self {
+        Self(PASSIVE_CALL.replace(true), std::marker::PhantomData)
+    }
+}
+impl Drop for PassiveCall {
+    fn drop(&mut self) {
+        PASSIVE_CALL.set(self.0);
+    }
+}
+
+#[test]
+fn passive_read_limit_is_nested_and_does_not_escape_the_call() {
+    assert!(!PASSIVE_CALL.get());
+    {
+        let _outer = PassiveCall::enter();
+        {
+            let _inner = PassiveCall::enter();
+            assert!(PASSIVE_CALL.get());
+        }
+        assert!(PASSIVE_CALL.get());
+        assert!(!std::thread::spawn(|| PASSIVE_CALL.get()).join().unwrap());
+    }
+    assert!(!PASSIVE_CALL.get());
+}
+const PASSIVE_DENIAL: &str = "This operation permits only non-activating reads";
+
+fn spawn_native_worker(role: &str) -> Result<Worker, Error> {
+    super::spawn_current_worker(&[role]).map_err(transport_error)
+}
+
+fn passive_denial() -> Error {
+    Error::NativeFailure {
+        code: "observation_only".into(),
+        message: PASSIVE_DENIAL.into(),
+    }
+}
+
 #[derive(Default)]
 struct ScriptInput {
     leases: std::collections::HashMap<(u32, u64), std::fs::File>,
@@ -105,6 +158,16 @@ struct ScriptInput {
 }
 
 impl ScriptInput {
+    // Only after an ended acknowledgement or confirmed worker cleanup.
+    // Close-on-exec still lets an unrelated fork briefly retain the same
+    // open file description. Explicit unlock makes the handoff immediate.
+    fn settle(&mut self) -> Result<(), Error> {
+        self.editor_confirmed = false;
+        self.leases
+            .drain()
+            .try_for_each(|(_, lease)| lease.unlock().map_err(failed))
+    }
+
     fn selects_all(keys: &Value) -> bool {
         let Some([modifier, key]) = keys.as_array().map(Vec::as_slice) else {
             return false;
@@ -277,9 +340,81 @@ impl Drop for CursorAttempt<'_> {
 }
 
 pub struct NativeBinding {
+    locator: Option<LocatorAdmission>,
     worker: Arc<Worker>,
     semantic: Option<String>,
-    pixels: Option<(Value, u32, u32)>,
+    pixels: Option<PixelBinding>,
+}
+
+struct PixelBinding {
+    bounds: Value,
+    width: u32,
+    height: u32,
+    policy: CapturePolicy,
+}
+
+impl PixelBinding {
+    fn screen_point(&self, point: PixelPoint) -> Result<(f64, f64), Error> {
+        bound_pixel_point(&self.bounds, self.width, self.height, point)
+    }
+
+    fn click_request(
+        &self,
+        target: Value,
+        point: PixelPoint,
+        options: ClickOptions,
+    ) -> Result<Value, Error> {
+        let (screen_x, screen_y) = self.screen_point(point)?;
+        let mut request = json!({"operation":"click","target":target,"bounds":self.bounds,
+            "screen_x":screen_x,"screen_y":screen_y,"button":options.button.as_str(),
+            "count":options.count});
+        // Only the private recapture can issue this binding. The point was
+        // compared before input and cannot be reused after an activation.
+        if self.policy == CapturePolicy::FrameCheck {
+            request["_frame_check"] = json!(true);
+        }
+        Ok(request)
+    }
+}
+
+/// Rust Instant and Swift share an uptime clock on Darwin. Sample uptime
+/// first so scheduling delays in the conversion cannot extend the deadline.
+struct LocatorAdmission {
+    before_ns: Option<u64>,
+    absent: Option<AbsentReceipt>,
+}
+impl LocatorAdmission {
+    fn new(before: Option<Instant>, absent: Option<AbsentReceipt>) -> Result<Self, Error> {
+        let before_ns = if let Some(end) = before {
+            let mut now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: now is an initialized, writable timespec.
+            if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut now) } != 0 {
+                return Err(Error::UnsupportedCapability);
+            }
+            let ns = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64;
+            Some(ns.saturating_add(end.saturating_duration_since(Instant::now()).as_nanos() as u64))
+        } else {
+            None
+        };
+        Ok(Self { before_ns, absent })
+    }
+}
+impl NativeBinding {
+    fn locator_request(&self, mut request: Value) -> Value {
+        if let Some(guard) = &self.locator {
+            request["_locator_input"] = json!(true);
+            if let Some(test) = &guard.absent {
+                request["_locator_absent"] = json!({"role":test.role, "name":test.name});
+            }
+            if let Some(ns) = guard.before_ns {
+                request["_locator_before_ns"] = json!(ns);
+            }
+        }
+        request
+    }
 }
 impl Drop for NativeBinding {
     fn drop(&mut self) {
@@ -314,6 +449,58 @@ const CONDITIONS: &[&str] = &[
     "input requires the authorized app's current target; uncertain input is never replayed",
 ];
 impl NativeBackend {
+    fn capture_window(
+        &self,
+        target: &WindowTarget,
+        call: &CallContext<'_>,
+        policy: CapturePolicy,
+    ) -> Result<BackendObservation<NativeBinding>, Error> {
+        let reply = capture_reply(target, call, policy, |request, call| {
+            self.scene_rpc(request, call)
+        })?;
+        let width = u32::try_from(number(&reply, "width")?).map_err(failed)?;
+        let height = u32::try_from(number(&reply, "height")?).map_err(failed)?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(string(&reply, "png")?)
+            .map_err(failed)?;
+        let bounds = &reply["bounds"];
+        let coords = bounds
+            .as_array()
+            .filter(|a| a.len() == 4)
+            .ok_or(Error::InvalidObservation)?;
+        if coords
+            .iter()
+            .any(|n| n.as_f64().is_none_or(|f| !f.is_finite()))
+            || coords[2].as_f64().unwrap() <= 0.0
+            || coords[3].as_f64().unwrap() <= 0.0
+        {
+            return Err(Error::InvalidObservation);
+        }
+        Ok(BackendObservation {
+            target: parse_target(&reply["target"])?,
+            elements: vec![],
+            image: Some(ImageFrame {
+                width,
+                height,
+                png,
+                masked: false,
+                foreground: None,
+            }),
+            discovery: None,
+            binding: NativeBinding {
+                locator: None,
+                worker: self.worker.clone(),
+                semantic: None,
+                pixels: Some(PixelBinding {
+                    bounds: bounds.clone(),
+                    width,
+                    height,
+                    policy,
+                }),
+            },
+        })
+    }
+
     fn supports_capability(capability: Capability) -> bool {
         matches!(
             capability,
@@ -350,8 +537,7 @@ impl NativeBackend {
     }
 
     pub fn spawn_with_cursor(cursor: Arc<CursorSession>) -> Result<Self, Error> {
-        let worker = crate::backends::spawn_current_worker(&["--dtw-native-worker"])
-            .map_err(transport_error)?;
+        let worker = spawn_native_worker("--dtw-native-worker")?;
         Ok(Self {
             worker: Arc::new(worker),
             scene: SceneOwner::default(),
@@ -460,6 +646,12 @@ impl NativeBackend {
         call: &CallContext<'_>,
         guard: Option<(&Arc<scroll_guard::Owner>, &Value)>,
     ) -> Result<Value, (Error, bool)> {
+        if PASSIVE_CALL.get() {
+            if !worker::passive_operation(&request) {
+                return Err((passive_denial(), false));
+            }
+            request["_passive_read"] = json!(true);
+        }
         let execution_scoped = request["_execution_foreground"] == true;
         let mut cursor_attempt = CursorAttempt {
             cursor: &self.cursor,
@@ -653,6 +845,11 @@ impl NativeBackend {
         call: &CallContext<'_>,
         mut send: impl FnMut(Value) -> Result<Value, (Error, bool)>,
     ) -> Result<Value, (Error, bool)> {
+        // Reject before reserving a script lease, presenting a pointer,
+        // consulting a directed route or preparing foreground ownership.
+        if PASSIVE_CALL.get() {
+            return Err((passive_denial(), false));
+        }
         let operation = request["operation"].as_str().unwrap_or("").to_owned();
         // A focus request asks for the preparation effect itself. For other
         // operations, begin_execution_focus receives no key/text/pointer payload.
@@ -707,14 +904,34 @@ impl NativeBackend {
             if scope.is_some() {
                 return Err((Error::InvalidObservation, true));
             }
+            // Only a proven, clean decline may become a frame refusal.
+            // Contradictory dispatch evidence above remains unknown.
+            if request["_frame_check"] == true {
+                return Ok(worker::frame_focus_refusal());
+            }
             // The first attempt proved no preparation or payload was sent. Its
             // short-lived scene has already exited before this resident foreground scope.
-            let prepare = json!({"operation":"begin_execution_focus","target":target,
+            let mut prepare = json!({"operation":"begin_execution_focus","target":target,
                 "visual":input_route::plan_visual(reason, &operation),"reason":reason});
+            if let Some(before) = request.get("_locator_before_ns") {
+                prepare["_locator_before_ns"] = before.clone();
+            }
             self.foreground_active.store(true, Ordering::Release);
-            let mut begun = self
-                .rpc(prepare, call)
-                .map_err(|(error, _)| (error, preparation_is_action))?;
+            let started = crate::acceptance_trace::now_us();
+            let begun = self.rpc(prepare, call);
+            if !preparation_is_action {
+                let confirmed = begun.as_ref().is_ok_and(|ack| {
+                    ack["scope_active"] == true
+                        && ack["dispatch"] == "dispatched"
+                        && ack.get("error").is_none()
+                });
+                crate::acceptance_trace::prepare_focus(
+                    started,
+                    parse_target(&target).ok().as_ref(),
+                    confirmed,
+                );
+            }
+            let mut begun = begun.map_err(|(error, _)| (error, preparation_is_action))?;
             if begun.get("error").is_some() {
                 if !preparation_is_action {
                     // Activation may have happened, but send() has not received
@@ -877,10 +1094,7 @@ impl NativeBackend {
             .map_err(|error| (failed(error), false))?;
         let scene = self
             .scene
-            .start(|| {
-                crate::backends::spawn_current_worker(&["--dtw-scene-worker"])
-                    .map_err(transport_error)
-            })
+            .start(|| spawn_native_worker("--dtw-scene-worker"))
             .map_err(|error| (error, false))?;
         if let Some(guard) = &guard {
             self.scene
@@ -1036,6 +1250,20 @@ fn select_scene_target(inventory: &Value, original: &Value) -> Result<Value, Err
 }
 impl Backend for NativeBackend {
     type Binding = NativeBinding;
+    fn locator_actions() -> LocatorActions {
+        LocatorActions::Scoped
+    }
+    fn bind_locator(
+        binding: &mut NativeBinding,
+        before: Option<Instant>,
+        absent: Option<AbsentReceipt>,
+    ) -> Result<(), Error> {
+        if binding.semantic.is_none() || binding.locator.is_some() {
+            return Err(Error::UnsupportedCapability);
+        }
+        binding.locator = Some(LocatorAdmission::new(before, absent)?);
+        Ok(())
+    }
     fn is_available(&self) -> bool {
         !self.worker.is_stopped()
     }
@@ -1071,7 +1299,7 @@ impl Backend for NativeBackend {
             Err(error) if error.kind == TransportErrorKind::Stopped => {
                 self.foreground_active.store(false, Ordering::Release);
                 if self.is_reaped() && self.cleanup_error().is_none() {
-                    *self.script_input.lock().unwrap() = ScriptInput::default();
+                    self.script_input.lock().unwrap().settle()?;
                 }
                 return self
                     .worker
@@ -1089,8 +1317,7 @@ impl Backend for NativeBackend {
             return Err(Error::InvalidObservation);
         }
         self.foreground_active.store(false, Ordering::Release);
-        *self.script_input.lock().unwrap() = ScriptInput::default();
-        Ok(())
+        self.script_input.lock().unwrap().settle()
     }
     fn cleanup_error(&self) -> Option<Error> {
         self.cleanup_failure
@@ -1103,11 +1330,11 @@ impl Backend for NativeBackend {
     fn shutdown(&self) -> Result<(), Error> {
         let scene = self.scene.close();
         let native = self.worker.stop().map_err(transport_error);
-        if scene.is_ok() && native.is_ok() {
-            *self.script_input.lock().unwrap() = ScriptInput::default();
-        }
         self.cursor
             .hide(self.cursor_operation.swap(0, Ordering::AcqRel));
+        if scene.is_ok() && native.is_ok() {
+            self.script_input.lock().unwrap().settle()?;
+        }
         match (scene, native) {
             (Err(scene), Err(native)) => Err(failed(format!("{scene:?}; {native:?}"))),
             (Err(error), _) | (_, Err(error)) => Err(error),
@@ -1132,6 +1359,12 @@ impl Backend for NativeBackend {
         CONDITIONS
     }
     fn launch_application(&self, app_id: &str, call: &CallContext<'_>) -> ApplicationLaunch {
+        if PASSIVE_CALL.get() {
+            return ApplicationLaunch {
+                outcome: ActionOutcome::rejected(passive_denial()),
+                instances: vec![],
+            };
+        }
         // Resolve a canonical bundle path before taking the launch lease. The
         // native call resolves afresh under that lease and never repeats launch.
         let resolved = match self.read_rpc(json!({"operation":"resolve_app","app_id":app_id}), call)
@@ -1252,8 +1485,15 @@ impl Backend for NativeBackend {
     ) -> Result<BackendObservation<NativeBinding>, Error> {
         self.observe_scoped(target, query, ObserveScope::Window, None, call)
     }
-    fn supports_observe_scope(&self, _scope: ObserveScopeKind) -> bool {
-        true
+    fn supports_observe_scope(&self, scope: ObserveScopeKind) -> bool {
+        match scope {
+            ObserveScopeKind::NamedWindow
+            | ObserveScopeKind::Descendants
+            | ObserveScopeKind::Window
+            | ObserveScopeKind::Menu
+            | ObserveScopeKind::Subtree
+            | ObserveScopeKind::Region => true,
+        }
     }
     fn observe_scoped(
         &self,
@@ -1263,29 +1503,30 @@ impl Backend for NativeBackend {
         source: Option<&NativeBinding>,
         call: &CallContext<'_>,
     ) -> Result<BackendObservation<NativeBinding>, Error> {
+        if !self.supports_observe_scope(scope.kind()) {
+            return Err(Error::UnsupportedCapability);
+        }
         let native_scope = match scope {
             ObserveScope::Window => json!({"kind":"window"}),
+            ObserveScope::NamedWindow => json!({"kind":"named_window"}),
+            ObserveScope::PressedWindow => json!({"kind":"named_window", "after_press":true}),
             ObserveScope::Menu => json!({"kind":"menu"}),
-            ObserveScope::Subtree(element) => {
-                json!({"kind":"subtree","binding":source.and_then(|b|b.semantic.as_ref()).ok_or(Error::InvalidObservation)?,"element":element.0})
+            ObserveScope::Subtree(element) | ObserveScope::Descendants(element) => {
+                json!({"kind":scope.kind().as_str(),"binding":source.and_then(|b|b.semantic.as_ref()).ok_or(Error::InvalidObservation)?,"element":element.0})
             }
             ObserveScope::Region(region) => {
-                let (bounds, width, height) = source
+                let pixels = source
                     .and_then(|b| b.pixels.as_ref())
                     .ok_or(Error::InvalidObservation)?;
-                let (x, y) = bound_pixel_point(
-                    bounds,
-                    *width,
-                    *height,
-                    PixelPoint {
-                        x: region.x,
-                        y: region.y,
-                    },
-                )?;
+                let bounds = &pixels.bounds;
+                let (x, y) = pixels.screen_point(PixelPoint {
+                    x: region.x,
+                    y: region.y,
+                })?;
                 let w = bounds[2].as_f64().ok_or(Error::InvalidObservation)? * region.width
-                    / *width as f64;
+                    / pixels.width as f64;
                 let h = bounds[3].as_f64().ok_or(Error::InvalidObservation)? * region.height
-                    / *height as f64;
+                    / pixels.height as f64;
                 json!({"kind":"region","bounds":bounds,"rect":[x,y,w,h]})
             }
         };
@@ -1296,6 +1537,7 @@ impl Backend for NativeBackend {
         )?;
         // Construct the guard before parsing the rest so invalid replies still release it.
         let binding = NativeBinding {
+            locator: None,
             worker: self.worker.clone(),
             semantic: Some(string(&reply, "binding")?.into()),
             pixels: None,
@@ -1308,6 +1550,29 @@ impl Backend for NativeBackend {
             discovery: Some(page.discovery),
             binding,
         })
+    }
+    fn group_hints(
+        &self,
+        target: &WindowTarget,
+        binding: &NativeBinding,
+        elements: [ElementId; 2],
+        call: &CallContext<'_>,
+    ) -> Result<Option<[String; 2]>, Error> {
+        let result = self.read_rpc(
+            json!({"operation":"group_hints","target":target_json(target),
+            "binding":binding.semantic.as_ref().ok_or(Error::InvalidObservation)?,
+            "elements":elements.map(|id|id.0)}),
+            call,
+        )?;
+        if parse_target(&result["target"])? != *target {
+            return Err(Error::TargetChanged);
+        }
+        result
+            .get("groups")
+            .map(|groups| {
+                serde_json::from_value(groups.clone()).map_err(|_| Error::InvalidObservation)
+            })
+            .transpose()
     }
     fn read_text(
         &self,
@@ -1362,7 +1627,7 @@ impl Backend for NativeBackend {
         let Some(token) = &binding.semantic else {
             return ActionOutcome::rejected(Error::InvalidObservation);
         };
-        self.action(json!({"operation":"press","target":target_json(target),"binding":token,"element":element.0}),call)
+        self.action(binding.locator_request(json!({"operation":"press","target":target_json(target),"binding":token,"element":element.0})),call)
     }
     fn supports_type_text_target(&self) -> bool {
         true
@@ -1387,48 +1652,63 @@ impl Backend for NativeBackend {
             call,
         )
     }
+    fn visual_sample(
+        &self,
+        target: &WindowTarget,
+        semantic: Option<&NativeBinding>,
+        pixels: Option<&NativeBinding>,
+        elements: &[ElementId],
+        call: &CallContext<'_>,
+    ) -> Result<VisualSample, Error> {
+        let token = semantic
+            .map(|binding| binding.semantic.as_deref().ok_or(Error::InvalidObservation))
+            .transpose()?;
+        let reply = self.read_rpc(
+            json!({"operation":"visual_sample","target":target_json(target),
+            "binding":token, "elements":elements.iter().map(|id| id.0).collect::<Vec<_>>()}),
+            call,
+        )?;
+        let sample = parse_visual(&reply)?;
+        if reply["stack_token"] != "clear" {
+            // SCK requests use the normal, leased one-shot capture worker.
+            let proof = self
+                .scene_rpc(
+                    json!({"operation":"capture", "target":target_json(target),
+                "_visual_probe":reply["stack_token"]}),
+                    call,
+                )
+                .map_err(|(e, _)| e)?;
+            if let Some(error) = reply_error(&proof) {
+                return Err(error);
+            }
+            if proof["transparent"] != true
+                || proof["target"] != target_json(target)
+                || visual_rect(&proof["bounds"])? != sample.surface.bounds
+            {
+                return Err(Error::StaleObservation);
+            }
+        }
+        if let Some(pixels) = pixels {
+            let binding = pixels.pixels.as_ref().ok_or(Error::InvalidObservation)?;
+            if visual_rect(&binding.bounds)? != sample.surface.bounds {
+                return Err(Error::StaleObservation);
+            }
+        }
+        Ok(sample)
+    }
     fn capture(
         &self,
         target: &WindowTarget,
         call: &CallContext<'_>,
     ) -> Result<BackendObservation<NativeBinding>, Error> {
-        let reply =
-            fresh_capture_reply(target, call, |request, call| self.scene_rpc(request, call))?;
-        let width = u32::try_from(number(&reply, "width")?).map_err(failed)?;
-        let height = u32::try_from(number(&reply, "height")?).map_err(failed)?;
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(string(&reply, "png")?)
-            .map_err(failed)?;
-        let bounds = &reply["bounds"];
-        let coords = bounds
-            .as_array()
-            .filter(|a| a.len() == 4)
-            .ok_or(Error::InvalidObservation)?;
-        if coords
-            .iter()
-            .any(|n| n.as_f64().is_none_or(|f| !f.is_finite()))
-            || coords[2].as_f64().unwrap() <= 0.0
-            || coords[3].as_f64().unwrap() <= 0.0
-        {
-            return Err(Error::InvalidObservation);
-        }
-        Ok(BackendObservation {
-            target: parse_target(&reply["target"])?,
-            elements: vec![],
-            image: Some(ImageFrame {
-                width,
-                height,
-                png,
-                masked: false,
-                foreground: None,
-            }),
-            discovery: None,
-            binding: NativeBinding {
-                worker: self.worker.clone(),
-                semantic: None,
-                pixels: Some((bounds.clone(), width, height)),
-            },
-        })
+        self.capture_window(target, call, CapturePolicy::Fresh)
+    }
+    fn capture_for_frame(
+        &self,
+        target: &WindowTarget,
+        call: &CallContext<'_>,
+    ) -> Result<BackendObservation<NativeBinding>, Error> {
+        self.capture_window(target, call, CapturePolicy::FrameCheck)
     }
     fn click(
         &self,
@@ -1453,20 +1733,14 @@ impl Backend for NativeBackend {
                 message: "Modified clicks can change macOS session modifier state".into(),
             });
         }
-        let Some((bounds, width, height)) = &binding.pixels else {
+        let Some(pixels) = &binding.pixels else {
             return ActionOutcome::rejected(Error::InvalidObservation);
         };
-        let (screen_x, screen_y) = match bound_pixel_point(bounds, *width, *height, point) {
-            Ok(point) => point,
+        let request = match pixels.click_request(target_json(target), point, options) {
+            Ok(request) => request,
             Err(error) => return ActionOutcome::rejected(error),
         };
-        let scene = self.scene_rpc(
-            json!({"operation":"click","target":target_json(target),"bounds":bounds,
-                "screen_x":screen_x,"screen_y":screen_y,"button":options.button.as_str(),
-                "count":options.count}),
-            call,
-        );
-        match scene {
+        match self.scene_rpc(request, call) {
             Ok(reply) => action_reply(&reply),
             Err((error, true)) => ActionOutcome::unknown(error),
             Err((error, false)) => ActionOutcome::rejected(error),
@@ -1479,15 +1753,13 @@ impl Backend for NativeBackend {
         gesture: &PointerGesture,
         call: &CallContext<'_>,
     ) -> ActionOutcome {
-        let Some((bounds, width, height)) = &binding.pixels else {
+        let Some(pixels) = &binding.pixels else {
             return ActionOutcome::rejected(Error::InvalidObservation);
         };
         let path = gesture
             .points()
             .iter()
-            .map(|p| {
-                bound_pixel_point(bounds, *width, *height, *p).map(|(x, y)| json!({"x":x,"y":y}))
-            })
+            .map(|p| pixels.screen_point(*p).map(|(x, y)| json!({"x":x,"y":y})))
             .collect::<Result<Vec<_>, _>>();
         let path = match path {
             Ok(path) if !path.is_empty() => path,
@@ -1499,7 +1771,7 @@ impl Backend for NativeBackend {
             PointerGesture::Drag(_) => "drag",
         };
         match self.scene_rpc(
-            json!({"operation":op,"target":target_json(target),"bounds":bounds,
+            json!({"operation":op,"target":target_json(target),"bounds":pixels.bounds,
             "screen_x":path[0]["x"],"screen_y":path[0]["y"],"path":path}),
             call,
         ) {
@@ -1523,14 +1795,14 @@ impl Backend for NativeBackend {
             "delta_x":scroll.delta_x,"delta_y":scroll.delta_y});
         let validation = match scroll.anchor {
             ScrollAnchor::Pixels(point) => {
-                let Some((bounds, width, height)) = &binding.pixels else {
+                let Some(pixels) = &binding.pixels else {
                     return ActionOutcome::rejected(Error::InvalidObservation);
                 };
-                let (x, y) = match bound_pixel_point(bounds, *width, *height, point) {
+                let (x, y) = match pixels.screen_point(point) {
                     Ok(point) => point,
                     Err(error) => return ActionOutcome::rejected(error),
                 };
-                request["bounds"] = bounds.clone();
+                request["bounds"] = pixels.bounds.clone();
                 request["screen_x"] = json!(x);
                 request["screen_y"] = json!(y);
                 None
@@ -1642,8 +1914,10 @@ impl Backend for NativeBackend {
             return ActionOutcome::rejected(Error::InvalidObservation);
         };
         self.action(
-            json!({"operation":"set_value","target":target_json(target),"binding":token,
+            binding.locator_request(
+                json!({"operation":"set_value","target":target_json(target),"binding":token,
                            "element":element.0,"value":value}),
+            ),
             call,
         )
     }
@@ -1960,7 +2234,7 @@ mod tests {
             let mut attempts = 0;
             let before = capture_validation(&target, json!([1, 2, 300, 400]));
             let after = capture_validation(&target, json!([2, 3, 300, 400]));
-            let result = fresh_capture_reply(&target,&call,|request,context| {
+            let result = capture_reply(&target,&call,CapturePolicy::Fresh,|request,context| {
                 attempts += 1;
                 assert_eq!(request,json!({"operation":"capture","target":target_json(&target)}));
                 assert!(std::ptr::eq(context,&call),"capture replaced the caller's live deadline");
@@ -1983,6 +2257,26 @@ mod tests {
     }
 
     #[test]
+    fn frame_check_rejects_even_a_transient_capture_geometry_change() {
+        let target = capture_target();
+        let poll = || Ok(Duration::from_secs(1));
+        let call = CallContext { poll: &poll };
+        for stage in [CaptureGeometryStage::Scene, CaptureGeometryStage::Resident] {
+            let mut attempts = 0;
+            let result = capture_reply(&target, &call, CapturePolicy::FrameCheck, |_, _| {
+                attempts += 1;
+                Ok(if attempts == 1 {
+                    stage.reply()
+                } else {
+                    json!({"png":"returned-to-original-bounds"})
+                })
+            });
+            assert_eq!(attempts, 1);
+            assert_eq!(result, Err(reply_error(&stage.reply()).unwrap()));
+        }
+    }
+
+    #[test]
     fn fresh_capture_owner_change_is_not_a_geometry_retry_even_when_bounds_also_change() {
         let target = capture_target();
         let poll = || Ok(Duration::from_secs(1));
@@ -1992,7 +2286,7 @@ mod tests {
             let mut after = capture_validation(&target, json!([2, 3, 300, 400]));
             after["surface_owner"][field] = json!(999);
             let mut attempts = 0;
-            let result = fresh_capture_reply(&target, &call, |_, _| {
+            let result = capture_reply(&target, &call, CapturePolicy::Fresh, |_, _| {
                 attempts += 1;
                 Ok(worker::capture_snapshot_error(
                     &before,
@@ -2029,7 +2323,7 @@ mod tests {
         ] {
             let expected = reply_error(&reply).unwrap();
             let mut attempts = 0;
-            let result = fresh_capture_reply(&target, &call, |_, _| {
+            let result = capture_reply(&target, &call, CapturePolicy::Fresh, |_, _| {
                 attempts += 1;
                 Ok(reply.clone())
             });
@@ -2047,7 +2341,7 @@ mod tests {
             ),
         ] {
             let mut attempts = 0;
-            let result = fresh_capture_reply(&target, &call, |_, _| {
+            let result = capture_reply(&target, &call, CapturePolicy::Fresh, |_, _| {
                 attempts += 1;
                 Err((error.clone(), sent))
             });
@@ -2069,7 +2363,7 @@ mod tests {
             json!({"error":"target_changed","message":"Owner replaced before second frame"}),
         ] {
             let mut attempts = 0;
-            let result = fresh_capture_reply(&target, &call, |_, _| {
+            let result = capture_reply(&target, &call, CapturePolicy::Fresh, |_, _| {
                 attempts += 1;
                 if attempts == 1 {
                     let mut first = CaptureGeometryStage::Scene.reply();
@@ -2098,7 +2392,7 @@ mod tests {
             };
             let call = CallContext { poll: &poll };
             let mut attempts = 0;
-            let result = fresh_capture_reply(&target, &call, |_, _| {
+            let result = capture_reply(&target, &call, CapturePolicy::Fresh, |_, _| {
                 attempts += 1;
                 interrupted.store(true, Ordering::SeqCst);
                 Ok(CaptureGeometryStage::Scene.reply())
@@ -3312,6 +3606,52 @@ fn optional_text(value: &Value, key: &str) -> Result<Option<String>, Error> {
         Some(Value::String(text)) if text.chars().count() <= 256 => Ok(Some(text.clone())),
         _ => Err(Error::InvalidObservation),
     }
+}
+fn visual_rect(value: &Value) -> Result<[f64; 4], Error> {
+    let values = value
+        .as_array()
+        .filter(|a| a.len() == 4)
+        .ok_or(Error::InvalidObservation)?;
+    let mut rect = [0.; 4];
+    for (slot, value) in rect.iter_mut().zip(values) {
+        *slot = value
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or(Error::InvalidObservation)?;
+    }
+    Ok(rect)
+}
+
+fn parse_visual(value: &Value) -> Result<VisualSample, Error> {
+    let regions = array(value, "regions")?;
+    use sha2::{Digest, Sha256};
+    let token = value["stack_token"]
+        .as_str()
+        .ok_or(Error::InvalidObservation)?;
+    if regions.len() > 80 || token.len() > 160 || !(token == "clear" || token.starts_with("clear/"))
+    {
+        return Err(Error::InvalidObservation);
+    }
+    let dimension = |key| u32::try_from(number(value, key)?).map_err(|_| Error::InvalidObservation);
+    Ok(VisualSample {
+        surface: VisualSurface {
+            target: parse_target(&value["target"])?,
+            bounds: visual_rect(&value["bounds"])?,
+            display_id: number(value, "display")?,
+            display_bounds: visual_rect(&value["display_bounds"])?,
+            display_pixels: [dimension("pixel_width")?, dimension("pixel_height")?],
+            stack_token: Sha256::digest(token.as_bytes()).into(),
+        },
+        regions: regions
+            .iter()
+            .map(|row| {
+                Ok((
+                    ElementId(number(row, "element")?),
+                    visual_rect(&row["bounds"])?,
+                ))
+            })
+            .collect::<Result<_, Error>>()?,
+    })
 }
 fn parse_discovery_page(value: &Value) -> Result<BackendObservationPage, Error> {
     let rows = array(value, "elements")?;

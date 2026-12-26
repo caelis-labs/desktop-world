@@ -17,12 +17,33 @@ import traceback
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app_client import AppClient, require
 from windows.transport import read
-from cursor_probe import wait, write
+from windows.cursor_probe import wait, write
 
 
 def unchanged(state):
     return {key:state[key] for key in ('text','saved','saves','increments','left_up',
                                        'right_up','double_clicks','wheel_delta')}
+
+
+def check_background_look(app, data, images, before, after):
+    view = data.get('result', {})
+    require(data.get('app') == app and data.get('status') == 'completed'
+            and isinstance(data.get('execution_id'), str) and data['execution_id'] and view.get('running') is True
+            and view.get('semantics', {}).get('complete') is True
+            and not any(data.get(key) for key in ('error', 'failure', 'execution_unsettled',
+                                                  'payload_expired', 'shutdown_error', 'shutdown_errors', 'effects'))
+            and not images and 'image' not in data.get('view', {}), data)
+    controls = {(row.get('role'), row.get('name')) for row in view['elements']}
+    require({('button', 'Increment'), ('text_field', 'Message')} <= controls, view)
+    page = view['page']
+    require(before['A']['text'] != before['B']['text'] and page['text'] == before['A']['text']
+            and page['offset'] == 0 and page['next_offset'] is None, 'Read the wrong overlapped document')
+    for label in ('A', 'B'):
+        old, new = before[label], after[label]
+        require(old['foreground'] is new['foreground'] is (label == 'B')
+                and old['pid'] == new['pid'] and old['hwnd'] == new['hwnd']
+                and new['sequence'] > old['sequence'] and unchanged(new) == unchanged(old),
+                'Occluded semantic read changed ownership or business state')
 
 
 def main():
@@ -54,6 +75,7 @@ def main():
         for label in ('A','B'):
             directory = output/label
             directory.mkdir()
+            (directory/'seed-editor.txt').write_text('Owned document ' + label, encoding='utf-8')
             executable = directory/'Fixture.exe'
             shutil.copy2(output/'build/Fixture.exe', executable)
             # Same fixture label gives identical origins; canonical executable
@@ -79,7 +101,25 @@ def main():
         require(before_a['bounds']==before_b['bounds'], 'Fixtures do not overlap exactly')
         client.execute(b['app'], 'await app.focus();')
         wait(lambda:state(b)['foreground'] and not state(a)['foreground'])
-        write(output/'occluded-before.json',{'A':state(a),'B':state(b)})
+        before = {'A':state(a), 'B':state(b)}
+        write(output/'occluded-before.json', before)
+        observed, _ = client.execute(a['app'], """
+            const v = await app.look({full:true});
+            const editors = v.elements.filter(e => e.role === 'text_field' && e.name === 'Message');
+            if (editors.length !== 1) throw Error('Message is not unique');
+            const page = await app.readText({target:editors[0].id});
+            return {running:v.running, semantics:v.semantics, elements:v.elements, page};
+        """)
+        # Both publications must follow the completed read. The snapshots
+        # establish endpoint ownership only, not uninterrupted focus.
+        def fresh(fixture):
+            previous = state(fixture)['sequence']
+            return wait(lambda: row if (row:=state(fixture))['sequence'] > previous else None)
+        after = {'A':fresh(a), 'B':fresh(b)}
+        write(output/'occluded-after.json', after)
+        check_background_look(a['app'], observed, client.metrics[-1]['image_count'], before, after)
+        summary['cases'].append({'name':'occluded-background-look', 'execution_id':observed['execution_id'],
+                                 'same_foreground_at_endpoints':True, 'business_effects_unchanged':True})
         capture = client.capture(a['app'], 'foreground-preparation')
         info = capture['view']['image']
         image_file = client.output/'foreground-preparation.png'
