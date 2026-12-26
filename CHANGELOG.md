@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.6](https://github.com/caelis-labs/desktop-world/compare/v0.7.5...v0.7.6) (2026-12-26)
+
+
+### Features
+
+* add scoped desktop actions and receipt verification ([#179](https://github.com/caelis-labs/desktop-world/issues/179)) ([6ed7de7](https://github.com/caelis-labs/desktop-world/commit/6ed7de77ca9a43f7a7559a7c70cbb53ac3b18473))
+
 ## [0.7.5](https://github.com/caelis-labs/desktop-world/compare/v0.7.4...v0.7.5) (2026-12-20)
 
 
