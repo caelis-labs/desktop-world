@@ -45,7 +45,7 @@ fn request_termination(child: &Child) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn request_termination(child: &Child) -> std::io::Result<()> {
+fn request_termination(child: &mut Child, until: Instant) -> std::io::Result<()> {
     // Keep this transport independently compilable with std-only rustc tests.
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -56,11 +56,31 @@ fn request_termination(child: &Child) -> std::io::Result<()> {
     let name: Vec<u16> = format!("Local\\DesktopWorld.NativeStop.{}\0", child.id())
         .encode_utf16()
         .collect();
-    unsafe {
-        let event = OpenEventW(0x0002, 0, name.as_ptr());
-        if event.is_null() {
-            return Err(std::io::Error::last_os_error());
+    // An unsupported request can finish before the worker creates its event.
+    // The IO thread may also have closed stdin and triggered a clean exit.
+    // Share the existing grace period with the drain. Only retry a missing
+    // event on our live child, never a request or an input operation.
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    let event = loop {
+        let event = unsafe { OpenEventW(0x0002, 0, name.as_ptr()) };
+        if !event.is_null() {
+            break event;
         }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_FILE_NOT_FOUND) {
+            return Err(error);
+        }
+        if child.try_wait()?.is_some() {
+            // The caller checks and records the cached exit status.
+            return Ok(());
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(error);
+        }
+        thread::sleep(left.min(POLL));
+    };
+    unsafe {
         let result = if SetEvent(event) == 0 {
             Err(std::io::Error::last_os_error())
         } else {
@@ -188,9 +208,12 @@ impl Process {
         let cooperative = self.cooperative_shutdown;
         #[cfg(any(unix, target_os = "windows"))]
         if cooperative {
+            #[cfg(unix)]
             let requested = request_termination(child);
+            let until = Instant::now() + TERMINATION_GRACE;
+            #[cfg(target_os = "windows")]
+            let requested = request_termination(child, until);
             if requested.is_ok() {
-                let until = Instant::now() + TERMINATION_GRACE;
                 loop {
                     if let Some(status) = child
                         .try_wait()

@@ -190,7 +190,7 @@ fn a_stopped_flag_alone_is_not_owned_child_exit_evidence() {
     // retires its IO thread. A clean stop requires the native platform route:
     // Windows uses its cooperative event; Unix uses the requested SIGTERM.
     #[cfg(target_os = "windows")]
-    let worker = cooperative_windows_fixture(&fixture, false);
+    let worker = cooperative_windows_fixture(&fixture, "clean");
     #[cfg(not(target_os = "windows"))]
     let worker = fixture.worker("no_read");
     fixture.wait_ready();
@@ -675,7 +675,7 @@ fn control_can_borrow_non_send_state() {
 }
 
 #[cfg(target_os = "windows")]
-fn cooperative_windows_fixture(fixture: &Fixture, fail_cleanup: bool) -> Worker {
+fn cooperative_windows_fixture(fixture: &Fixture, mode: &str) -> Worker {
     let _startup = FIXTURE_STARTUP.lock().unwrap_or_else(|p| p.into_inner());
     let python = std::env::var_os("DTW_TEST_PYTHON").unwrap_or_else(|| "python".into());
     let worker = Worker::spawn_cooperative(
@@ -685,22 +685,29 @@ fn cooperative_windows_fixture(fixture: &Fixture, fail_cleanup: bool) -> Worker 
             "-S",
             "-c",
             r#"
-import ctypes, os, pathlib, sys
+import ctypes, os, pathlib, sys, time
 from ctypes import wintypes
 k=ctypes.WinDLL('kernel32', use_last_error=True)
 k.CreateEventW.argtypes=[ctypes.c_void_p,wintypes.BOOL,wintypes.BOOL,wintypes.LPCWSTR]
 k.CreateEventW.restype=wintypes.HANDLE
 k.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD]
 k.WaitForSingleObject.restype=wintypes.DWORD
+pathlib.Path(sys.argv[1]).with_name('started-'+str(os.getpid())).write_text('started')
+if sys.argv[2] in ('late', 'eof', 'failed_eof', 'missing'):
+    # The owner is stopping before the native event exists.
+    if sys.stdin.buffer.read(): os._exit(2)
+    time.sleep(.04)
+    if sys.argv[2] == 'eof': os._exit(0)
+    if sys.argv[2] == 'failed_eof': os._exit(74)
+    if sys.argv[2] == 'missing': time.sleep(10)
 h=k.CreateEventW(None,True,False,'Local\\DesktopWorld.NativeStop.'+str(os.getpid()))
 if not h: raise ctypes.WinError(ctypes.get_last_error())
 pathlib.Path(sys.argv[1]).write_text('ready')
-pathlib.Path(sys.argv[1]).with_name('started-'+str(os.getpid())).write_text('started')
 if k.WaitForSingleObject(h,10000)!=0: os._exit(2)
 os._exit(74 if sys.argv[2]=='fail' else 0)
 "#,
             fixture.path.join("ready").to_str().unwrap(),
-            if fail_cleanup { "fail" } else { "clean" },
+            mode,
         ],
     )
     .unwrap();
@@ -733,7 +740,7 @@ fn generic_windows_forced_stop_preserves_cleanup_uncertainty() {
 #[test]
 fn windows_native_stop_event_is_cooperative_and_reaped() {
     let fixture = Fixture::new();
-    let worker = cooperative_windows_fixture(&fixture, false);
+    let worker = cooperative_windows_fixture(&fixture, "clean");
     fixture.wait_ready();
     worker.stop().unwrap();
     assert_eq!(worker.cleanup_error(), None);
@@ -742,9 +749,38 @@ fn windows_native_stop_event_is_cooperative_and_reaped() {
 
 #[cfg(target_os = "windows")]
 #[test]
+fn windows_stop_during_startup_allows_late_event_or_clean_eof() {
+    for mode in ["late", "eof"] {
+        let fixture = Fixture::new();
+        let worker = cooperative_windows_fixture(&fixture, mode);
+        assert!(!fixture.path.join("ready").exists());
+        worker.stop().unwrap();
+        assert_eq!(fixture.path.join("ready").exists(), mode == "late");
+        assert_eq!(worker.cleanup_error(), None);
+        assert_reaped(&worker);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_stop_during_startup_preserves_failures() {
+    for (mode, reason) in [
+        ("failed_eof", "could not drain admitted input"),
+        ("missing", "Cannot request graceful worker termination"),
+    ] {
+        let fixture = Fixture::new();
+        let worker = cooperative_windows_fixture(&fixture, mode);
+        assert!(worker.stop().is_err());
+        assert_reaped(&worker);
+        assert_cleanup_failure_persists(&worker, reason);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
 fn windows_failed_native_drain_stays_visible_after_reaping() {
     let fixture = Fixture::new();
-    let worker = cooperative_windows_fixture(&fixture, true);
+    let worker = cooperative_windows_fixture(&fixture, "fail");
     fixture.wait_ready();
     assert!(matches!(
         worker.stop().unwrap_err().kind,
