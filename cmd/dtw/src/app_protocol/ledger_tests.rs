@@ -15,6 +15,7 @@ struct Desk {
     reordered: bool,
     gate: Option<WorkerGate>,
     probes: usize,
+    rescan_timed_out: bool,
     samples: usize,
     occluded_captures: Option<usize>,
     cleanup_attempts: usize,
@@ -169,9 +170,16 @@ impl Backend for Ledger {
         })
     }
     fn windows(&self, app: &AppInstance, _: &CallContext<'_>) -> Result<WindowInventory, Error> {
-        let desk = self.0.lock().unwrap();
-        if desk.mode == "slow_rescan" && desk.probes > 0 {
-            std::thread::sleep(Duration::from_millis(200));
+        let mut desk = self.0.lock().unwrap();
+        if desk.mode == "rescan_timeout" && desk.probes > 0 && !desk.rescan_timed_out {
+            // Fail the next inventory only after the first traversal proved
+            // the child absent. A short wall-clock budget could expire before
+            // the second attempt even started on a loaded runner.
+            desk.rescan_timed_out = true;
+            return Err(Error::NativeFailure {
+                code: "wait_timeout".into(),
+                message: "Controlled inventory timeout".into(),
+            });
         }
         let sibling = app.pid != application().pid;
         if desk.mode == "members_partial" && sibling {
@@ -270,7 +278,7 @@ impl Backend for Ledger {
                 "two_children" => elements.push(row("button", 500, "Reviewed")),
                 _ => {}
             }
-            if !matches!(mode, "no_child" | "slow_rescan")
+            if !matches!(mode, "no_child" | "rescan_timeout")
                 && !(mode == "replace_parent" && desk.probes > 1)
             {
                 elements.push(child);
@@ -837,11 +845,11 @@ fn repeat_ledger_safety_injections() {
 
 #[test]
 fn timeout_during_inventory_keeps_the_last_proven_missing_target_stage() {
-    let (server, ledger) = desk("slow_rescan");
+    let (server, ledger) = desk("rescan_timeout");
     let result = run(
         &server,
         "budget",
-        &format!("await {REVIEW}.click({{timeout:180}});"),
+        &format!("await {REVIEW}.click({{timeout:10000}});"),
     );
     assert_eq!(
         result.data["failure"]["code"], "wait_timeout",
@@ -854,11 +862,17 @@ fn timeout_during_inventory_keeps_the_last_proven_missing_target_stage() {
         result.data
     );
     assert_eq!(
-        result.data["failure"]["diagnostics"]["selector"]["attempts"],
-        2
+        result.data["failure"]["diagnostics"]["selector"]["attempts"], 2,
+        "{}",
+        result.data
+    );
+    assert_eq!(
+        result.data["effects"]["dispatch"],
+        json!({"not_dispatched":1})
     );
     let state = ledger.0.lock().unwrap();
     assert_eq!(state.probes, 1);
+    assert!(state.rescan_timed_out);
     assert!(state.journal.is_empty());
 }
 
