@@ -404,10 +404,11 @@ pub(super) fn locator(op: &str, args: &Value) -> Result<LocatorRequest, WireErro
         .transpose()?;
     let timeout = timeout(args, if op == "waitFor" { 30_000 } else { 10_000 })?;
     let mut selector = json!({"role":required(query, "role", 64)?});
-    for key in ["name", "exact"] {
-        if let Some(value) = query.get(key) {
-            selector[key] = value.clone();
-        }
+    if query.contains_key("name") {
+        selector["name"] = json!(required(query, "name", 256)?);
+    }
+    if let Some(exact) = query.get("exact") {
+        selector["exact"] = exact.clone();
     }
     let mut action = json!({"selector":selector, "kind":match op {
         "click"=>"press", "waitFor"=>"wait", _=>"setValue"

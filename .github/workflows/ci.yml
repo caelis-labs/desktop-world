@@ -174,6 +174,12 @@ jobs:
       - name: Acceptance observer file-sharing controls (no GUI)
         shell: pwsh
         run: python -m unittest discover -s tests -p test_windows_app_protocol_probe.py
+      - name: Check private supervisor ACLs and WinForms journal scoring (no GUI)
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests/acceptance -p test_next_private.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests/acceptance -p test_windows_ledger_probe.py
       - name: Compile the real-machine acceptance fixtures (do not run GUI)
         shell: pwsh
         run: |

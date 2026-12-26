@@ -111,17 +111,30 @@ fn verify_ready_nodes<T>(
     Ok(())
 }
 
-/// Only native handles cross the mutation boundary. Rechecking the retained
-/// UIA elements there could block input cleanup on an unresponsive provider.
-pub(super) struct NativeScope {
+/// Keep only native handles and expected names at the mutation boundary.
+/// Rechecking UIA there could block input cleanup on an unresponsive provider.
+pub(super) struct NativeScope<'a> {
     window: (HWND, u64),
     group: (HWND, u64),
     button: (HWND, u64),
+    group_name: &'a str,
+    button_name: &'a str,
     pid: u32,
     expires: Instant,
 }
 
-impl NativeScope {
+impl NativeScope<'_> {
+    // A blocking UIA getter on either control can rebind the other without
+    // changing any HWND or generation. Require independently readable Win32
+    // captions for this narrow WinForms route. Never send WM_GETTEXT to the
+    // provider while holding the input cleanup guard.
+    fn captions_match(&self, mut matches: impl FnMut(HWND, &str) -> bool) -> Result<(), Error> {
+        if !matches(self.button.0, self.button_name) || !matches(self.group.0, self.group_name) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
     fn verify(
         &self,
         mut inspect: impl FnMut(HWND) -> Option<(u32, HWND, u64, bool)>,
@@ -158,6 +171,19 @@ impl NativeScope {
             },
             |group, button| unsafe { IsChild(group, button).as_bool() },
         )?;
+        if self.pid == std::process::id() {
+            return Err(changed());
+        }
+        self.captions_match(|handle, expected| {
+            // At most 256 Unicode scalars. Leave room to detect truncation.
+            let mut text = [0u16; 514];
+            let count = unsafe { GetWindowTextW(handle, &mut text) };
+            count > 0
+                && text[..count as usize]
+                    .iter()
+                    .copied()
+                    .eq(expected.encode_utf16())
+        })?;
         if self.expires <= Instant::now() {
             return Err(changed());
         }
@@ -176,14 +202,14 @@ impl NativeScope {
     }
 }
 
-pub(super) fn prove(
+pub(super) fn prove<'a>(
     uia: &IUIAutomation,
-    query: &Query,
-    item: &ObservedElement,
+    query: &'a Query,
+    item: &'a ObservedElement,
     window: HWND,
     request: &Value,
     until: Instant,
-) -> Result<NativeScope, Error> {
+) -> Result<NativeScope<'a>, Error> {
     deadline(request)?;
     let parent = query.parent.as_ref().ok_or(Error::UnsupportedCapability)?;
     if query.expires <= Instant::now()
@@ -220,6 +246,8 @@ pub(super) fn prove(
         window: (window, query.target.generation),
         group: parent.incarnation.ok_or_else(changed)?,
         button: item.incarnation.ok_or_else(changed)?,
+        group_name: parent.locator_name.as_deref().ok_or_else(changed)?,
+        button_name: item.locator_name.as_deref().ok_or_else(changed)?,
         pid,
         expires: query.expires,
     };
@@ -231,13 +259,33 @@ pub(super) fn prove(
 mod tests {
     use super::*;
 
-    fn scope() -> NativeScope {
+    fn scope() -> NativeScope<'static> {
         NativeScope {
             window: (hwnd(1), 101),
             group: (hwnd(2), 102),
             button: (hwnd(3), 103),
+            group_name: "Ledger 137",
+            button_name: "Reviewed",
             pid: 7,
             expires: Instant::now() + Duration::from_secs(1),
+        }
+    }
+
+    #[test]
+    fn final_provider_read_cannot_rebind_a_retained_caption() {
+        for (group, button, expected) in [
+            ("Ledger 137", "Reviewed", Ok(())),
+            ("Ledger 139", "Reviewed", Err(changed())),
+            ("Ledger 137", "Delete", Err(changed())),
+            ("", "Reviewed", Err(changed())),
+            ("Ledger 137", "", Err(changed())),
+        ] {
+            assert_eq!(
+                scope().captions_match(|h, name| {
+                    (h == hwnd(2) && name == group) || (h == hwnd(3) && name == button)
+                }),
+                expected
+            );
         }
     }
 

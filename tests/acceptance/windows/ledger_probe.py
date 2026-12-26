@@ -29,6 +29,7 @@ REFUSALS = {
     'missing': ('selector_not_found', 'within'),
     'neighbor': ('selector_not_found', 'target'),
     'disabled': ('selector_not_ready', 'target'),
+    'rebind': ('scope_changed', 'target'),
 }
 EXPERIMENTAL = ('unscoped', 'normal', 'duplicate', 'missing', 'neighbor', 'disabled', 'reorder')
 
@@ -101,26 +102,29 @@ def check_rows(mode, snapshot, initial, *, reordered=False, committed=False):
 
 
 def check_journal(mode, initial, final, events):
-    require(mode in EXPERIMENTAL or mode == 'unsupported', mode)
+    require(mode in EXPERIMENTAL or mode in ('unsupported', 'rebind'), mode)
     require(natural(initial['pid']) and initial['pid'] and initial['sequence'] == 1
             and initial['closed'] is False and final['closed'] is True and final['publication'] > initial['publication']
             and len(events) == final['sequence'], 'Incomplete fixture evidence')
     committed = mode not in REFUSALS
     check_rows(mode, initial, initial)
-    check_rows(mode, final, initial, reordered=mode == 'reorder', committed=committed)
+    moved = mode in ('reorder', 'rebind')
+    check_rows(mode, final, initial, reordered=moved, committed=committed)
     kinds = ['launch']
-    if mode == 'reorder':
+    if moved:
         kinds.append('reorder')
     if committed:
         kinds.append('write')
     kinds.append('quit')
     require([row['kind'] for row in events] == kinds, events)
+    if mode == 'rebind':
+        require(events[1].get('name_reads') == 4, 'Missing in-flight provider rebind')
     previous = 0
     for index, row in enumerate(events, 1):
         write = row['kind'] == 'write'
         require(row['pid'] == initial['pid'] and row['mode'] == mode and natural(row['sequence'])
                 and row['sequence'] == index and natural(row['ticks']) and row['ticks'] >= previous
-                and row['reordered'] is (mode == 'reorder' and index > 1)
+                and row['reordered'] is (moved and index > 1)
                 and row['slot'] == ((5 if mode == 'reorder' else 3) if write else -1)
                 and (write or row['key'] == -1), row)
         previous = row['ticks']
@@ -197,13 +201,15 @@ def trial(binary, executable, root, mode, report, *, warm):
                             and state['publication'] > initial['publication'])
         check_rows(mode, before, initial, reordered=mode == 'reorder')
         report['before'] = before
+        if mode == 'rebind':
+            (root / 'rebind').touch(exist_ok=False)
         data, response = client.execute(app, report['source'], allow_error=True)
         report['receipt'] = data
         require(data.get('app') == app and data.get('execution_id') not in report['observation_ids'], data)
         check_action(mode, data, response)
         first = wait_state(child, root, lambda state: mode in REFUSALS or state['writes'])
         after = wait_state(child, root, lambda state: state['publication'] > first['publication'])
-        check_rows(mode, after, initial, reordered=mode == 'reorder', committed=mode not in REFUSALS)
+        check_rows(mode, after, initial, reordered=mode in ('reorder', 'rebind'), committed=mode not in REFUSALS)
     except BaseException as error:
         report['failure'] = repr(error)
         raise
@@ -259,8 +265,12 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--installed-package', type=Path)
     parser.add_argument('--next-windows-uia', action='store_true')
+    parser.add_argument('--rebind-during-read', action='store_true',
+                        help='Only run the experimental fourth button name read rebind control')
     parser.add_argument('--repeat', type=int, default=1, help='trials per mode, alternating cold and warm')
     args = parser.parse_args()
+    if args.rebind_during_read and not args.next_windows_uia:
+        parser.error('--rebind-during-read requires --next-windows-uia')
     output = args.output.resolve()
     if args.compile_only:
         if args.next_windows_uia or args.installed_package or args.repeat != 1:
@@ -272,8 +282,11 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     binary = args.dtw.resolve()
     modes = EXPERIMENTAL if args.next_windows_uia else ('unsupported',)
+    if args.rebind_during_read:
+        modes = ('rebind',)
     report = {'artifact': artifact_identity(binary, args.installed_package), 'passed': False,
-              'scope': 'Owned WinForms button locator only. Rebind after observation, before a new lookup.',
+              'scope': 'Owned WinForms button locator only. Rebind on the fourth armed name read.'
+                       if args.rebind_during_read else 'Owned WinForms button locator only. Reorder before lookup.',
               'modes': modes, 'repeat': args.repeat, 'cases': []}
     try:
         executable = compile_fixture(output)

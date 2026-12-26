@@ -61,14 +61,27 @@ python -X utf8 .\ledger_probe.py --dtw '<default>\dtw.exe' --repeat 10 `
   --output '<new-ledger-refusal-directory>'
 python -X utf8 .\ledger_probe.py --dtw '<candidate>\dtw.exe' --repeat 10 `
   --next-windows-uia --output '<new-ledger-candidate-directory>'
+python -X utf8 .\ledger_probe.py --dtw '<candidate>\dtw.exe' --repeat 10 `
+  --next-windows-uia --rebind-during-read --output '<new-in-flight-directory>'
+python -X utf8 .\capture_preparation_probe.py --dtw '<default>\dtw.exe' `
+  --check-limits --output '<new-occlusion-directory>'
 ```
 
 The default must refuse the constrained click. The candidate tests unscoped
 ambiguity, the unique group, duplicate and missing groups, a missing child
 with a matching neighbor, a disabled control and a reordered list. Each
 trial checks the original control handles and the final state after quit.
-Reorder rebinds the original controls before a new lookup. It does not
-simulate replacement halfway through an invocation.
+Reorder rebinds the original controls before a new lookup.
+
+The separate `--rebind-during-read` control exchanges 137 and 139 on the
+fourth armed button name read. This is the final UIA proof on the tested
+WinForms provider. A different provider may make a different number of
+reads. Require the recorded rebind, `scope_changed` at the target stage,
+one `not_dispatched` and zero writes. A missing injection cannot pass.
+
+`--check-limits` checks both restricted MCP launches with the owned cover
+in front. Require an explicit preparation refusal and no PNG or foreground
+change, then run the ordinary capture and masked-pixel controls.
 
 Each mode alternates ten fresh fixtures, starting cold. The supervisor
 observes the original groups and buttons before arranging any change. For
@@ -77,10 +90,11 @@ first `exec` is the tested action. For a warm start the action follows those
 two reads on the same connection. The runner stops on a failure and retains
 the partial report. Unrun cases remain gaps.
 
-The experimental route requires a retained UIA group and button with
-native handles. After the last potentially blocking UIA checks it rechecks
+The experimental route requires a retained UIA group and button whose
+native HWND captions exactly match their UIA names. Missing or divergent
+captions fail closed. After the last potentially blocking UIA checks it rechecks
 the foreground root, owner PID, generations of all three handles, enabled
-state and group ancestry before Invoke. This reduces the dispatch race.
+state, group ancestry and both captions before Invoke. This reduces the dispatch race.
 Timing, unresponsive applications, foreground changes, native handle reuse
 and competing desktop input still need Windows evidence.
 

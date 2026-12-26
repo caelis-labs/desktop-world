@@ -49,7 +49,11 @@ fn process_limits_deny_occluded_capture_before_focus_or_retry() {
             .capture_errors
             .push_back(occluded());
         let reply = capture_script(&owner);
-        assert_code(&reply, code);
+        // The diagnostic script wraps host failures in a VM exception.
+        // The bridge and the retained capture step must agree on the denial.
+        assert_code(&reply, "script_exception");
+        assert_eq!(reply.data["script"]["failure"]["code"], code);
+        assert_eq!(reply.data["script"]["steps"][1]["error"]["code"], code);
         assert!(reply.image.is_none());
         assert_eq!(backend.0.captures.load(Ordering::SeqCst), 1);
         assert_eq!(backend.0.actions.load(Ordering::SeqCst), 0);

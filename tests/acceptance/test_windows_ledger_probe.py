@@ -22,10 +22,10 @@ def sample(mode):
                    key_downs=0, mouse_downs=0, writes=[], rows=rows)
     final = deepcopy(initial)
     events = [dict(kind='launch', slot=-1, key=-1)]
-    if mode == 'reorder':
+    if mode in ('reorder', 'rebind'):
         final['rows'][3], final['rows'][5] = final['rows'][5], final['rows'][3]
         final['reordered'] = True
-        events.append(dict(kind='reorder', slot=-1, key=-1))
+        events.append(dict(kind='reorder', slot=-1, key=-1, name_reads=4 if mode == 'rebind' else 0))
     if mode in ('normal', 'reorder'):
         slot = 5 if mode == 'reorder' else 3
         final['rows'][slot]['reviews'] = 1
@@ -34,7 +34,7 @@ def sample(mode):
     events.append(dict(kind='quit', slot=-1, key=-1))
     final.update(sequence=len(events), publication=10, closed=True)
     for index, row in enumerate(events, 1):
-        row.update(mode=mode, sequence=index, pid=1515, ticks=index, reordered=mode == 'reorder' and index > 1)
+        row.update(mode=mode, sequence=index, pid=1515, ticks=index, reordered=mode in ('reorder', 'rebind') and index > 1)
     return initial, final, events
 
 
@@ -101,6 +101,16 @@ class LedgerProbeTests(unittest.TestCase):
                 wrong = deepcopy(final)
                 wrong['rows'][3][field] = value
                 probe.check_journal('reorder', initial, wrong, events)
+
+    def test_inflight_rebind_requires_the_injection_and_zero_writes(self):
+        initial, final, events = sample('rebind')
+        probe.check_journal('rebind', initial, final, events)
+        for key in (137, 139):
+            with self.assertRaises(AssertionError):
+                probe.check_journal('rebind', initial, dict(final, writes=[key]), events)
+        events[1]['name_reads'] = 2
+        with self.assertRaises(AssertionError):
+            probe.check_journal('rebind', initial, final, events)
 
     def test_reject_duplicate_missing_late_and_forbidden_writes(self):
         initial, final, events = sample('normal')

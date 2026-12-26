@@ -952,6 +952,8 @@ fn nested_guard_never_leaks_into_legacy_or_disappears_on_validation() {
     let (server, ledger) = desk("normal");
     for (n,source) in [
         "await app.getByRole('button',{within:{role:'group',name:'Ledger 137',exact:false}}).click()",
+        "await app.getByRole('button',{name:' ',within:{role:'group',name:'Ledger 137'}}).click()",
+        "await app.getByRole('button',{name:'Reviewed\\0',within:{role:'group',name:'Ledger 137'}}).click()",
         "await app.getByRole('button',{within:{role:'group',name:'x'.repeat(257)}}).click()",
         "await app.getByRole('button',{within:{role:'group',name:'x',within:{}}}).click()",
         "await app.getByRole('button',{inWindow:{title:'Ledger desk',extra:true}}).click()",

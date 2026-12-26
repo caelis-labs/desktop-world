@@ -8,6 +8,7 @@ import time
 import unittest
 
 from next_recovery import Change, Grant, Session, SUMMARY, isolated_store, receipt
+from next_private import private_directory
 
 DRAFT = Change(app='local.drafts', key='Ledger 137', account='private account', action='save_draft',
                content='Confidential 中文🙂', source_app='local.notes', attachment='private attachment bytes',
@@ -265,7 +266,7 @@ class RecoveryTests(unittest.TestCase):
         ticket = self.start()
         self.host.disconnect()
         saved = self.db.record(*ticket)
-        self.assertFalse(self.db.path.parent.stat().st_mode & 0o077)
+        self.assertTrue(private_directory(self.db.path.parent))
         raw = self.db.path.read_bytes() + json.dumps(self.host.display(ticket)).encode()
         for value in (DRAFT.account, DRAFT.key, DRAFT.content, DRAFT.attachment, DRAFT.file_id, DRAFT.recipient):
             self.assertNotIn(value.encode(), raw)

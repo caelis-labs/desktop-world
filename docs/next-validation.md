@@ -28,7 +28,7 @@ shasum -a 256 "$run_root/default" "$run_root/pilot" "$run_root/instrumented"
 | 默认 | 原有操作，启动时限制 `--observe-only` 和 `--no-foreground` | 不启用新限定写、带核验写和受保护图像点击。两种限制目前都没有获准的写路线 |
 | `next-native` · macOS | AppKit 限定组、标题、点击、设值、等待、出现核验、语义框和帧保护。WKWebView 只按实际夹具验证 | 明确拒绝不可证明的祖先、页面、标题、输入条件或坐标。图像限单个未旋转显示器和可验证的无遮挡窗口 |
 | `next-native` · Linux X11 | 两个窗口的 AT-SPI 只读匹配 | 不能证明唯一匹配时拒绝。新限定写与原生 Wayland 保持关闭 |
-| `next-windows-uia` · Windows | WinForms 具名组内精确同名按钮的 UIA 试验 | 未取得 Windows 真机结果。限定编辑、跨窗口和新核验保持关闭 |
+| `next-windows-uia` · Windows | WinForms 具名组内精确同名按钮的 UIA 试验 | 要求组和按钮的原生 HWND 标题均可读且与各自的 UIA 名称完全一致。[单屏实测](next-acceptance.md#windows-uia)仅覆盖自有夹具。限定编辑、跨窗口和新核验保持关闭 |
 | `acceptance-trace` | Unix 私有目录中的阶段计数和执行关联 | 诊断版单独存放。默认无落盘，Windows 未提供对应的私有文件保护时不开启写入 |
 
 受限连接及核验未决后的被动读取不会用先前截图或空语义树触发自动取图。macOS 也会跳过需要读像素的窗口关联证明，受限时可能看不到委托菜单或面板。显式获准的截图仅限目标窗口。若保护框的对齐证明依赖其他窗口的透明度，受限连接无法完成这项证明，不能据此生成可点击坐标。
@@ -134,7 +134,7 @@ PY
 | 平台 | 另需验收 |
 | --- | --- |
 | macOS | [原 42 项](../tests/fixtures/computer-use-app/scenarios.json)、[新增 12 项](../tests/fixtures/ledger/cases.json)、真实桌面抢占、完整输入观察、混合缩放与不可变包。人工视觉、脚本与自主模型分列 |
-| Windows | [原生验收](../tests/acceptance/windows/README.md)与 `windows/ledger_probe.py`，默认运行拒绝对照。专用候选需加 `--next-windows-uia --repeat 10`。另验错误编辑器、系统面板、阻塞 UIA、100%/150% 双屏、非输入桌面和清理 |
+| Windows | [原生验收](../tests/acceptance/windows/README.md)与 `windows/ledger_probe.py`，默认运行拒绝对照。专用候选需加 `--next-windows-uia --repeat 10`，另设新目录增加 `--rebind-during-read` 验证派发前重排。另验错误编辑器、系统面板、阻塞 UIA、100%/150% 双屏、非输入桌面和清理 |
 | Linux | [X11 路线](linux-x11-validation.md)。`linux_atspi_pair_probe.py --binary … --output …` 在私有 Xvfb 中测试，默认构建加 `--disabled`。另验真实 KDE、受限环境、临时键位回收、Wayland 拒绝和断线 |
 
 [自主任务协议](next-agent-tasks.md)规定十个目标、各五组种子、允许的工具和独立判据。脚本、夹具自测、受控后端、交叉编译都不能代填自主实测。使用[冻结清单和双流复算](next-matrix.md)保留分母与证据缺口。按目标平台独立放行，有误投、重复写入、不明结果当作成功、未授权读写或未确认释放时停止放行。未经核实的运行不得替换原样本。

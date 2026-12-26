@@ -16,6 +16,7 @@ import time
 
 from current_task_metrics import model_admission
 from execution_evidence import check, identifier, image_pixels, natural
+from next_private import private_directory
 
 SUMMARY = 'dev.caelis.dtw/action-summary'
 LOCAL = {'review', 'fill_field', 'save_draft'}
@@ -88,6 +89,7 @@ class Journal:
 @contextmanager
 def isolated_store():
     with tempfile.TemporaryDirectory(prefix='dtw-host-recovery-') as private:
+        check(private_directory(Path(private)), 'private recovery directory required')
         yield Journal(private)
 
 

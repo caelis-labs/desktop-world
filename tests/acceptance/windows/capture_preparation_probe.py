@@ -29,6 +29,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dtw', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--check-limits', action='store_true',
+                        help='Check restricted MCP sessions before the ordinary focus control')
     args = parser.parse_args()
     require(os.name=='nt' and sys.flags.utf8_mode, 'Use Windows: python -X utf8')
     binary = args.dtw.resolve(strict=True)
@@ -80,6 +82,28 @@ def main():
         client.execute(b['app'], 'await app.focus();')
         wait(lambda:state(b)['foreground'] and not state(a)['foreground'])
         write(output/'occluded-before.json',{'A':state(a),'B':state(b)})
+        if args.check_limits:
+            for flag, code in [('--observe-only', 'observation_only'),
+                               ('--no-foreground', 'foreground_required')]:
+                limited = AppClient(binary, output/flag[2:], mcp_args=(flag,))
+                try:
+                    require(state(b)['foreground'] and not state(a)['foreground'], 'Cover lost foreground')
+                    denied, response = limited.execute(a['app'], 'await app.capture({full:true});',
+                                                       allow_error=True)
+                    failure = denied.get('failure', {})
+                    require(response.get('isError') is True and denied.get('error', {}).get('code') == code
+                            and failure.get('code') == code
+                            and failure.get('diagnostics', {}).get('stage') == 'prepare_focus'
+                            and not denied.get('effects', {}).get('focus_preparation')
+                            and not limited.metrics[-1]['image_count'], denied)
+                finally:
+                    summary['cleanup'].append(limited.close())
+                after_a, after_b = state(a), state(b)
+                require(after_b['foreground'] and not after_a['foreground']
+                        and unchanged(after_a) == unchanged(before_a) and unchanged(after_b) == unchanged(before_b),
+                        'Restricted capture changed foreground or business state')
+                summary['cases'].append({'name':flag[2:]+'-occluded', 'code':code,
+                                         'foreground_unchanged':True, 'business_effects_unchanged':True})
         capture = client.capture(a['app'], 'foreground-preparation')
         info = capture['view']['image']
         image_file = client.output/'foreground-preparation.png'

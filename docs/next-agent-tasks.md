@@ -4,7 +4,7 @@
 
 ## Reserve a first attempt
 
-Use one supervisor-owned run root (mode `0700` on POSIX), plan and source revision throughout the cohort. Freeze the plan and prepare the disposable fixtures before starting the timed trial. Either call `claim(plan, slot, root)` in a trusted host or run the following command once.
+Use one supervisor-owned run root, plan and source revision throughout the cohort. On POSIX, use mode `0700`. On Windows, the owner and all access grants on the root and reservation directories must be limited to the current user, LocalSystem and Administrators. Reparse points and unrecognized grants are rejected. Freeze the plan and prepare the disposable fixtures before starting the timed trial. Either call `claim(plan, slot, root)` in a trusted host or run the following command once.
 
 ```sh
 python3 tests/acceptance/next_agent_tasks.py \

@@ -10,6 +10,25 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 namespace DtwWindowsLedger {
+    // Opt-in fault injection only. A provider can pump messages and rebind
+    // a row even while its button still reports the original name.
+    sealed class RebindingButton : Button {
+        public Action OnNameRead;
+        protected override AccessibleObject CreateAccessibilityInstance() { return new Watch(this); }
+        sealed class Watch : Control.ControlAccessibleObject {
+            readonly RebindingButton button;
+            public Watch(RebindingButton owner) : base(owner) { button = owner; }
+            public override string Name {
+                get {
+                    if (button.OnNameRead != null) button.OnNameRead();
+                    return button.AccessibleName;
+                }
+                set { }
+            }
+            public override void DoDefaultAction() { button.PerformClick(); }
+        }
+    }
+
     sealed class Ledger : Form {
         readonly string root, mode;
         readonly int pid = Process.GetCurrentProcess().Id;
@@ -23,7 +42,7 @@ namespace DtwWindowsLedger {
         readonly Button[] buttons = new Button[7];
         readonly int[] handlesCreated = new int[7];
         bool ready, reordered, closed;
-        int sequence, publication, keyDowns, mouseDowns;
+        int sequence, publication, keyDowns, mouseDowns, nameReads;
 
         Ledger(string directory, string scenario) {
             root = directory;
@@ -44,11 +63,13 @@ namespace DtwWindowsLedger {
                 };
                 var panel = new Panel { Dock = DockStyle.Fill };
                 string label = mode == "neighbor" && keys[i] == 137 ? "Pending" : "Reviewed";
-                var button = buttons[i] = new Button {
-                    AccessibleName = label, Text = label, AccessibleRole = AccessibleRole.PushButton,
-                    Location = new Point(80, 2), Size = new Size(140, 30),
-                    Enabled = !(mode == "disabled" && keys[i] == 137)
-                };
+                var button = buttons[i] = mode == "rebind" && i == 3
+                    ? new RebindingButton { OnNameRead = ReadButtonName } : new Button();
+                button.AccessibleName = button.Text = label;
+                button.AccessibleRole = AccessibleRole.PushButton;
+                button.Location = new Point(80, 2);
+                button.Size = new Size(140, 30);
+                button.Enabled = !(mode == "disabled" && keys[i] == 137);
                 group.HandleCreated += delegate { handlesCreated[slot]++; };
                 button.HandleCreated += delegate { handlesCreated[slot]++; };
                 button.MouseDown += delegate { mouseDowns++; };
@@ -76,13 +97,25 @@ namespace DtwWindowsLedger {
             timer.Tick += delegate {
                 if (File.Exists(Path.Combine(root, "stop"))) { Close(); return; }
                 if (mode == "reorder" && !reordered && File.Exists(Path.Combine(root, "reorder"))) {
-                    // Rebind the existing controls without destroying either HWND.
-                    keys[3] = 139; keys[5] = 137;
-                    ApplyName(3); ApplyName(5);
-                    reordered = true;
-                    Record("reorder", -1);
+                    Reorder();
                 } else Publish();
             };
+        }
+
+        void ReadButtonName() {
+            string arm = Path.Combine(root, "rebind");
+            // Two discovery reads, preparation proof and final Invoke proof
+            // on the validated WinForms provider. Other providers may differ.
+            if (!reordered && File.Exists(arm) && ++nameReads == 4)
+                Reorder();
+        }
+
+        void Reorder() {
+            // Rebind the existing controls without destroying either HWND.
+            keys[3] = 139; keys[5] = 137;
+            ApplyName(3); ApplyName(5);
+            reordered = true;
+            Record("reorder", -1);
         }
 
         void ApplyName(int slot) {
@@ -93,7 +126,7 @@ namespace DtwWindowsLedger {
         void Record(string kind, int slot) {
             var entry = new {
                 pid, mode, kind, sequence = ++sequence, ticks = clock.ElapsedTicks,
-                slot, key = slot < 0 ? -1 : keys[slot], reordered
+                slot, key = slot < 0 ? -1 : keys[slot], reordered, name_reads = nameReads
             };
             File.AppendAllText(Path.Combine(root, "events.jsonl"), json.Serialize(entry) + "\n", utf8);
             Publish();

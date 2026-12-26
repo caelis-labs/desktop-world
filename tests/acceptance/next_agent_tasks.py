@@ -14,6 +14,7 @@ import time
 from current_task_metrics import model_admission
 from execution_evidence import check, identifier, natural
 from macos_ledger_probe import SUMMARY, check_journal, locator
+from next_private import private_directory
 from next_recovery import SUMMARY as ACTION_SUMMARY, action_receipt
 
 TEMPLATES = json.loads(Path(__file__).with_suffix('.json').read_text(encoding='utf-8'))
@@ -54,12 +55,11 @@ def private_slot(plan, slot, root):
     expected = dict(requirements(plan['config'])[slot], artifact='candidate')
     check(spec['task'] and digest(spec) == digest(expected), 'missing or changed task mapping')
     root = Path(root)
-    check(root.is_dir() and not root.is_symlink() and not root.stat().st_mode & 0o077, 'private run root required')
+    check(private_directory(root), 'private run root required')
     for part in (plan['plan_sha256'], spec['case']):
         root /= part
         root.mkdir(exist_ok=True, mode=0o700)
-        check(root.is_dir() and not root.is_symlink() and not root.stat().st_mode & 0o077,
-              'untrusted reservation directory')
+        check(private_directory(root), 'untrusted reservation directory')
     return root / f"{spec['index']}.json"
 
 

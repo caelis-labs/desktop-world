@@ -430,6 +430,7 @@ fn guarded_scene_capture_exposes_focus_denial_to_the_host() {
         assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 0);
         let result = crate::app_protocol::projection::execution(reply);
         assert!(result.is_error && result.image.is_none(), "{}", result.data);
+        assert_eq!(result.data["error"]["code"], code);
         assert_eq!(result.data["failure"]["code"], code);
         assert_eq!(
             result.data["failure"]["diagnostics"]["stage"],
