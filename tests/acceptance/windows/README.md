@@ -105,10 +105,15 @@ and competing desktop input still need Windows evidence.
 | `feature_audit.py` | Installed/running discovery and coverage, semantic IDs and selectors, clicks and pointer gestures, wheel effects, stale geometry, menus and modals, instance routing, composed layered pixels and automatic per-pixel tooltip readback, closing and starting apps, cancellation and retransmission |
 | `browser_feature_audit.py` | Delayed navigation readback, element IDs across filters, guarded typing, empty-field Unicode, selection replacement, terminal caret, literal label/U+FFFC content, multiline text, semantic save/click, both wheel axes, independently owned native Open dialog, Escape and normal browser quit |
 
-The WinForms fixture publishes atomic state and an event journal; the observer
-shares deletion so reading does not interfere with replacement. Business effects
-are checked against counters, exact UTF-8 saved bytes, physical foreground flags
-and screenshot pixels. Browser effects come from the page's independent HTTP
+The WinForms fixture publishes atomic state and an event journal. For live
+inspection, `windows.transport.read` opens `state.json` with `FILE_SHARE_DELETE`.
+Other readers can block the fixture's next atomic replacement if they omit
+that sharing mode. Business effects are checked against counters, exact UTF-8
+saved bytes, physical foreground flags and screenshot pixels.
+For the two-instance stacking check the foreground
+fixture can activate its peer after verifying the peer's executable and title.
+Both foreground flags must agree before checking the reported order and pixels.
+Browser effects come from the page's independent HTTP
 journal, with a read-only Win32 proof for its native file dialog. Dispatch or an
 image signature alone never passes an effect assertion.
 
@@ -127,6 +132,8 @@ The source checkout also contains the Windows native shell of the shared
 lifecycle. `computer_use_probe.py` checks cold input, dense focused discovery,
 Unicode commit, exact long-text UTF-16 paging, stale reads, checkbox, read-only
 menu, same-instance modal sequences and real Open/Save/overwrite cancellation.
+N04 replaces the read-only text field's HWND after paging while retaining its
+name and text. The new observation must return a new ID and reject the old one.
 Unselected scenarios remain `not_run`; this is a direct-script core, not the
 complete macOS benchmark or model image-channel acceptance.
 
@@ -136,8 +143,10 @@ python -X utf8 tests/acceptance/windows/observe_run.py --observer C:\Temp\dtw-ob
 ```
 
 Use `computer_use_probe.py --protocol-only` for the delayed native form.
-It checks view shapes, reuse of IDs after filtered reads, delayed readback, a title
-wait with an owned titleless overlay, and one independent submission. Separate
+Repeated dense views may change only the traversal cursor. A repeated complete
+query must return `unchanged`. The probe also checks reuse of IDs after filtered
+reads, delayed readback, a title wait with an owned titleless overlay, and one
+independent submission. Separate
 wrong-field and dropped-character cases must both stop before Enter. A fixture
 checkbox verifies image fractions through physical
 pointer input. The same fixture and scripts run under DSH ACP with

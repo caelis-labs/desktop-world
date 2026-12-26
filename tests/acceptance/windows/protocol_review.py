@@ -76,6 +76,18 @@ def direct(execute, state):
     full = execute("await app.look();")
     require(full["view"]["kind"] == "full", full)
     unchanged = execute("await app.look();")
+    first = full["view"].get("semantics", {})
+    if first.get("next"):
+        # A new dense traversal must publish its own single-use cursor.
+        # Only that cursor may differ. Check unchanged on a complete query.
+        second = unchanged["view"].get("semantics", {})
+        require(second.get("next") and second["next"] != first["next"]
+                and unchanged["view"] == {"kind": "delta", "semantics": dict(first, next=second["next"])},
+                unchanged)
+        narrow = "await app.look({role:'button',text:'Load review form'});"
+        baseline = execute(narrow)
+        require(baseline["view"]["semantics"]["complete"] is True, baseline)
+        unchanged = execute(narrow)
     require(unchanged["view"] == {"kind": "unchanged"}, unchanged)
     small = execute("const v=await app.look({role:'button',text:'Load review form'}); return v.elements.length;")
     require(small["result"] == 1 and "view" not in small, small)

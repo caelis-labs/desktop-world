@@ -60,6 +60,7 @@ namespace DtwWindowsSmoke {
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
         [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
         [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
@@ -274,6 +275,17 @@ namespace DtwWindowsSmoke {
             increment.Location = new Point(12, 145 + controlOffset);
             layoutSequence = requested;
             if (command.ContainsKey("activate") && command["activate"] == 1) { BringToFront(); Activate(); }
+            // Only the foreground fixture may hand off to a second instance
+            // of this exact test executable. Never activate a supplied HWND.
+            int peerPid;
+            if (command.TryGetValue("foreground_peer", out peerPid) && GetForegroundWindow() == Handle) {
+                using (var peer = Process.GetProcessById(peerPid)) {
+                    if (!String.Equals(peer.MainModule.FileName, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)
+                        || peer.MainWindowTitle != "DTW Windows Smoke " + (label == "A" ? "B" : "A"))
+                        throw new InvalidOperationException("Unexpected foreground fixture");
+                    SetForegroundWindow(peer.MainWindowHandle);
+                }
+            }
             Record("supervisor_layout", command);
         }
         object ControlBounds(Control control) {
@@ -417,7 +429,11 @@ namespace DtwWindowsSmoke {
         readonly UTF8Encoding utf8=new UTF8Encoding(false);
         readonly JavaScriptSerializer json=new JavaScriptSerializer();
         readonly TextBox editor=new TextBox();
-        readonly TextBox reference=new TextBox();
+        sealed class ReferenceBox : TextBox {
+            public void RenewHandle() { RecreateHandle(); }
+        }
+        readonly ReferenceBox reference=new ReferenceBox();
+        bool referenceRenewed;
         readonly CheckBox reviewed=new CheckBox();
         readonly Timer timer=new Timer();
         int commits,checkpoint,checks,opens,saves;
@@ -482,7 +498,12 @@ namespace DtwWindowsSmoke {
             Shown+=delegate{ready=true;editor.Focus();Event("ready");Publish();};
             FormClosed+=delegate{timer.Stop();Event("quit");};
             timer.Interval=30;timer.Tick+=delegate{
-                if(File.Exists(Path.Combine(root,"stop"))||File.Exists(Path.Combine(root,"command"))){Close();return;}Publish();
+                if(File.Exists(Path.Combine(root,"stop"))||File.Exists(Path.Combine(root,"command"))){Close();return;}
+                if(!referenceRenewed && File.Exists(Path.Combine(root,"renew-reference"))) {
+                    reference.RenewHandle();
+                    referenceRenewed=true;
+                }
+                Publish();
             };timer.Start();
         }
         void BuildProtocolReview() {
@@ -564,6 +585,7 @@ namespace DtwWindowsSmoke {
                     pointer=new[]{physical.X,physical.Y};
             }
             File.WriteAllText(temporary,json.Serialize(new{pid=Process.GetCurrentProcess().Id,ready=ready,modal=modal,hwnd=Handle.ToInt64(),
+                reference_hwnd=reference.Handle.ToInt64(),reference_renewed=referenceRenewed,
                 text=editor.Text,saved=saved,commits=commits,checkpoint=checkpoint,reviewed=reviewed.Checked,checks=checks,opens=opens,saves=saves,
                 review=reviewCode==null?null:new{loads=formLoads,ready=formReady,dropped_keys=droppedKeys,
                     submissions=formSubmissions,submitted_code=submittedCode,visible_value=reviewCode.Text,pointer=pointer},

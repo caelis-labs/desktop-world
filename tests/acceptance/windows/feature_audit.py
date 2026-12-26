@@ -42,6 +42,15 @@ def main():
     def state(directory=root):
         return wait_state(directory, lambda s: True)
 
+    def arrange(directory, **options):
+        sequence = state(directory)['layout_sequence'] + 1
+        command = dict(sequence=sequence, window_offset=12 if directory == root else -246,
+                       control_offset=0, **options)
+        temporary = directory / 'layout.tmp'
+        temporary.write_text(json.dumps(command), encoding='utf-8')
+        temporary.replace(directory / 'layout.json')
+        return wait_state(directory, lambda s: s['layout_sequence'] == sequence)
+
     def execute(source, target=None, allow_error=False):
         return client.execute(target or app, source, allow_error=allow_error)[0]
 
@@ -141,8 +150,7 @@ def main():
         record(stage, result)
         stage = 'stale_geometry'
         old = pad('before-stale')
-        (root / 'layout.json').write_text(json.dumps({'sequence':1,'window_offset':12,'control_offset':0}))
-        wait_state(root, lambda s: s['layout_sequence'] == 1)
+        arrange(root)
         rejected = execute('await app.click(' + json.dumps(old) + ');', allow_error=True)
         require(rejected.get('error', {}).get('code') == 'stale_scene', rejected)
         record(stage, rejected)
@@ -192,12 +200,16 @@ def main():
             attempts.append({'look_top':looked['view']['windows'][0]['title'], 'click':clicked})
         record(stage, attempts)
         stage = 'multi_instance_global_order_and_pixels'
-        for directory, sequence, offset, expected in [(other,1,-246,'B'), (root,2,12,'A')]:
-            (directory / 'layout.json').write_text(json.dumps({'sequence':sequence,'window_offset':offset,'control_offset':0,'activate':1}))
-            # This is an owned stacking setup, not business keyboard input.
-            # Form.Activate may be refused by foreground locking; the actual
-            # global order and physical/composite pixels below are the oracle.
-            setup = wait_state(directory, lambda s, sequence=sequence: s['layout_sequence'] == sequence)
+        for directory, peer, expected in [(other, root, 'B'), (root, other, 'A')]:
+            # A background Form.Activate can be denied by Windows. Establish
+            # stacking from the foreground peer, then verify it independently
+            # before asking DTW for the order and composited pixels.
+            setup = arrange(directory)
+            if not setup['foreground']:
+                wait_state(peer, lambda s: s['foreground'])
+                arrange(peer, foreground_peer=setup['pid'])
+            setup = wait_state(directory, lambda s: s['foreground'])
+            wait_state(peer, lambda s: not s['foreground'])
             view = capture('front-' + expected)
             require(view['view']['windows'][0]['title'].endswith(expected), view)
             desktop = {'x':300, 'y':300}
