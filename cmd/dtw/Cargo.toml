@@ -12,6 +12,12 @@ path = "src/main.rs"
 [[example]]
 name = "native_checkpoint"
 
+[features]
+# Supervised trials only. Distribution builds omit these features.
+acceptance-trace = []
+next-native = []
+next-windows-uia = []
+
 [dependencies]
 rquickjs = { version = "=0.14.0", default-features = false, features = ["std"] }
 base64 = "0.22.1"

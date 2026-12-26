@@ -135,16 +135,64 @@ Run the probes on the managed executable. Use the Python interpreter with the
 distribution's GTK 3 GI bindings. AT-SPI also needs D-Bus, its activation
 environment helper and the installed registry. Install xmodmap for the private
 Unicode insertion, spare exhaustion and keyboard restoration checks. The
-lifecycle probe compiles a
-small native X11 fixture and registers it in a private XDG directory. Both use
+lifecycle probe uses a C compiler and libc headers to build a small native
+X11 fixture and registers it in a private XDG directory. Both use
 private Xvfb/Openbox (or KWin) displays.
 
 ```sh
 python3 tests/acceptance/linux_atspi_probe.py \
   --binary "$binary" --output "$run/atspi" > "$run/atspi.jsonl"
+python3 tests/acceptance/linux_atspi_probe.py --scoped-refusal-only \
+  --binary "$binary" --output "$run/refusal" > "$run/refusal.jsonl"
 python3 tests/acceptance/linux_lifecycle_probe.py \
   --binary "$binary" --artifacts "$run/lifecycle" > "$run/lifecycle.jsonl"
 ```
+
+The separate `--scoped-refusal-only` experiment uses one GTK document and
+then opens a second owned document with identical button and editor names.
+In the default build the two-window observation must retain
+`atspi_window_unproven` with no eligible elements. On each layout, group and named-window click/setValue
+must return `unsupported_capability` before preparation or delivery. The GTK
+loop publishes independent counters for changes to either editor, key events
+and clicks. A changed X11 keymap also fails this experiment. A pass records
+refusal on the private Xvfb instance. It leaves native grouped writes, real
+KDE layouts and physical input isolation unverified.
+
+Run the paired read experiment against **both** binaries. Set `candidate`
+to the isolated `next-native` build. Select the expected behavior before
+launching the probe. The opt-in GTK read must identify each sibling by its
+own title and geometry, expose no actions and reject ambiguous pairings.
+Both roots must still correspond to the original X11 inventory. The proof
+compares both XIDs and lifetimes, the owning process instance, exact titles
+and client geometry. An internally consistent later pair cannot replace the
+original binding. The probe audits each request and its receipt, including
+the warm-up, readback and expected refusal. An unknown outcome fails the run.
+
+Try a plain button locator and a field locator while both windows are open.
+Both writes must stop before dispatch. A selector write on the experimental
+provider requires the same single window at the initial inventory and on
+both sides of each read. If one window goes away, a pending selector cannot
+switch to the remaining window. A fresh call after a new observation may
+use the single-window contract. The provider checks the original ancestry
+and the X11 inventory again after the metadata reads and before mutation.
+These checks do not make separate D-Bus and X11 calls atomic. Neither flag
+nor a successful read enables group or window scoped writes.
+
+```sh
+python3 tests/acceptance/linux_atspi_pair_probe.py --disabled --repeat 20 \
+  --binary "$binary" --output "$run/pair-default"
+python3 tests/acceptance/linux_atspi_pair_probe.py --repeat 20 \
+  --binary "$candidate" --output "$run/pair"
+python3 tests/acceptance/linux_atspi_probe.py --next-native --scoped-refusal-only \
+  --binary "$candidate" --output "$run/refusal-next"
+```
+
+`--repeat` is the total count. Each trial gets a new Xvfb display, D-Bus
+session, GTK fixture and MCP connection. A warm trial makes an extra
+read-only query on its own connection after discovery. The OS cache is
+unchanged. Check `summary.json` for all twenty trials, ten of each start.
+Both builds must leave the editors, keymap and click counts unchanged.
+The two-trial CI check covers one of each start.
 
 The AT-SPI probe checks native reads, editable text readback and button events.
 It exercises split-surrogate offsets, protected fields and multiple-window

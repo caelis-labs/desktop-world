@@ -1,7 +1,11 @@
-//! AT-SPI semantics for a single, independently identified X11 window.
+//! Single-window AT-SPI actions and optional, read-only paired X11 discovery.
 use super::*;
+#[path = "window_pair.rs"]
+mod window_pair;
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
+use window_pair::{AccessibleWindow, Binding};
+pub(super) use window_pair::{Client, Inventory};
 use zbus::{
     address::Transport,
     blocking::{connection::Builder, Connection, Proxy},
@@ -86,7 +90,7 @@ struct Observed {
 pub(super) struct Query {
     target: WindowTarget,
     connection: Connection,
-    root: Node,
+    root: Binding<Node>,
     expires: Instant,
     elements: Vec<Observed>,
 }
@@ -155,6 +159,10 @@ fn children(connection: &Connection, node: &Node) -> Result<Vec<Node>, Error> {
     proxy(connection, node, ACCESSIBLE)?
         .call("GetChildren", &())
         .map_err(failed)
+}
+
+fn parent(connection: &Connection, node: &Node) -> Result<Node, Error> {
+    Node::try_from(property(connection, node, ACCESSIBLE, "Parent")?).map_err(failed)
 }
 
 fn name(connection: &Connection, node: &Node) -> Result<String, Error> {
@@ -252,26 +260,202 @@ fn is_descendant(
         if cursor.0 != root.0 {
             break;
         }
-        cursor =
-            Node::try_from(property(connection, &cursor, ACCESSIBLE, "Parent")?).map_err(failed)?;
+        cursor = parent(connection, &cursor)?;
     }
     Err(Error::StaleObservation)
 }
 
 impl Store {
-    fn atspi_root(
+    // On the inventory path, consume the exact title, client bounds and frame
+    // used for the public row. Re-reading those fields here could already see
+    // a different document. Neither a title preview nor WM_NAME is a proof.
+    pub(super) fn pair_snapshot(
+        &mut self,
+        target: &WindowTarget,
+        attrs: &GetWindowAttributesReply,
+        title: &GetPropertyReply,
+        bounds: Bounds,
+        frame: u32,
+    ) -> Result<Client, Error> {
+        let id = u32::try_from(target.native_id).map_err(failed)?;
+        if attrs.map_state != MapState::VIEWABLE
+            || attrs.class != WindowClass::INPUT_OUTPUT
+            || attrs.override_redirect
+            || self.property(id, "WM_TRANSIENT_FOR")?.type_ != 0
+            || title.type_ != self.atom("UTF8_STRING")?
+            || title.format != 8
+            || title.bytes_after != 0
+        {
+            return Err(unproven());
+        }
+        let rect = |b: Bounds| {
+            [
+                i32::from(b.x),
+                i32::from(b.y),
+                i32::from(b.w),
+                i32::from(b.h),
+            ]
+        };
+        Ok(Client {
+            owner: (target.app.pid, target.app.generation),
+            window: (id, target.generation),
+            frame,
+            title: std::str::from_utf8(&title.value)
+                .map_err(|_| unproven())?
+                .to_owned(),
+            bounds: rect(bounds),
+            frame_bounds: rect(self.bounds(frame)?),
+        })
+    }
+
+    // Both windows must have been registered in a complete X11 inventory.
+    // This read never creates a window marker or selects a new incarnation.
+    fn paired_client(&mut self, app: &AppInstance, id: u32) -> Result<Client, Error> {
+        let target = self
+            .windows
+            .get(&u64::from(id))
+            .cloned()
+            .ok_or_else(unproven)?;
+        if &target.app != app || self.validate(&target)? != id {
+            return Err(Error::TargetChanged);
+        }
+        let attrs = self
+            .conn
+            .get_window_attributes(id)
+            .map_err(failed)?
+            .reply()
+            .map_err(failed)?;
+        let title = self.property(id, "_NET_WM_NAME")?;
+        let frame = self.frame(id)?;
+        let bounds = self.bounds(id)?;
+        let current = self.pair_snapshot(&target, &attrs, &title, bounds, frame)?;
+        if !self
+            .atspi_inventory
+            .get(&app.pid)
+            .is_some_and(|listed| listed.contains_client(&current))
+        {
+            self.atspi_inventory.remove(&app.pid);
+            return Err(unproven());
+        }
+        Ok(current)
+    }
+
+    fn paired_roots(
         &mut self,
         connection: &Connection,
         target: &WindowTarget,
+        application: Node,
+        owned: Vec<u32>,
+        roots: Vec<Node>,
         until: Instant,
-    ) -> Result<Node, Error> {
+    ) -> Result<Binding<Node>, Error> {
+        if roots.len() != 2 || owned.len() != 2 {
+            return Err(unproven());
+        }
+        let mut clients = Vec::new();
+        for id in owned {
+            check(until)?;
+            clients.push(self.paired_client(&target.app, id)?);
+        }
+        let mut accessible = Vec::new();
+        for node in roots {
+            check(until)?;
+            if node.0 != application.0
+                || parent(connection, &node).map_err(|_| unproven())? != application
+            {
+                return Err(unproven());
+            }
+            let object = proxy(connection, &node, ACCESSIBLE)?;
+            let role: u32 = object.call("GetRole", &()).map_err(|_| unproven())?;
+            let flags = state(connection, &node).map_err(|_| unproven())?;
+            let interfaces: Vec<String> =
+                object.call("GetInterfaces", &()).map_err(|_| unproven())?;
+            drop(object);
+            if role != FRAME
+                || !has(flags, SHOWING)
+                || !has(flags, VISIBLE)
+                || !interfaces.iter().any(|v| v == "org.a11y.atspi.Component")
+            {
+                return Err(unproven());
+            }
+            let (x, y, w, h): (i32, i32, i32, i32) =
+                proxy(connection, &node, "org.a11y.atspi.Component")?
+                    .call("GetExtents", &(0u32,))
+                    .map_err(|_| unproven())?;
+            accessible.push(AccessibleWindow {
+                title: name(connection, &node).map_err(|_| unproven())?,
+                node,
+                bounds: [x, y, w, h],
+            });
+        }
+        // Bracket D-Bus reads with a second complete EWMH/XRes census. A
+        // valid target stamp alone says nothing about a disappearing peer.
+        let list = self.clients()?;
+        let owned = inventory::owned_windows(list, target.app.pid, |id| {
+            check(until)?;
+            self.owner(id)
+        })?;
+        if owned.len() != clients.len() {
+            return Err(unproven());
+        }
+        for initial in &clients {
+            check(until)?;
+            if !owned.contains(&initial.window.0)
+                || self.paired_client(&target.app, initial.window.0)? != *initial
+            {
+                return Err(unproven());
+            }
+        }
+        let proof = Binding::pair(
+            application,
+            (target.app.pid, target.app.generation),
+            (
+                u32::try_from(target.native_id).map_err(failed)?,
+                target.generation,
+            ),
+            clients,
+            accessible,
+        )
+        .ok_or_else(unproven)?;
+        self.check_session()?;
+        check(until)?;
+        Ok(proof)
+    }
+
+    fn atspi_owned_windows(
+        &mut self,
+        target: &WindowTarget,
+        until: Instant,
+    ) -> Result<(u32, Vec<u32>), Error> {
         let window = self.validate(target)?;
         let clients = self.clients()?;
         let owned = inventory::owned_windows(clients, target.app.pid, |window| {
             check(until)?;
             self.owner(window)
         })?;
-        if owned != [window]
+        // A lost peer must not downgrade a listed pair to an actionable
+        // single-window observation, or vice versa. Require a new list first.
+        if cfg!(feature = "next-native")
+            && !self
+                .atspi_inventory
+                .get(&target.app.pid)
+                .is_some_and(|listed| listed.same_members(&owned))
+        {
+            self.atspi_inventory.remove(&target.app.pid);
+            return Err(unproven());
+        }
+        Ok((window, owned))
+    }
+
+    fn atspi_root(
+        &mut self,
+        connection: &Connection,
+        target: &WindowTarget,
+        until: Instant,
+    ) -> Result<Binding<Node>, Error> {
+        let (window, owned) = self.atspi_owned_windows(target, until)?;
+        let pair = cfg!(feature = "next-native") && owned.len() == 2 && owned.contains(&window);
+        if (!pair && owned != [window])
             || self
                 .conn
                 .get_window_attributes(window)
@@ -302,6 +486,9 @@ impl Store {
         for app in apps {
             check(until)?;
             if !app.0.starts_with(':') {
+                if pair {
+                    return Err(unproven());
+                }
                 continue;
             }
             let pid: zbus::Result<u32> =
@@ -317,6 +504,9 @@ impl Store {
             )
         })?;
         let mut roots = children(connection, &app).map_err(|_| unproven())?;
+        if pair {
+            return self.paired_roots(connection, target, app, owned, roots, until);
+        }
         if roots.len() != 1 || roots[0].0 != app.0 {
             return Err(unproven());
         }
@@ -360,7 +550,7 @@ impl Store {
         }
         self.validate(target)?;
         check(until)?;
-        Ok(root)
+        Ok(Binding::Single(root))
     }
 
     pub(super) fn observe_atspi(
@@ -379,21 +569,39 @@ impl Store {
         let needle = query["text"].as_str().map(str::to_lowercase);
         let role = query["role"].as_str();
         let connection = bus()?;
-        let root = self.atspi_root(&connection, &target, until)?;
-        let mut queue = VecDeque::from(children(&connection, &root)?);
+        let binding = self.atspi_root(&connection, &target, until)?;
+        let root = binding.root();
+        let paired = !binding.single_window();
+        let descendants = children(&connection, root)?;
+        if paired && descendants.len() > MAX_NODES {
+            return Err(unproven());
+        }
+        let mut queue: VecDeque<_> = descendants
+            .into_iter()
+            .map(|node| (node, paired.then(|| root.clone())))
+            .collect();
         let mut visited = HashSet::new();
         let mut elements = Vec::new();
         let mut rows = Vec::new();
         let mut gap = None;
-        while let Some(node) = queue.pop_front() {
+        while let Some((node, expected_parent)) = queue.pop_front() {
             check(until)?;
             if visited.len() == MAX_NODES || queue.len() >= MAX_NODES {
                 gap = Some("node_limit");
                 break;
             }
             if node.0 != root.0 || !visited.insert(node.clone()) {
+                if paired {
+                    return Err(unproven());
+                }
                 gap = Some("unproven_descendant");
                 continue;
+            }
+            if let Some(expected) = expected_parent {
+                let actual = parent(&connection, &node).map_err(|_| unproven())?;
+                if !binding.accepts_child(&node, &expected, &actual) {
+                    return Err(unproven());
+                }
             }
             let (data, children) = match metadata(&connection, &node)
                 .and_then(|data| children(&connection, &node).map(|children| (data, children)))
@@ -404,7 +612,14 @@ impl Store {
                     continue;
                 }
             };
-            queue.extend(children);
+            if paired && children.len() > MAX_NODES.saturating_sub(queue.len()) {
+                return Err(unproven());
+            }
+            queue.extend(
+                children
+                    .into_iter()
+                    .map(|child| (child, paired.then(|| node.clone()))),
+            );
             let Some(data) = data else { continue };
             let role_name = data.role_name();
             let label = if data.name.is_empty() {
@@ -423,15 +638,23 @@ impl Store {
                 gap = Some("element_limit");
                 break;
             }
-            rows.push(json!({"id":elements.len() as u64 + 1,"label":label,"role":role_name,
-                "name":data.name,"enabled":data.enabled,"focused":data.focused,"actions":data.actions()}));
+            let actions = if paired { vec![] } else { data.actions() };
+            rows.push(
+                json!({"id":elements.len() as u64 + 1,"label":label,"role":role_name,
+                "name":data.name,"enabled":data.enabled,"focused":data.focused,"actions":actions}),
+            );
             elements.push(Observed {
                 node,
                 metadata: data,
                 revision: None,
             });
         }
-        if self.atspi_root(&connection, &target, until)? != root {
+        if paired {
+            for item in &elements {
+                is_descendant(&connection, &item.node, root, until)?;
+            }
+        }
+        if self.atspi_root(&connection, &target, until)? != binding {
             return Err(Error::TargetChanged);
         }
         // A new semantic query replaces only this window's prior semantic binding.
@@ -445,7 +668,7 @@ impl Store {
             Query {
                 target: target.clone(),
                 connection,
-                root,
+                root: binding,
                 expires: Instant::now() + Duration::from_secs(15),
                 elements,
             },
@@ -454,6 +677,21 @@ impl Store {
             json!({"target":target_json(&target),"binding":token,"elements":rows,
             "discovery":{"has_more":false,"complete":gap.is_none(),"reason":gap,"visited":visited.len()}}),
         )
+    }
+
+    fn verify_query_root(&mut self, query: &Query, until: Instant) -> Result<(), Error> {
+        match self.atspi_root(&query.connection, &query.target, until) {
+            Ok(current) if current == query.root => Ok(()),
+            Ok(_) => Err(Error::StaleObservation),
+            // Unlike an initial look, a text page belongs to an already
+            // proven pair. Losing either proof invalidates the old binding.
+            Err(Error::NativeFailure { code, .. })
+                if !query.root.single_window() && code == "atspi_window_unproven" =>
+            {
+                Err(Error::StaleObservation)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn verify_element(
@@ -467,10 +705,8 @@ impl Store {
             return Err(Error::StaleObservation);
         }
         let observed = query.elements.get(element).ok_or(Error::ElementNotFound)?;
-        if self.atspi_root(&query.connection, target, until)? != query.root {
-            return Err(Error::StaleObservation);
-        }
-        is_descendant(&query.connection, &observed.node, &query.root, until)
+        self.verify_query_root(query, until)?;
+        is_descendant(&query.connection, &observed.node, query.root.root(), until)
             .map_err(|_| Error::StaleObservation)?;
         let current = metadata(&query.connection, &observed.node)
             .map_err(|_| Error::StaleObservation)?
@@ -505,6 +741,12 @@ impl Store {
             let value = text(&query.connection, &query.elements[element].node)?;
             if !self.verify_element(&target, &query, element, until)?.text {
                 return Err(Error::StaleObservation);
+            }
+            // The final descendant and metadata calls can themselves block
+            // while either window changes. Reconfirm both before publishing
+            // any text, including a continued page.
+            if !query.root.single_window() {
+                self.verify_query_root(&query, until)?;
             }
             let observed = &mut query.elements[element];
             let revision: [u8; 32] = Sha256::digest(value.as_bytes()).into();
@@ -541,6 +783,9 @@ impl Store {
                 .semantics
                 .remove(string(request, "binding")?)
                 .ok_or(Error::StaleObservation)?;
+            if !query.root.single_window() {
+                return Err(Error::UnsupportedCapability);
+            }
             let operation = string(request, "operation")?;
             let _lease = Lease::acquire(until)?;
             let current = self.verify_element(&target, &query, element, until)?;
@@ -552,6 +797,14 @@ impl Store {
                     .contains(&operation)
             {
                 return Err(missing_interface());
+            }
+            // Metadata crosses multiple D-Bus calls. Do not trust the
+            // ancestry and window inventory from before those calls.
+            is_descendant(&query.connection, node, query.root.root(), until)
+                .map_err(|_| Error::StaleObservation)?;
+            let (window, owned) = self.atspi_owned_windows(&target, until)?;
+            if owned != [window] || query.expires <= Instant::now() {
+                return Err(Error::StaleObservation);
             }
             self.check_session()?;
             let _mutation = worker::begin(until)?;
@@ -619,8 +872,16 @@ impl Store {
     }
 
     pub(super) fn retire_atspi(&mut self) {
-        self.semantics
-            .retain(|_, query| query.expires > Instant::now());
+        // A known change, even if subsequently reversed, ends an old pair.
+        // Never resurrect its text continuation from a later matching list.
+        self.semantics.retain(|_, query| {
+            query.expires > Instant::now()
+                && (!cfg!(feature = "next-native")
+                    || query.root.still_listed(
+                        self.atspi_inventory.get(&query.target.app.pid),
+                        query.target.native_id,
+                    ))
+        });
     }
 }
 

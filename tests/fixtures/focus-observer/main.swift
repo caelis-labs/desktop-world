@@ -52,9 +52,12 @@ final class FocusObserver {
     }
     func record(_ kind: String, activation: NSRunningApplication? = nil) {
         guard !stopped else { return }
+        let start = DispatchTime.now().uptimeNanoseconds / 1_000
         let observedPID = foreground.current()
         let pid = activation?.processIdentifier ?? observedPID
         var row: [String: Any] = ["unix_ms": Date().timeIntervalSince1970 * 1_000, "kind": kind, "focus_source": "window_server_psn", "frontmost_pid": observedPID as Any? ?? NSNull()]
+        row["at_us"] = start
+        row["until_us"] = DispatchTime.now().uptimeNanoseconds / 1_000
         if kind == "activation" { row["observed_frontmost_pid"] = observedPID as Any? ?? NSNull(); row["activation_pid"] = pid as Any? ?? NSNull() }
         if observedPID == nil { row["error"] = "frontmost_application_unavailable" }
         else if kind == "activation", activation == nil { row["error"] = "activation_application_unavailable" }
@@ -107,9 +110,13 @@ guard CommandLine.arguments.count == 2 else {
 }
 do {
     let observer = try FocusObserver(path: CommandLine.arguments[1])
+    let sampling = ProcessInfo.processInfo.beginActivity(
+        options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+        reason: "Sample foreground changes during an owned desktop acceptance run")
     observer.start()
     if !observer.stopped { CFRunLoopRun() }
     observer.close()
+    ProcessInfo.processInfo.endActivity(sampling)
     exit(observer.exitCode)
 } catch {
     FileHandle.standardError.write(Data(("focus observer: \(error.localizedDescription)\n").utf8)); exit(1)

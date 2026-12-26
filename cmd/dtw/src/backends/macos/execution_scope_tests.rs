@@ -3,6 +3,7 @@ use super::*;
 
 fn backend(code: &str) -> NativeBackend {
     NativeBackend {
+        passive_reads: false,
         worker: Arc::new(
             Worker::spawn(std::path::Path::new("python3"), &["-u", "-c", code]).unwrap(),
         ),
@@ -57,6 +58,81 @@ fn input(need_foreground: bool) -> Value {
     thread_local! { static GENERATION: u64 = unique_generation(); }
     json!({"operation":"keypress", "target":{"app":{"pid":std::process::id(),"generation":GENERATION.with(|v|*v)},"native_id":9},
         "need_foreground":need_foreground})
+}
+
+#[test]
+fn passive_supervisor_never_reserves_input_launches_or_prepares_focus() {
+    let mut backend = backend(
+        r#"import json,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ assert r['operation'] in ('catalog','end_execution')
+ result={'ended':True} if r['operation']=='end_execution' else {'apps':[]}
+ print(json.dumps({'request_id':r['request_id'],'result':result}),flush=True)
+"#,
+    );
+    backend.passive_reads = true;
+    let poll = || Ok(Duration::from_secs(3));
+    let call = CallContext { poll: &poll };
+    for mut request in [input(false), input(true)] {
+        for op in ["focus_app", "keypress", "press", "set_value", "quit_app"] {
+            request["operation"] = json!(op);
+            let outcome = backend.action(request.clone(), &call);
+            assert_eq!(outcome.dispatch, DispatchState::NotDispatched);
+            assert_eq!(outcome.error, Some(passive_denial()));
+        }
+        request["operation"] = json!("click");
+        assert_eq!(
+            backend.scene_rpc(request, &call),
+            Err((passive_denial(), false))
+        );
+    }
+    let launch = backend.launch_application("example.app", &call);
+    assert_eq!(launch.outcome.dispatch, DispatchState::NotDispatched);
+    assert_eq!(launch.outcome.error, Some(passive_denial()));
+    assert_eq!(
+        backend.rpc(json!({"operation":"prepare_foreground"}), &call),
+        Err((passive_denial(), false))
+    );
+    assert!(backend.script_input.lock().unwrap().leases.is_empty());
+    assert!(!backend.foreground_active.load(Ordering::Acquire));
+    assert_eq!(backend.cursor_operation.load(Ordering::Acquire), 0);
+    assert!(backend.catalog(Duration::from_secs(3)).unwrap().is_empty());
+    assert_eq!(backend.finish_execution(), Ok(()));
+    backend.shutdown().unwrap();
+}
+
+#[test]
+fn predicate_and_fenced_reads_tighten_a_standard_worker_for_one_call() {
+    let backend = backend(
+        r#"import json,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ assert r['operation']=='windows'
+ print(json.dumps({'request_id':r['request_id'],'result':{'passive':r.get('_passive_read',False)}}),flush=True)
+"#,
+    );
+    let poll = || Ok(Duration::from_secs(3));
+    let call = CallContext { poll: &poll };
+    let read = || backend.rpc(json!({"operation":"windows"}), &call).unwrap()["passive"].clone();
+    assert_eq!(read(), false);
+    {
+        let _guard = PassiveCall::enter();
+        assert_eq!(read(), true);
+        assert_eq!(
+            backend.rpc(json!({"operation":"press"}), &call),
+            Err((passive_denial(), false))
+        );
+        assert_eq!(
+            backend.rpc(
+                json!({"operation":"windows","_allow_activation":true}),
+                &call
+            ),
+            Err((passive_denial(), false))
+        );
+    }
+    assert_eq!(read(), false);
+    backend.shutdown().unwrap();
 }
 
 #[test]
@@ -482,8 +558,15 @@ for line in sys.stdin:
             json!(response.to_string())
         ));
         backend.foreground_active.store(true, Ordering::Release);
-        backend.script_input.lock().unwrap().editor_confirmed = true;
+        let app = (std::process::id(), unique_generation());
+        let reserve = || worker::scene_lease::reserve_script(app.0, app.1);
+        {
+            let mut script = backend.script_input.lock().unwrap();
+            script.editor_confirmed = true;
+            script.leases.insert(app, reserve().unwrap());
+        }
         let result = backend.finish_execution();
+        assert_eq!(reserve().is_ok(), result.is_ok());
         if result.is_ok() {
             assert!(!backend.script_input.lock().unwrap().editor_confirmed);
         }
@@ -532,11 +615,22 @@ fn concurrent_sessions_cannot_insert_a_mutation_between_script_steps() {
         first.action(input(false), &call).dispatch,
         DispatchState::Dispatched
     );
+    // A parallel fork inherits the open file description until exec. Keep
+    // that description alive across the acknowledged handoff deterministically.
+    let inherited = first
+        .script_input
+        .lock()
+        .unwrap()
+        .leases
+        .values()
+        .next()
+        .unwrap()
+        .try_clone()
+        .unwrap();
     first.finish_execution().unwrap();
-    assert_eq!(
-        peer.action(input(false), &call).dispatch,
-        DispatchState::Dispatched
-    );
+    let next = peer.action(input(false), &call);
+    assert_eq!(next.dispatch, DispatchState::Dispatched, "{next:?}");
+    drop(inherited);
     peer.finish_execution().unwrap();
     first.shutdown().unwrap();
     peer.shutdown().unwrap();

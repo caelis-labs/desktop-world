@@ -3,6 +3,10 @@
 The source tree contains the rewrite only. Its supported slices and remaining work
 are recorded in the [product matrix](product-matrix.md).
 
+The [Next validation guide](next-validation.md) covers the opt-in provider
+builds, owned native fixtures, local package pairing and the evidence needed
+for release. Keep those builds separate from distribution artifacts.
+
 ## Fast development checks
 
 With Rust 1.98.0 (including rustfmt) and Python 3.11+:

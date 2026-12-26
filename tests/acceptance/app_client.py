@@ -24,6 +24,45 @@ def json_tool_params(name, arguments):
     return {'name': name, 'arguments': arguments, '_meta': {'dev.caelis.dtw/output': 'json'}}
 
 
+def scoped_refusals(execute, observe, *, button, editor, title):
+    """Exercise platforms without named-window or descendant locator support.
+
+    The names deliberately match real controls. Dropping the guard could
+    otherwise silently turn a refused operation into a successful broad write.
+    Each original outcome must be explicit and independently effect-free.
+    """
+    baseline = observe()
+    require(isinstance(baseline, dict) and baseline, 'Missing independent fixture baseline')
+    attempts = []
+    for scope, options in [('within', {'role': 'group', 'name': 'Missing owned group'}),
+                           ('inWindow', {'title': title})]:
+        for role, name, operation in [('button', button, 'click({timeout:0})'),
+                                      ('text_field', editor, 'setValue("unexpected 中文", {timeout:0})')]:
+            selector = {'name': name, 'exact': True, scope: options}
+            source = f'await app.getByRole({json.dumps(role)}, {json.dumps(selector)}).{operation};'
+            data, response = execute(source)
+            after = observe()
+            require(after == baseline, {'scope': scope, 'before': baseline, 'after': after})
+            execution = data.get('execution_id')
+            require(isinstance(execution, str) and execution
+                    and all(row['execution_id'] != execution for row in attempts), data)
+            failure = data.get('failure', {})
+            require(response.get('isError') is True
+                    and data.get('error', {}).get('code') == failure.get('code') == 'unsupported_capability'
+                    and failure.get('dispatch') == 'not_dispatched'
+                    and failure.get('diagnostics', {}).get('stage') == 'window', data)
+            effects = data.get('effects', {})
+            dispatch = effects.get('dispatch')
+            require(dispatch == {'not_dispatched': 1} and type(dispatch['not_dispatched']) is int
+                    and not effects.get('focus_preparation') and not effects.get('interrupted')
+                    and not data.get('shutdown_error') and not data.get('shutdown_errors')
+                    and 'image' not in data.get('view', {})
+                    and not any(b.get('type') == 'image' for b in response.get('content', [])), data)
+            attempts.append({'scope': scope, 'role': role, 'execution_id': execution,
+                             'code': failure['code'], 'dispatch': dispatch})
+    return {'supported': False, 'unchanged': True, 'attempts': attempts}
+
+
 def package_layout(package):
     """Select names from distribution/stage metadata, never from Skill paths."""
     package = Path(package)

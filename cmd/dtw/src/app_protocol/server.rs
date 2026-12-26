@@ -57,6 +57,11 @@ pub trait Factory: Send + Sync + 'static {
             instances: apps.into_iter().map(|a| a.app).collect(),
         })
     }
+    /// Re-enumerate the approved app without launching it or changing the
+    /// already bound session. Native readers use the remaining script budget.
+    fn resolve_scope(&self, app_id: &str, _left: Duration) -> Result<ApplicationTarget, Error> {
+        self.resolve(app_id)
+    }
     fn permissions(&self) -> Option<Value> {
         None
     }
@@ -124,6 +129,7 @@ struct State<B: Backend> {
 }
 pub struct Server<F: Factory> {
     weak_self: Weak<Self>,
+    impact: super::Impact,
     session_id: String,
     #[cfg(test)]
     atomic_test_surface: AtomicBool,
@@ -197,7 +203,11 @@ impl<F: Factory> Server<F> {
         super::script_engine::watch_session(&self.session_id)
     }
     pub fn new(factory: F) -> Arc<Self> {
+        Self::limited(factory, super::Impact::Standard)
+    }
+    pub(super) fn limited(factory: F, impact: super::Impact) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
+            impact,
             weak_self: weak.clone(),
             #[cfg(test)]
             atomic_test_surface: AtomicBool::new(false),
@@ -629,13 +639,14 @@ impl<F: Factory> Server<F> {
                 Ok(backend) => backend,
                 Err(error) => return Reply::error(wire::core_error(&error)),
             };
-            let owner = match Coordinator::with_application_target(
+            let owner = match Coordinator::with_policy(
                 backend,
                 ApplicationTarget {
                     instances,
                     ..target
                 },
                 script_state,
+                self.impact,
             ) {
                 Ok(owner) => owner,
                 Err(error) => return Reply::error(wire::core_error(&error)),
@@ -659,6 +670,18 @@ impl<F: Factory> Server<F> {
             app: bound_app.clone(),
             #[cfg(test)]
             atomic_test_surface: self.uses_atomic_test_surface(),
+            read_instances: {
+                let weak = weak.clone();
+                let app = bound_app.clone();
+                Arc::new(move |left| {
+                    let server = weak.upgrade().ok_or(Error::Cancelled)?;
+                    let target = server.factory.resolve_scope(&app, left)?;
+                    if target.app_id != app {
+                        return Err(Error::WrongApp);
+                    }
+                    Ok(target.instances)
+                })
+            },
             read_receipt: Arc::new(move |current, args| {
                 weak.upgrade()
                     .ok_or_else(|| WireError {

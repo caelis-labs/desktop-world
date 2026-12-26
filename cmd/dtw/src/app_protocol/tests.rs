@@ -68,10 +68,14 @@ struct Model {
 
     cleanup_error: Option<Error>,
     cleanup_after_capture: Option<Error>,
+    windows_after_capture: Option<Result<WindowInventory, Error>>,
     capture_errors: std::collections::VecDeque<Error>,
     capture_rgba: [u8; 4],
     foreground_capture_masked: Option<bool>,
+    layer_capture_masked: bool,
     capture_png: Option<Vec<u8>>,
+    visual_samples: std::collections::VecDeque<Result<VisualSample, Error>>,
+    pixel_clicks: Vec<PixelPoint>,
     capture_error_after_action: Option<Error>,
     capture_error_at: Option<(usize, Error)>,
     cleanup_after_action: Option<Error>,
@@ -81,6 +85,7 @@ struct Model {
     window_error_after_action: Option<Error>,
     application_input: bool,
     confirmed_editor: bool,
+    single_window_selector_writes: bool,
     inventory: Option<WindowInventory>,
     instance_inventories: HashMap<(u32, u64), WindowInventory>,
     semantics_after_action: Option<Vec<Element>>,
@@ -92,6 +97,7 @@ struct Shared {
     observe_queries: Mutex<Vec<ObserveQuery>>,
     observe_scopes: Mutex<Vec<ObserveScopeKind>>,
     captures: AtomicUsize,
+    frame_checks: AtomicUsize,
     actions: AtomicUsize,
     anchored_scrolls: Mutex<Vec<(WindowTarget, ScrollRequest)>>,
     input_targets: Mutex<Vec<WindowTarget>>,
@@ -129,10 +135,14 @@ impl MockBackend {
                 finish_gate: None,
                 cleanup_error: None,
                 cleanup_after_capture: None,
+                windows_after_capture: None,
                 capture_errors: std::collections::VecDeque::new(),
                 capture_rgba: [255; 4],
                 foreground_capture_masked: None,
+                layer_capture_masked: false,
                 capture_png: None,
+                visual_samples: Default::default(),
+                pixel_clicks: vec![],
                 capture_error_after_action: None,
                 capture_error_at: None,
                 cleanup_after_action: None,
@@ -142,6 +152,7 @@ impl MockBackend {
                 window_error_after_action: None,
                 application_input: false,
                 confirmed_editor: false,
+                single_window_selector_writes: false,
                 inventory: None,
                 instance_inventories: HashMap::new(),
                 semantics_after_action: None,
@@ -151,6 +162,7 @@ impl MockBackend {
             observe_queries: Mutex::new(Vec::new()),
             observe_scopes: Mutex::new(Vec::new()),
             captures: AtomicUsize::new(0),
+            frame_checks: AtomicUsize::new(0),
             actions: AtomicUsize::new(0),
             anchored_scrolls: Mutex::new(Vec::new()),
             input_targets: Mutex::new(Vec::new()),
@@ -262,19 +274,15 @@ impl MockBackend {
                 })
             },
             // Opaque controlled bytes exercise retention/encoding, not PNG or GUI acceptance.
-            image: pixels.then(|| ImageFrame {
-                masked: false,
-                foreground: None,
-                width: 20,
-                height: 10,
-                png: self
-                    .0
-                    .model
-                    .lock()
-                    .unwrap()
-                    .capture_png
-                    .clone()
-                    .unwrap_or_else(|| vec![7; 4096]),
+            image: pixels.then(|| {
+                let model = self.0.model.lock().unwrap();
+                ImageFrame {
+                    masked: model.layer_capture_masked,
+                    foreground: None,
+                    width: 20,
+                    height: 10,
+                    png: model.capture_png.clone().unwrap_or_else(|| vec![7; 4096]),
+                }
             }),
         }
     }
@@ -319,6 +327,9 @@ impl Backend for MockBackend {
             .shutdown_error
             .clone()
             .map_or(Ok(()), Err)
+    }
+    fn single_window_selector_writes(&self) -> bool {
+        self.0.model.lock().unwrap().single_window_selector_writes
     }
     fn has_confirmed_editor(&self) -> bool {
         self.0.model.lock().unwrap().confirmed_editor
@@ -504,6 +515,31 @@ impl Backend for MockBackend {
             page: text_page::page(text, request.offset, request.limit)?,
         })
     }
+    fn visual_sample(
+        &self,
+        _: &WindowTarget,
+        _: Option<&()>,
+        _: Option<&()>,
+        _: &[ElementId],
+        call: &CallContext<'_>,
+    ) -> Result<VisualSample, Error> {
+        call.remaining()?;
+        self.0
+            .model
+            .lock()
+            .unwrap()
+            .visual_samples
+            .pop_front()
+            .unwrap_or(Err(Error::UnsupportedCapability))
+    }
+    fn capture_for_frame(
+        &self,
+        target: &WindowTarget,
+        call: &CallContext<'_>,
+    ) -> Result<BackendObservation<()>, Error> {
+        self.0.frame_checks.fetch_add(1, Ordering::SeqCst);
+        self.capture(target, call)
+    }
     fn capture(
         &self,
         target: &WindowTarget,
@@ -527,6 +563,12 @@ impl Backend for MockBackend {
         }
         let observation = self.read(target, true);
         let mut model = self.0.model.lock().unwrap();
+        if let Some(next) = model.windows_after_capture.take() {
+            match next {
+                Ok(inventory) => model.inventory = Some(inventory),
+                Err(error) => model.window_errors.push_back(error),
+            }
+        }
         if let Some(error) = model.cleanup_after_capture.take() {
             model.cleanup_error.get_or_insert(error);
         }
@@ -590,19 +632,21 @@ impl Backend for MockBackend {
         &self,
         _: &WindowTarget,
         _: &(),
-        _: PixelPoint,
+        point: PixelPoint,
         _: ClickOptions,
         call: &CallContext<'_>,
     ) -> ActionOutcome {
+        self.0.model.lock().unwrap().pixel_clicks.push(point);
         self.act(call)
     }
     fn click(
         &self,
         _: &WindowTarget,
         _: &(),
-        _: PixelPoint,
+        point: PixelPoint,
         call: &CallContext<'_>,
     ) -> ActionOutcome {
+        self.0.model.lock().unwrap().pixel_clicks.push(point);
         self.act(call)
     }
 }

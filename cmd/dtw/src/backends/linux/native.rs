@@ -92,6 +92,7 @@ pub struct Store {
     root: u32,
     atoms: HashMap<String, u32>,
     windows: HashMap<u64, WindowTarget>,
+    atspi_inventory: HashMap<u32, atspi::Inventory>,
     pixels: HashMap<String, Pixels>,
     semantics: HashMap<String, atspi::Query>,
 }
@@ -257,6 +258,7 @@ impl Store {
             root,
             atoms: HashMap::new(),
             windows: HashMap::new(),
+            atspi_inventory: HashMap::new(),
             pixels: HashMap::new(),
             semantics: HashMap::new(),
         })
@@ -556,11 +558,16 @@ impl Store {
                 }
                 "windows" => {
                     let app = parse_app(&r["app"])?;
+                    // A partial or failed refresh cannot leave the previous
+                    // semantic list valid for a subsequent observation.
+                    self.atspi_inventory.remove(&app.pid);
                     verify_process(&app)?;
                     // Only a proven foreign PID excludes a candidate. An unreadable
                     // owner, including a newly seen window, cannot prove absence.
                     let clients = self.clients()?;
                     self.windows.retain(|id, _| clients.contains(&(*id as u32)));
+                    self.atspi_inventory
+                        .retain(|_, list| list.present_in(&clients));
                     let owned = inventory::owned_windows(clients, app.pid, |window| {
                         check(until)?;
                         self.owner(window)
@@ -578,7 +585,8 @@ impl Store {
                         return Err(failed("Root stack exceeds scan budget"));
                     }
                     let mut out = Vec::new();
-                    for window in owned {
+                    let mut paired = Vec::new();
+                    for &window in &owned {
                         check(until)?;
                         let target = WindowTarget {
                             app: app.clone(),
@@ -586,9 +594,6 @@ impl Store {
                             generation: self.marker(window, true)?,
                         };
                         let mut title = self.property(window, "_NET_WM_NAME")?;
-                        if title.value.is_empty() {
-                            title = self.property(window, "WM_NAME")?;
-                        }
                         let attrs = self
                             .conn
                             .get_window_attributes(window)
@@ -603,16 +608,36 @@ impl Store {
                                 .iter()
                                 .position(|id| *id == frame)
                                 .ok_or(Error::TargetChanged)?;
+                            if cfg!(feature = "next-native") && owned.len() == 2 {
+                                // Missing optional AT-SPI evidence must not
+                                // hide an X11 window or admit a partial pair.
+                                if let Ok(client) =
+                                    self.pair_snapshot(&target, &attrs, &title, bounds, frame)
+                                {
+                                    paired.push(client);
+                                }
+                            }
                             json!({"bounds":[bounds.x,bounds.y,bounds.w,bounds.h],
                                 "rank":stack.len() - 1 - index})
                         } else {
                             Value::Null
                         };
+                        if title.value.is_empty() {
+                            title = self.property(window, "WM_NAME")?;
+                        }
                         self.windows.insert(window as u64, target.clone());
                         out.push(json!({"target":target_json(&target),"title":String::from_utf8_lossy(&title.value).chars().take(1024).collect::<String>(),"visible":visible,"scene":scene}));
                     }
                     if self.windows.len() > 512 {
                         return Err(failed("Retained window identity budget exhausted"));
+                    }
+                    if cfg!(feature = "next-native") {
+                        self.atspi_inventory.retain(|pid, _| {
+                            self.windows.values().any(|target| target.app.pid == *pid)
+                        });
+                        if let Some(list) = atspi::Inventory::listed(&owned, paired) {
+                            self.atspi_inventory.insert(app.pid, list);
+                        }
                     }
                     Ok(json!({"windows":out}))
                 }

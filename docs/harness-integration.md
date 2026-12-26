@@ -22,6 +22,18 @@ Each call settles its own focus/input scope. Keep explicit focus and follow-up
 input in one `exec`; on Windows, opening a native menu and choosing its item must
 also share that boundary to preserve the checked input scope.
 
+## Supervised candidate checks
+
+For the experimental provider, verify the executable and Skill pair before
+launch and bind approval to the exact document, fields, business key and
+operation. [The local supervisor](next-validation.md) exercises separate
+standard MCP and Caelis installations. Its [recovery example](next-agent-tasks.md)
+retains a pending intent through cancellation or lost responses. Keep the
+original dispatch, the observed UI transition and any later persistence check
+separate. The client must discard frame tokens and element references on
+reconnect. See the [candidate API](next-api.md) for typed verification and
+the limits of passive connections.
+
 ## Session and operating-system boundaries
 
 One MCP connection owns multiple app contexts. A→B→A preserves each app's committed

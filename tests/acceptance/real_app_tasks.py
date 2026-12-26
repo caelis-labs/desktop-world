@@ -229,15 +229,23 @@ def recovery_metrics(calls, name):
             'retry_measurement': 'Following a failure is a review candidate, not proof of replay; inspect original source and receipt.'}
 
 
-def recorded_mcp_command(root, binary):
+def recorded_mcp_command(root, binary, *, trace_run_id=None):
     """Preserve native stderr even when the external Agent consumes its MCP pipe."""
     launcher = root/'mcp-stdio.py'
+    trace_options = ''
+    if trace_run_id:
+        trace_dir = root / 'execution-traces'
+        trace_dir.mkdir(mode=0o700)
+        trace_options = (
+            "import uuid\n"
+            f"os.environ['DTW_EXECUTION_RUN_ID']={trace_run_id!r}\n"
+            f"os.environ['DTW_EXECUTION_TRACE_FILE']=os.path.join({str(trace_dir)!r},uuid.uuid4().hex+'.jsonl')\n")
     launcher.write_text(
         "import os,sys\n"
         "fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)\n"
         "os.dup2(fd,2)\n"
         "os.close(fd)\n"
-        "os.environ['DTW_AX_READINESS_TRACE']='1'\n"
+        "os.environ['DTW_AX_READINESS_TRACE']='1'\n" + trace_options +
         "os.execv(sys.argv[2],sys.argv[2:])\n")
     return [sys.executable, str(launcher), str(root/'native-stderr.log'), str(binary), 'mcp']
 
@@ -252,7 +260,7 @@ def run_agent(repo, root, binary, client, adapter, name, prompt, evidence, insta
               tools=('apps', 'api', 'exec', 'result'), measure=metrics,
               measure_recovery=recovery_metrics, current_routes=None):
     stage, skill = stage_agent_plugin(repo, root, binary, name, installed_package)
-    mcp = recorded_mcp_command(root, binary)
+    mcp = recorded_mcp_command(root, binary, trace_run_id=evidence.get('execution_trace_run_id'))
     evidence['mcp_stdio'] = {'command': mcp, 'launcher_sha256': file_sha256(root/'mcp-stdio.py'),
                             'capture': 'stderr only; stdin and stdout inherited unchanged'}
     env = os.environ.copy(); installed = registered = False; process = None; started = None
@@ -364,6 +372,9 @@ def main(*, current=None):
     parser.add_argument('--task', choices=APPS, required=True)
     parser.add_argument('--client', choices=('claude','agy','dsh'), required=current is None, default='dsh' if current else None)
     parser.add_argument('--acp-adapter', type=Path)
+    if current:
+        parser.add_argument('--execution-trace', action='store_true',
+                            help='Require private runtime counters from an acceptance-trace build')
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[2]
     root = args.output.absolute()
@@ -389,6 +400,8 @@ def main(*, current=None):
     if current:
         evidence.update(protocol='apps/exec', runner='current_real_app_tasks',
                         evidence_kind='real-Agent-task; GUI review required')
+        if args.execution_trace:
+            evidence['execution_trace_run_id'] = case
     resources = {}; supervisor = None; spec = None
     try:
         spec = task_spec(args.task, root, case); write_json(root/'task.json', spec)
@@ -471,6 +484,8 @@ Perform GUI work only through this DTW server and the selected app. Only the dis
                 evidence['passed'] = False
                 evidence['readback_after_cleanup_failure'] = str(error)
         if 'app_log' in resources: resources['app_log'].close()
+        if current:
+            current.collect_evidence(root, evidence)
         leave_gui_review_pending(evidence)
         write_json(root/'evidence.json',evidence)
         print(json.dumps({'evidence':str(root/'evidence.json'),'acceptance_status':evidence['acceptance_status'],

@@ -21,6 +21,7 @@ pub trait Platform: Send + Sync {
     const CAPABILITIES: &'static [Capability];
     const DISCOVERY_SCOPES: &'static [ObserveScopeKind] = &[ObserveScopeKind::Window];
     const FOREGROUND_CAPTURE: bool = false;
+    const SINGLE_WINDOW_SELECTOR_WRITES: bool = false;
     fn worker_args() -> Result<Vec<String>, Error>;
 }
 pub struct AppInfo {
@@ -43,6 +44,12 @@ pub struct NativeBackend<P: Platform> {
 pub struct NativeBinding {
     worker: Arc<Worker>,
     token: String,
+    #[cfg(all(windows, feature = "next-windows-uia"))]
+    locator: Option<Admission>,
+}
+#[cfg(all(windows, feature = "next-windows-uia"))]
+struct Admission {
+    before_us: Option<u64>,
 }
 impl Drop for NativeBinding {
     fn drop(&mut self) {
@@ -410,6 +417,8 @@ impl<P: Platform> NativeBackend<P> {
             binding: NativeBinding {
                 worker: self.worker.clone(),
                 token,
+                #[cfg(all(windows, feature = "next-windows-uia"))]
+                locator: None,
             },
             discovery,
         })
@@ -417,6 +426,31 @@ impl<P: Platform> NativeBackend<P> {
 }
 impl<P: Platform> Backend for NativeBackend<P> {
     type Binding = NativeBinding;
+    #[cfg(all(windows, feature = "next-windows-uia"))]
+    fn bind_locator(
+        binding: &mut Self::Binding,
+        before: Option<Instant>,
+        absent: Option<AbsentReceipt>,
+    ) -> Result<(), Error> {
+        if absent.is_some() {
+            return Err(Error::UnsupportedCapability);
+        }
+        let before_us = before
+            .map(|limit| {
+                // Read QPC first, rounding the remaining interval down. Time
+                // spent in transport, activation or UIA consumes the same budget.
+                let now = super::windows::performance_us();
+                let left = limit.saturating_duration_since(Instant::now()).as_micros();
+                if now == 0 || left == 0 {
+                    return Err(Error::TimedOut);
+                }
+                now.checked_add(u64::try_from(left).map_err(|_| Error::TimedOut)?)
+                    .ok_or(Error::TimedOut)
+            })
+            .transpose()?;
+        binding.locator = Some(Admission { before_us });
+        Ok(())
+    }
     fn is_available(&self) -> bool {
         !self.worker.is_stopped()
     }
@@ -696,6 +730,15 @@ impl<P: Platform> Backend for NativeBackend<P> {
         let scope = match scope {
             ObserveScope::Window => json!({"kind":"window"}),
             ObserveScope::Menu => json!({"kind":"menu"}),
+            ObserveScope::NamedWindow | ObserveScope::PressedWindow => {
+                return Err(Error::UnsupportedCapability)
+            }
+            ObserveScope::Descendants(element) => {
+                if !cfg!(all(windows, feature = "next-windows-uia")) {
+                    return Err(Error::UnsupportedCapability);
+                }
+                json!({"kind":"descendants","binding":binding.ok_or(Error::InvalidObservation)?.token,"element":element.0})
+            }
             ObserveScope::Subtree(element) => {
                 json!({"kind":"subtree","binding":binding.ok_or(Error::InvalidObservation)?.token,"element":element.0})
             }
@@ -763,6 +806,9 @@ impl<P: Platform> Backend for NativeBackend<P> {
         )?;
         self.observation(target, reply)
     }
+    fn single_window_selector_writes(&self) -> bool {
+        P::SINGLE_WINDOW_SELECTOR_WRITES
+    }
     fn uses_foreground_capture(&self) -> bool {
         P::FOREGROUND_CAPTURE
     }
@@ -798,7 +844,16 @@ impl<P: Platform> Backend for NativeBackend<P> {
         element: ElementId,
         call: &CallContext<'_>,
     ) -> ActionOutcome {
-        self.action(json!({"operation":"press","target":target_json(target),"binding":binding.token,"element":element.0}),call)
+        let request = json!({"operation":"press","target":target_json(target),"binding":binding.token,"element":element.0});
+        #[cfg(all(windows, feature = "next-windows-uia"))]
+        let request = if let Some(admission) = &binding.locator {
+            let mut request = request;
+            request["_locator_before_us"] = json!(admission.before_us);
+            request
+        } else {
+            request
+        };
+        self.action(request, call)
     }
     fn set_value(
         &self,

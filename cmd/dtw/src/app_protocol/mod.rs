@@ -16,6 +16,8 @@ pub mod app_id;
 mod capture;
 mod description;
 mod element_text;
+mod impact;
+use impact::Impact;
 mod list_text;
 pub mod mcp;
 mod mcp_io;
@@ -25,6 +27,7 @@ mod operations;
 mod projection;
 mod references;
 mod scene;
+mod scoped_selection;
 mod script_engine;
 mod scripts;
 mod selection;
@@ -34,6 +37,7 @@ mod session;
 mod tests;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod transport;
+mod verification;
 mod window_selection;
 mod window_wait;
 pub mod wire;
@@ -117,7 +121,7 @@ fn operation(command: &Command) -> &'static str {
         | Command::ObserveScoped { .. }
         | Command::ContinueObservation { .. } => "observe",
         Command::ReadText { .. } => "readText",
-        Command::Capture => "capture",
+        Command::Capture | Command::FrameCheck => "capture",
         Command::Find { .. } => "find",
         Command::Wait { .. } => "wait",
         Command::Press { .. } | Command::PressSelected { .. } => "press",
@@ -247,17 +251,20 @@ struct State {
     script_state: Arc<Mutex<Value>>,
 }
 pub(super) type ReceiptReader = Arc<dyn Fn(&str, &Value) -> Result<Reply, WireError> + Send + Sync>;
+type InstanceReader = Arc<dyn Fn(Duration) -> Result<Vec<AppInstance>, Error> + Send + Sync>;
 #[derive(Clone)]
 pub(super) struct ScriptSession {
     id: String,
     app: String,
     read_receipt: ReceiptReader,
+    read_instances: InstanceReader,
     #[cfg(test)]
     atomic_test_surface: bool,
 }
 pub struct Coordinator<B: Backend> {
     session: Mutex<Option<ScriptSession>>,
     runtime: Runtime<B>,
+    impact: Impact,
     coverage: &'static str,
     conditions: &'static [&'static str],
     app_name: String,
@@ -288,7 +295,14 @@ impl<B: Backend + 'static> Coordinator<B> {
         app_name: String,
         script_state: Arc<Mutex<Value>>,
     ) -> Result<Arc<Self>, Error> {
-        Self::with_target(backend, apps, app_name, script_state, None)
+        Self::with_target(
+            backend,
+            apps,
+            app_name,
+            script_state,
+            None,
+            Impact::Standard,
+        )
     }
 
     pub fn with_application_target(
@@ -296,12 +310,22 @@ impl<B: Backend + 'static> Coordinator<B> {
         target: ApplicationTarget,
         script_state: Arc<Mutex<Value>>,
     ) -> Result<Arc<Self>, Error> {
+        Self::with_policy(backend, target, script_state, Impact::Standard)
+    }
+
+    fn with_policy(
+        backend: B,
+        target: ApplicationTarget,
+        script_state: Arc<Mutex<Value>>,
+        impact: Impact,
+    ) -> Result<Arc<Self>, Error> {
         Self::with_target(
             backend,
             target.instances,
             target.name,
             script_state,
             Some(target.app_id),
+            impact,
         )
     }
 
@@ -311,6 +335,7 @@ impl<B: Backend + 'static> Coordinator<B> {
         app_name: String,
         script_state: Arc<Mutex<Value>>,
         app_id: Option<String>,
+        impact: Impact,
     ) -> Result<Arc<Self>, Error> {
         let app_ref = reference("app")?;
         let supported = Capability::ALL
@@ -327,6 +352,7 @@ impl<B: Backend + 'static> Coordinator<B> {
             .collect();
         let owner = Arc::new(Self {
             session: Mutex::new(None),
+            impact,
             runtime: match app_id {
                 Some(id) => Runtime::for_application(backend, id, apps, OBSERVATION_TTL)?,
                 None => Runtime::with_apps(backend, apps, OBSERVATION_TTL)?,
@@ -544,7 +570,17 @@ impl<B: Backend + 'static> Coordinator<B> {
         let launch = std::thread::Builder::new()
             .name("dtw-app-call".into())
             .spawn(move || {
-                let work = match catch_unwind(AssertUnwindSafe(|| owner.execute(&submitted))) {
+                #[cfg(feature = "acceptance-trace")]
+                crate::acceptance_trace::start(&submitted.request_id);
+                let result = catch_unwind(AssertUnwindSafe(|| owner.execute(&submitted)));
+                #[cfg(feature = "acceptance-trace")]
+                crate::acceptance_trace::finish(
+                    result.is_ok(),
+                    !result
+                        .as_ref()
+                        .is_ok_and(|work| work.completed.error.is_none()),
+                );
+                let work = match result {
                     Ok(work) => work,
                     Err(_) => {
                         if matches!(
@@ -638,6 +674,16 @@ impl<B: Backend + 'static> Coordinator<B> {
     }
     // Called under the outer job reservation, including every script Host Call.
     fn execute_atomic(&self, submitted: &Submit, deadline: Instant) -> Work {
+        if is_action(&submitted.command) {
+            let stage = if matches!(submitted.command, Command::Launch) {
+                "launch"
+            } else {
+                "target"
+            };
+            if let Some(error) = self.input_denial(&submitted.request_id, stage) {
+                return Work::rejected(&submitted.command, error);
+            }
+        }
         let work = self.execute_atomic_inner(submitted, deadline);
         // Core is the authority on admission and consumption. Keep only a light
         // tombstone for stale-ref diagnostics after it has released a binding.
@@ -728,7 +774,11 @@ impl<B: Backend + 'static> Coordinator<B> {
         }
         if submitted.command == Command::Windows {
             return match self.runtime.windows_until(deadline) {
-                Err(error) => Work::read_error(error),
+                Err(error) => {
+                    // A successful read-only retry cannot restore this match.
+                    self.state.lock().unwrap().scene.invalidate_frame();
+                    Work::read_error(error)
+                }
                 Ok(inventory) => {
                     let mut value = app_inventory_report(&inventory);
                     let proven: Vec<_> = inventory
@@ -743,7 +793,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                             "Window inventory exceeds protocol limit".into(),
                         ));
                     }
-                    let state = self.state.lock().unwrap();
+                    let mut state = self.state.lock().unwrap();
                     // A failed member's inventory is not proof of disappearance.
                     // Keep those private mappings, but return only freshly proven windows.
                     let mut bound: HashMap<_, _> = state
@@ -782,6 +832,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                         rows.push(row);
                         bound.insert(key, window.target);
                     }
+                    state.scene.check_frame_inventory(&rows, &value["coverage"]);
                     Work {
                         completed: Completed {
                             value: Some({
@@ -825,6 +876,15 @@ impl<B: Backend + 'static> Coordinator<B> {
             Command::ObserveScoped { query, scope } => {
                 let bound = (|| match scope {
                     wire::DiscoveryScope::Menu => Ok((ObserveScope::Menu, None)),
+                    wire::DiscoveryScope::NamedWindow => Ok((ObserveScope::NamedWindow, None)),
+                    wire::DiscoveryScope::Descendants {
+                        observation_ref,
+                        element_ref,
+                    } => {
+                        let (reference, element) =
+                            self.bound_element(observation_ref, element_ref)?;
+                        Ok((ObserveScope::Descendants(element), Some(reference)))
+                    }
                     wire::DiscoveryScope::Subtree {
                         observation_ref,
                         element_ref,
@@ -900,19 +960,22 @@ impl<B: Backend + 'static> Coordinator<B> {
                     Err(error) => Work::read_error(error),
                 }
             }
-            Command::Observe | Command::ObserveQuery(_) | Command::Capture => {
+            Command::Observe
+            | Command::ObserveQuery(_)
+            | Command::Capture
+            | Command::FrameCheck => {
                 let window_ref = submitted
                     .target
                     .window_ref
                     .as_deref()
                     .expect("resolved window");
-                let kind = if matches!(submitted.command, Command::Capture) {
+                let kind = if matches!(submitted.command, Command::Capture | Command::FrameCheck) {
                     ObservationKind::Pixels
                 } else {
                     ObservationKind::Semantic
                 };
                 #[cfg(target_os = "windows")]
-                if kind == ObservationKind::Pixels {
+                if matches!(submitted.command, Command::Capture) {
                     return self.capture_with_preparation(
                         Some(submitted),
                         &target,
@@ -936,6 +999,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                     Command::ObserveQuery(query) => {
                         self.runtime.observe_query_until(&target, query, deadline)
                     }
+                    Command::FrameCheck => self.runtime.capture_for_frame_until(&target, deadline),
                     _ => self.runtime.capture_until(&target, deadline),
                 };
                 match read {
@@ -1286,6 +1350,8 @@ impl<B: Backend + 'static> Coordinator<B> {
             if let Some(foreground) = frame.foreground {
                 value["image"]["foreground"] = crate::image_wire::foreground_json(foreground);
             }
+            #[cfg(feature = "acceptance-trace")]
+            let _stage = crate::acceptance_trace::stage("encode");
             Some(Arc::new(
                 base64::engine::general_purpose::STANDARD.encode(frame.png),
             ))

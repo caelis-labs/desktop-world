@@ -33,7 +33,7 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                 let mut identity_gap = None;
                 for app in &apps {
                     call.remaining()?;
-                    match self.backend.application_exited(app, &call) {
+                    match provider_read("exited", || self.backend.application_exited(app, &call)) {
                         Ok(true) => exited.push(app.clone()),
                         Ok(false) => {}
                         Err(error) if matches!(&error, Error::NativeFailure { code, .. } if code == "app_changed") => {
@@ -51,7 +51,7 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                     }
                     break;
                 }
-                std::thread::sleep(
+                crate::runtime::probe_delay(
                     Duration::from_millis(10).min(until.saturating_duration_since(Instant::now())),
                 );
             }
@@ -101,6 +101,8 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
             Err(error) => return ActionReceipt::rejected(error),
         };
         let poll = || self.remaining(deadline.unwrap(), deadline);
+        #[cfg(feature = "acceptance-trace")]
+        let started = crate::acceptance_trace::now_us();
         let launched = match poll() {
             Ok(_) => self
                 .backend
@@ -113,6 +115,8 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
         // Dispatch can precede observable startup. An unverified launch with no
         // identities keeps its original receipt and cannot erase proven members.
         // Only a claim of confirmed startup requires an observable identity.
+        #[cfg(feature = "acceptance-trace")]
+        crate::acceptance_trace::dispatch(started, "launch", None, &launched.outcome);
         let mut outcome = launched.outcome;
         if outcome.error.is_none()
             && launched.instances.is_empty()
@@ -201,6 +205,8 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
         };
         drop(retired);
         let poll = || self.remaining(deadline.unwrap(), deadline);
+        #[cfg(feature = "acceptance-trace")]
+        let started = crate::acceptance_trace::now_us();
         let outcome = match poll() {
             Ok(_) if self.backend.stamp() != provider => {
                 ActionOutcome::rejected(Error::WrongProvider)
@@ -216,6 +222,13 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
             },
             Err(e) => ActionOutcome::rejected(e),
         };
+        #[cfg(feature = "acceptance-trace")]
+        crate::acceptance_trace::dispatch(
+            started,
+            if keys.is_some() { "keypress" } else { "focus" },
+            None,
+            &outcome,
+        );
         let state = flight.finish();
         let interruption = self
             .live_context(&state)
@@ -297,11 +310,15 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
         drop(retired);
         let poll = || self.remaining(deadline.unwrap(), deadline);
         let call = CallContext { poll: &poll };
+        #[cfg(feature = "acceptance-trace")]
+        let started = crate::acceptance_trace::now_us();
         let outcome = match poll() {
             Err(error) => ActionOutcome::rejected(error),
             Ok(_) if capability == Capability::Quit => self.backend.quit_application(app, &call),
             Ok(_) => self.backend.close_window(target.unwrap(), &call),
         };
+        #[cfg(feature = "acceptance-trace")]
+        crate::acceptance_trace::dispatch(started, capability.as_str(), target, &outcome);
         if capability == Capability::Quit
             && outcome.error.is_none()
             && outcome.evidence == EffectEvidence::Confirmed("application_exited".into())

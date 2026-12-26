@@ -234,6 +234,25 @@ does not satisfy the corresponding predicate. This wait issues no input. It does
 not implement DOM visibility, stability or a generic selected-state predicate.
 `setValue` is the same native setter as `app.setValue`, not Playwright `fill`.
 
+The default distribution has no scoped write capability. Only a package
+that explicitly documents and enables a scoped operation may use `within`
+or `inWindow`. Keep the exact parent and window constraints on every
+attempt. An unsupported option, an incomplete search or an ambiguous parent
+requires a stop. Never remove a constraint to make the same write run.
+
+### Restricted connections
+
+The host can set `dtw mcp --observe-only` or `dtw mcp --no-foreground`
+before initialization. Both prohibit implicit launch and foreground work
+during reads, including automatic observations. The first rejects writes
+with `observation_only`. The second requires a proven non-foreground route.
+No write routes currently qualify, so a write yields `foreground_required`.
+With both flags the stricter restriction applies. A script cannot opt out.
+Restricted connections never capture pixels automatically. Ask explicitly
+for an authorized capture and stop when the provider cannot keep it passive.
+Stop if the installed executable rejects the flags. Observation still
+requires authorization to read the specific app and data.
+
 ### Observations and receipts
 
 `look` and `capture` route within the selected app.

@@ -68,12 +68,14 @@ pub(super) const ALL: &[Operation] = &[
             json!({"properties":{
                 "full":{"type":"boolean"},
                 "semantics":{"type":"boolean","default":false},
+                "boxes":{"type":"boolean","default":false,"description":"With semantics:true, request validated hit regions and a short-lived frame when supported."},
                 "region":{
                     "type":"object","required":["x","y","width","height"],"additionalProperties":false,
                     "properties":{"x":fraction,"y":fraction,"width":extent,"height":extent},
                     "description":"Rectangle as fractions of the full app canvas. x + width and y + height must each be at most 1."
                 }
-            }})
+            },"if":{"required":["boxes"],"properties":{"boxes":{"const":true}}},
+                "then":{"required":["semantics"],"properties":{"semantics":{"const":true}}}})
         },
         required: &[],
     },
@@ -100,6 +102,13 @@ pub(super) const ALL: &[Operation] = &[
         action: true,
         schema: || {
             let mut schema = json!({"properties":{"target":{"type":"string","minLength":1},"selector":selector_schema(),"x":{"type":"number","minimum":0},"y":{"type":"number","minimum":0},"unit":{"enum":["fraction"]},"button":{"enum":["left","right","middle"]},"count":{"type":"integer","enum":[1,2]},"modifiers":wire::click_modifiers_schema()}});
+            schema["properties"]["frame"] = json!({"type":"string","minLength":1,"maxLength":128});
+            schema["properties"]["guard"] = json!({"const":"unchanged_patch"});
+            schema["allOf"] = json!([
+                {"if":{"required":["frame"]},"then":{"required":["x","y"]}},
+                {"if":{"required":["guard"]},"then":{"required":["frame"],
+                    "properties":{"button":{"const":"left"},"count":{"const":1},"modifiers":{"maxItems":0}}}}
+            ]);
             schema["oneOf"] = json!([
                 {"required":["target"],"not":{"anyOf":[{"required":["selector"]},{"required":["x"]},{"required":["y"]},{"required":["unit"]},{"required":["button"]},{"required":["count"]},{"required":["modifiers"]}]}},
                 {"required":["selector"],"not":{"anyOf":[{"required":["target"]},{"required":["x"]},{"required":["y"]},{"required":["unit"]},{"required":["button"]},{"required":["count"]},{"required":["modifiers"]}]}},
@@ -197,6 +206,10 @@ fn selector_schema() -> Value {
 
 pub(super) fn validate(op: &str, args: &Value) -> Result<Value, wire::WireError> {
     let operation = find(op).ok_or_else(|| error("invalid_arguments", "Unknown app operation"))?;
+    if args.get("locator").is_some() {
+        native(wire::locator(op, args))?;
+        return Ok(args.clone());
+    }
     let schema = operation.schema();
     let mut canonical = args.clone();
     // JSON Schema integers include 1.0/1e0. Match the JS bridge's JSON number
@@ -346,6 +359,14 @@ pub(super) fn validate(op: &str, args: &Value) -> Result<Value, wire::WireError>
         }
     }
     if op == "capture" {
+        if args.get("boxes").is_some_and(|v| !v.is_boolean())
+            || (args["boxes"] == true && args["semantics"] != true)
+        {
+            return Err(error(
+                "invalid_arguments",
+                "boxes must be Boolean and boxes:true requires semantics:true",
+            ));
+        }
         if args
             .get("semantics")
             .is_some_and(|value| !value.is_boolean())
@@ -486,7 +507,25 @@ pub(super) fn validate(op: &str, args: &Value) -> Result<Value, wire::WireError>
             if coordinates {
                 point(args, args.get("unit").is_some())?;
                 native(wire::click_options(object))?;
-            } else if ["unit", "button", "count", "modifiers"]
+                if args.get("frame").is_some_and(|v| {
+                    v.as_str()
+                        .is_none_or(|token| token.is_empty() || token.chars().count() > 128)
+                }) {
+                    return Err(error("invalid_arguments", "Invalid image frame"));
+                }
+                if args.get("guard").is_some()
+                    && (args["guard"] != "unchanged_patch"
+                        || !object.contains_key("frame")
+                        || args.get("button").is_some_and(|v| v != "left")
+                        || args.get("count").is_some_and(|v| v != 1)
+                        || args["modifiers"].as_array().is_some_and(|m| !m.is_empty()))
+                {
+                    return Err(error(
+                        "invalid_arguments",
+                        "unchanged_patch requires a frame and a single unmodified left click",
+                    ));
+                }
+            } else if ["unit", "button", "count", "modifiers", "frame", "guard"]
                 .iter()
                 .any(|key| object.contains_key(*key))
             {
@@ -636,6 +675,9 @@ mod tests {
             ("look", json!({"cursor":"p","interactive":true})),
             ("capture", json!({"region":null})),
             ("capture", json!({"semantics":"false"})),
+            ("capture", json!({"boxes":true})),
+            ("capture", json!({"boxes":true,"semantics":false})),
+            ("capture", json!({"boxes":"true","semantics":true})),
             ("capture", json!({"max_dimension":255})),
             (
                 "capture",
@@ -653,6 +695,24 @@ mod tests {
             ("click", json!({"target":"e1","x":0,"y":0})),
             ("click", json!({"target":"e1","count":2})),
             ("click", json!({"x":0})),
+            ("click", json!({"target":"w1.e1","frame":"f17"})),
+            ("click", json!({"selector":{"name":"Open"},"frame":"f17"})),
+            ("click", json!({"x":0,"y":0,"frame":null})),
+            ("click", json!({"x":0,"y":0,"frame":""})),
+            ("click", json!({"x":0,"y":0,"guard":"unchanged_patch"})),
+            ("click", json!({"x":0,"y":0,"frame":"f17","guard":"other"})),
+            (
+                "click",
+                json!({"x":0,"y":0,"frame":"f17","guard":"unchanged_patch","button":"right"}),
+            ),
+            (
+                "click",
+                json!({"x":0,"y":0,"frame":"f17","guard":"unchanged_patch","count":2}),
+            ),
+            (
+                "click",
+                json!({"x":0,"y":0,"frame":"f17","guard":"unchanged_patch","modifiers":["cmd"]}),
+            ),
             ("click", json!({"x":0,"y":0,"button":"aux"})),
             ("click", json!({"target":"e1","modifiers":[]})),
             (
@@ -703,6 +763,11 @@ mod tests {
     fn accepts_canonical_boundaries_and_applies_native_text_limits() {
         for (name, args) in [
             ("capture", json!({"semantics":false})),
+            ("capture", json!({"boxes":true,"semantics":true})),
+            (
+                "click",
+                json!({"x":0.5,"y":0.5,"unit":"fraction","frame":"f17","guard":"unchanged_patch"}),
+            ),
             (
                 "capture",
                 json!({"region":{"x":0.6,"y":0.75,"width":0.4,"height":0.25}}),

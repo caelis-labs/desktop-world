@@ -15,6 +15,9 @@ pub(super) fn returns_protocol_receipt(record: &Value) -> bool {
     };
     let mut receipt = step["receipt"].clone();
     super::wire::hide_delivery(&mut receipt);
+    if let Some(sample) = step.get("verification") {
+        receipt["verification"] = sample.clone();
+    }
     receipt == record["value"]["result"]
 }
 
@@ -76,6 +79,25 @@ fn execution_projection(mut reply: Reply, agent_surface: bool) -> Reply {
             }
         }
         if let Some(steps) = original["script"]["steps"].as_array() {
+            let mut verifications: Vec<_> =
+                steps.iter().filter_map(|s| s.get("verification")).collect();
+            if !verifications.is_empty() {
+                if !compact["effects"].is_object() {
+                    compact["effects"] = json!({});
+                }
+                if verifications.len() > 8 {
+                    compact["effects"]["verifications_omitted"] = json!(verifications.len() - 8);
+                    if let Some(i) = verifications
+                        .iter()
+                        .rposition(|v| v["status"] != "satisfied")
+                        .filter(|i| *i >= 8)
+                    {
+                        verifications[7] = verifications[i];
+                    }
+                    verifications.truncate(8);
+                }
+                compact["effects"]["verifications"] = json!(verifications);
+            }
             let mut issues = steps.iter().filter_map(action_issue);
             let shown: Vec<_> = issues.by_ref().take(8).collect();
             if !shown.is_empty() {
@@ -194,6 +216,9 @@ fn public_failure(script: &Value) -> Option<Value> {
             diagnostics.insert("provider_dispatch".into(), json!(dispatch));
         }
         let resolution = &step["resolution"];
+        if resolution["kind"] == "input_policy" {
+            diagnostics.insert("stage".into(), resolution["stage"].clone());
+        }
         let startup = &resolution["startup"]["outcome"];
         if let Some(dispatch) = dispatch_state(&startup["dispatch"]) {
             diagnostics.insert(
@@ -213,6 +238,11 @@ fn public_failure(script: &Value) -> Option<Value> {
             resolution["kind"].as_str(),
             Some("element" | "element_condition")
         ) {
+            if let Some(stage @ ("window" | "within" | "target" | "verify")) =
+                resolution["stage"].as_str()
+            {
+                diagnostics.insert("stage".into(), json!(stage));
+            }
             diagnostics.insert("selector".into(), selector_diagnostics(resolution));
         }
         if !diagnostics.is_empty() {
@@ -256,6 +286,9 @@ fn selector_diagnostics(resolution: &Value) -> Value {
             .take(2)
             .map(|candidate| {
                 let mut compact = json!({});
+                if candidate["text_truncated"] == true {
+                    compact["text_truncated"] = json!(true);
+                }
                 for key in ["role", "name", "label"] {
                     if let Some(text) = candidate[key].as_str() {
                         let preview: String = text.chars().take(120).collect();
@@ -265,12 +298,25 @@ fn selector_diagnostics(resolution: &Value) -> Value {
                         compact[key] = json!(preview);
                     }
                 }
+                if resolution["status"] == "ambiguous" {
+                    if let Some(text) = candidate["context"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty() && s.chars().count() <= 80)
+                    {
+                        compact["context"] = json!(text);
+                    }
+                }
                 if let Some(enabled) = candidate["enabled"].as_bool() {
                     compact["enabled"] = json!(enabled);
                 }
                 compact
             })
             .collect::<Vec<_>>());
+        if diagnostic["candidates"].to_string().len() > 2048 {
+            for item in diagnostic["candidates"].as_array_mut().unwrap() {
+                item.as_object_mut().unwrap().remove("context");
+            }
+        }
     }
     if let Some(scope @ ("window" | "menu")) = resolution["scope"].as_str() {
         diagnostic["scope"] = json!(scope);
@@ -655,6 +701,32 @@ mod tests {
         );
         assert_eq!(delta["elements"]["added"][0], added);
         assert_eq!(delta["elements"]["changed"][0], element);
+    }
+
+    #[test]
+    fn verification_summary_uses_only_the_ledger_and_keeps_the_last_failure() {
+        let steps = (1..=14)
+            .map(|call| {
+                json!({"number":call,"operation":"scene.click","status":"completed",
+            "verification":{"call":call,"predicate":"appeared","before":"absent","after":"unknown",
+                "status":if call==9 || call==13 {"unknown"} else {"satisfied"}},
+            "receipt":{"outcome":{"dispatch":"dispatched","evidence":{"kind":"unverified"}}}})
+            })
+            .collect();
+        let mut raw = successful_execution(steps);
+        raw.data["value"]["result"] = json!({"effects":{"verifications":[{"call":666}]}});
+        let projected = mcp_execution(raw);
+        let rows = projected.data["effects"]["verifications"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows.last().unwrap()["call"], 13);
+        assert_eq!(projected.data["effects"]["verifications_omitted"], 6);
+        assert_eq!(projected.data["effects"]["dispatch"]["dispatched"], 14);
+        assert_eq!(
+            projected.data["result"]["effects"]["verifications"][0]["call"],
+            666
+        );
     }
 
     #[test]

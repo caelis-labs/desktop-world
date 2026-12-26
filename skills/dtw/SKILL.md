@@ -39,6 +39,7 @@ stop. Only use an advertised setValue when full replacement is intended.
 - Use `await app.look()` to inspect, `look({text:'Receipt'})` for specific
   content or `look({interactive:true})` for controls. The controls view hides
   passive text. Follow `semantics.next` with `app.look({cursor})` if needed.
+- For repeated names, scope to a proven parent when supported. If the match is uncertain, inspect again and stop before writing.
 - Copy an Elements ID with the right label, context and action in brackets.
   Use `await app.click(id)` for `press`. Check disabled or unknown state.
 - For visual targets use `await app.capture()`. Click inside the target using

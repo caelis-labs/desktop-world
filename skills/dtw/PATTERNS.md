@@ -60,6 +60,17 @@ buttons both named `Save` are still ambiguous; inspect the returned view rather
 than taking the first. The field readback verifies the local value, not the save.
 Check the application's confirmation or persisted result without repeating the click.
 
+## Resolve repeated controls safely
+
+For a request to review Ledger 137, inspect the named group and the selected
+document before pressing anything. Only use a scoped action if this exact
+package documents it for the provider. A nearby label, a row number and the
+first returned ID cannot prove ancestry. If two groups have the same key, the
+list reorders during resolution or the parent cannot be proven, stop and
+inspect again. Keep all constraints. If a press may have happened, check the
+original record or history through an approved read path. A missing receipt
+does not authorize a second press, even after reconnecting.
+
 ## Replace a value or trigger typing behavior
 
 Identify the field and its actions with `look()`. For a field advertising

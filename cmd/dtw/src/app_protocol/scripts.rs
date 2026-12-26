@@ -78,7 +78,7 @@ impl<B: Backend + 'static> Coordinator<B> {
             unreachable!()
         };
         let id = &submitted.request_id;
-        let (deadline, cancel, initial) = {
+        let (deadline, cancel, initial, discard_frame) = {
             let state = self.state.lock().unwrap();
             let run = state
                 .jobs
@@ -89,7 +89,12 @@ impl<B: Backend + 'static> Coordinator<B> {
                 .as_ref()
                 .unwrap();
             let initial = state.script_state.lock().unwrap().clone();
-            (run.deadline, run.cancel.clone(), initial)
+            (
+                run.deadline,
+                run.cancel.clone(),
+                initial,
+                run.discard_frame.clone(),
+            )
         };
         let (sender, receiver) = mpsc::sync_channel(1);
         let source = source.clone();
@@ -102,10 +107,22 @@ impl<B: Backend + 'static> Coordinator<B> {
         let session = self.session_metadata();
         let agent_surface = session["agent"] == true;
         let engine_cancel = cancel.clone();
+        #[cfg(feature = "acceptance-trace")]
+        let attach_trace = crate::acceptance_trace::vm_trace();
         let thread = match std::thread::Builder::new()
             .name("dtw-app-script".into())
             .spawn(move || {
-                engine::run_with_session(&source, initial, session, limits, engine_cancel, sender)
+                #[cfg(feature = "acceptance-trace")]
+                attach_trace();
+                engine::run_with_session(
+                    &source,
+                    initial,
+                    session,
+                    limits,
+                    engine_cancel,
+                    sender,
+                    discard_frame,
+                )
             }) {
             Ok(thread) => thread,
             Err(error) => {

@@ -30,7 +30,15 @@ class UnifiedAcceptanceTests(unittest.TestCase):
             'routes': [], 'borrow_intervals': [], 'interval_errors': [], 'cursor': trace(samples)}]}
 
     def merge(self, benchmark, audit):
-        return merge_evidence(benchmark, audit, capture_prefix='cursor/probe', audit_path='cursor/report.json')
+        return merge_evidence(benchmark, audit, capture_prefix='cursor/probe', audit_path='cursor/report.json',
+                              policy_version=POLICY_VERSION)
+
+    def test_current_runner_never_regrades_a_historical_pass_as_current(self):
+        old = self.audit()
+        result = merge_evidence(self.benchmark(), old, capture_prefix='cursor/probe', audit_path='cursor/report.json')
+        self.assertFalse(result['acceptance_passed'])
+        self.assertEqual(result['cursor_policy']['status'], 'unknown')
+        self.assertEqual(old['policy_version'], POLICY_VERSION)
 
     def test_core_virtual_and_cursor_policy_are_required_together(self):
         result = self.merge(self.benchmark(), self.audit())

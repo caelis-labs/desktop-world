@@ -14,9 +14,32 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod input_tests;
 mod lifecycle;
+mod predicate;
+pub use predicate::{Presence, ReceiptPhase};
 #[cfg(test)]
 mod tests;
+mod visual;
 mod window_wait;
+
+// In the dependency-free Core and in normal builds this is a direct call.
+// Count actual provider entries, including failed reads, once per member.
+pub(crate) fn provider_read<T>(
+    _operation: &'static str,
+    read: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    #[cfg(feature = "acceptance-trace")]
+    return crate::acceptance_trace::read(_operation, read);
+    #[cfg(not(feature = "acceptance-trace"))]
+    read()
+}
+
+/// Deliberate probe and settle pauses only. Native calls, VM waits for host
+/// replies and transport backpressure are accounted for separately.
+pub(crate) fn probe_delay(delay: Duration) {
+    #[cfg(feature = "acceptance-trace")]
+    let _stage = crate::acceptance_trace::stage("wait");
+    std::thread::sleep(delay);
+}
 
 static NEXT_CONTEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -74,7 +97,8 @@ impl Clock for MonotonicClock {
 }
 
 #[derive(Clone, Copy)]
-enum ForegroundRead {
+enum PixelRead {
+    FrameCheck,
     Crop(ForegroundCrop),
     Bind(ForegroundFrame),
 }
@@ -385,9 +409,7 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                 fatal = Some(error);
                 break;
             }
-            let report = match self
-                .backend
-                .windows(&app, &call)
+            let report = match provider_read("windows", || self.backend.windows(&app, &call))
                 .and_then(|value| validate_inventory(&app, value))
             {
                 Ok(value) if inventory.windows.len() + value.windows.len() <= 256 => {
@@ -517,6 +539,30 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
         self.read(target, ObservationKind::Pixels, None, Some(deadline))
     }
 
+    pub(crate) fn capture_for_frame_until(
+        &self,
+        target: &WindowTarget,
+        deadline: Instant,
+    ) -> Result<Observation, Error> {
+        self.read_scoped(
+            target,
+            ObservationKind::Pixels,
+            None,
+            Some(deadline),
+            ObserveScope::Window,
+            None,
+            Some(PixelRead::FrameCheck),
+        )
+    }
+
+    pub fn supports_observe_scope(&self, scope: ObserveScopeKind) -> bool {
+        self.backend.supports(Capability::Observe) && self.backend.supports_observe_scope(scope)
+    }
+
+    pub fn single_window_selector_writes(&self) -> bool {
+        self.backend.single_window_selector_writes()
+    }
+
     pub fn uses_foreground_capture(&self) -> bool {
         self.backend.uses_foreground_capture()
     }
@@ -538,7 +584,7 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
             Some(deadline),
             ObserveScope::Window,
             None,
-            Some(ForegroundRead::Crop(crop)),
+            Some(PixelRead::Crop(crop)),
         )
     }
 
@@ -555,7 +601,7 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
             Some(deadline),
             ObserveScope::Window,
             None,
-            Some(ForegroundRead::Bind(frame)),
+            Some(PixelRead::Bind(frame)),
         )
     }
 
@@ -605,7 +651,7 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
         deadline: Option<Instant>,
         scope: ObserveScope,
         source_ref: Option<ObservationRef>,
-        foreground: Option<ForegroundRead>,
+        pixels: Option<PixelRead>,
     ) -> Result<Observation, Error> {
         if let Some(query) = query {
             validate_query(query)?;
@@ -638,7 +684,7 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                     )?;
                     let live = &state.observations[index];
                     match scope {
-                        ObserveScope::Subtree(element)
+                        ObserveScope::Subtree(element) | ObserveScope::Descendants(element)
                             if !live.elements.iter().any(|e| e.id == element) =>
                         {
                             return Err(Error::ElementNotFound)
@@ -726,11 +772,16 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
         }
         let poll = || self.remaining(source_expires_at, deadline);
         let call = CallContext { poll: &poll };
-        let bound_size = match foreground {
-            Some(ForegroundRead::Bind(frame)) => Some((frame.size[0], frame.size[1])),
+        let bound_size = match pixels {
+            Some(PixelRead::Bind(frame)) => Some((frame.size[0], frame.size[1])),
             _ => None,
         };
-        let received = match kind {
+        let read_name = match (kind, pixels) {
+            (ObservationKind::Semantic, _) => "observe",
+            (_, Some(PixelRead::Bind(_))) => "bind",
+            _ => "capture",
+        };
+        let received = provider_read(read_name, || match kind {
             ObservationKind::Semantic => self.backend.observe_scoped(
                 target,
                 query.unwrap(),
@@ -738,16 +789,15 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                 source.live.as_ref().map(|live| &live.native),
                 &call,
             ),
-            ObservationKind::Pixels => match foreground {
-                Some(ForegroundRead::Crop(crop)) => {
-                    self.backend.capture_foreground(target, crop, &call)
-                }
-                Some(ForegroundRead::Bind(frame)) => {
+            ObservationKind::Pixels => match pixels {
+                Some(PixelRead::Crop(crop)) => self.backend.capture_foreground(target, crop, &call),
+                Some(PixelRead::Bind(frame)) => {
                     self.backend.bind_foreground_pixels(target, frame, &call)
                 }
+                Some(PixelRead::FrameCheck) => self.backend.capture_for_frame(target, &call),
                 None => self.backend.capture(target, &call),
             },
-        }
+        })
         .and_then(|observed| {
             // Validate/drop rejected native replies outside the lock, while the
             // operation is still busy. Cleanup is part of this admission slot.
@@ -882,8 +932,10 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
         let received = call
             .remaining()
             .and_then(|_| {
-                self.backend
-                    .continue_observation(target, &live.native, &call)
+                provider_read("continue", || {
+                    self.backend
+                        .continue_observation(target, &live.native, &call)
+                })
             })
             .and_then(|page| {
                 if page.target != *target {
@@ -984,21 +1036,71 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
         if !(2..=16384).contains(&request.limit) {
             return Err(Error::InvalidObservation);
         }
+        self.retained_read(
+            target,
+            reference,
+            &[request.element],
+            Capability::ReadText,
+            deadline,
+            |binding, call| {
+                let reply = provider_read("readText", || {
+                    self.backend.read_text(target, binding, request, call)
+                })?;
+                if reply.target != *target {
+                    return Err(Error::TargetChanged);
+                }
+                validate_text_page(&reply.page, request)?;
+                Ok(reply.page)
+            },
+        )
+    }
+
+    pub fn group_hints(
+        &self,
+        target: &WindowTarget,
+        reference: ObservationRef,
+        elements: [ElementId; 2],
+        deadline: Instant,
+    ) -> Result<Option<[String; 2]>, Error> {
+        self.retained_read(
+            target,
+            reference,
+            &elements,
+            Capability::Observe,
+            deadline,
+            |binding, call| {
+                provider_read("groupHints", || {
+                    self.backend.group_hints(target, binding, elements, call)
+                })
+            },
+        )
+    }
+
+    fn retained_read<T>(
+        &self,
+        target: &WindowTarget,
+        reference: ObservationRef,
+        elements: &[ElementId],
+        capability: Capability,
+        deadline: Instant,
+        read: impl FnOnce(&B::Binding, &CallContext<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let deadline = self.bounded_deadline(Some(deadline));
         let (flight, live) = {
             let mut state = self.state();
             if state.busy {
                 return Err(Error::Busy);
             }
-            self.validate_target(&state, &target.app, Capability::ReadText)?;
+            self.validate_target(&state, &target.app, capability)?;
             self.check_deadline(deadline)?;
             let index =
                 self.bound_observation(&state, target, reference, ObservationKind::Semantic)?;
-            if !state.observations[index]
-                .elements
-                .iter()
-                .any(|e| e.id == request.element)
-            {
+            if !elements.iter().all(|id| {
+                state.observations[index]
+                    .elements
+                    .iter()
+                    .any(|e| e.id == *id)
+            }) {
                 return Err(Error::ElementNotFound);
             }
             let live = state.observations.swap_remove(index);
@@ -1014,20 +1116,13 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
         let expires_at = live.expires_at;
         let poll = || self.remaining(expires_at, deadline);
         let result = poll()
-            .and_then(|_| {
-                self.backend
-                    .read_text(target, &live.native, request, &CallContext { poll: &poll })
-            })
+            .and_then(|_| read(&live.native, &CallContext { poll: &poll }))
             .and_then(|reply| {
-                if reply.target != *target {
-                    return Err(Error::TargetChanged);
-                }
-                validate_text_page(&reply.page, request)?;
                 poll()?;
                 if self.backend.stamp() != live.provider {
                     return Err(Error::WrongProvider);
                 }
-                Ok(reply.page)
+                Ok(reply)
             });
         held.preserve = result.is_ok()
             || matches!(&result, Err(Error::UnsupportedCapability))
@@ -1037,6 +1132,24 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
         self.live_context(&state)?;
         self.check_deadline(deadline)?;
         result
+    }
+
+    /// Keep the stricter admission deadline on this credential only. A
+    /// subsequent query cannot inherit it or reuse an older native object.
+    pub fn bind_locator(
+        &self,
+        target: &WindowTarget,
+        reference: ObservationRef,
+        before: Option<Instant>,
+        absent: Option<AbsentReceipt>,
+    ) -> Result<(), Error> {
+        let mut state = self.state();
+        if state.busy {
+            return Err(Error::Busy);
+        }
+        self.live_context(&state)?;
+        let index = self.bound_observation(&state, target, reference, ObservationKind::Semantic)?;
+        B::bind_locator(&mut state.observations[index].native, before, absent)
     }
 
     pub fn press(
@@ -1215,10 +1328,19 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                 Err(Error::WrongProvider)
             }
         });
+        #[cfg(feature = "acceptance-trace")]
+        let started = crate::acceptance_trace::now_us();
         let outcome = match ready {
             Ok(()) => self.backend.input(target, input, &call),
             Err(error) => ActionOutcome::rejected(error),
         };
+        #[cfg(feature = "acceptance-trace")]
+        crate::acceptance_trace::dispatch(
+            started,
+            input.capability().as_str(),
+            Some(target),
+            &outcome,
+        );
         let state = flight.finish();
         let interruption = self
             .live_context(&state)
@@ -1254,6 +1376,8 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                 Err(Error::WrongProvider)
             }
         });
+        #[cfg(feature = "acceptance-trace")]
+        let started = crate::acceptance_trace::now_us();
         let outcome = match ready {
             Err(error) => ActionOutcome::rejected(error),
             Ok(_) => match action {
@@ -1294,6 +1418,13 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                 ),
             },
         };
+        #[cfg(feature = "acceptance-trace")]
+        crate::acceptance_trace::dispatch(
+            started,
+            action.requirements().0.as_str(),
+            Some(target),
+            &outcome,
+        );
         let provider = observation.provider.clone();
         let expires_at = observation.expires_at;
         // Cleanup remains in the admission slot and outside the state lock.
@@ -1326,16 +1457,7 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
         if state.busy {
             return Err(Error::Busy);
         }
-        let (capability, kind) = match action {
-            Action::Pointer(gesture) => (gesture.capability(), ObservationKind::Pixels),
-            Action::Press(_) => (Capability::Press, ObservationKind::Semantic),
-            Action::Click(_, _) => (Capability::Click, ObservationKind::Pixels),
-            Action::SetValue(_, _) => (Capability::SetValue, ObservationKind::Semantic),
-            Action::ShowMenu(_) => (Capability::ShowMenu, ObservationKind::Semantic),
-            Action::SelectOption(_, _) => (Capability::SelectOption, ObservationKind::Semantic),
-            Action::TypeText(_, _) => (Capability::TypeText, ObservationKind::Semantic),
-            Action::Scroll(scroll) => (Capability::Scroll, scroll.anchor.kind()),
-        };
+        let (capability, kind) = action.requirements();
         self.validate_target(state, &target.app, capability)?;
         if matches!(action, Action::Scroll(_)) && !self.backend.supports_scroll_anchor(kind) {
             return Err(Error::UnsupportedCapability);
@@ -1558,6 +1680,22 @@ fn validate_text_page(page: &TextPage, request: TextRequest) -> Result<(), Error
     Ok(())
 }
 
+/// Only a page boundary with a real continuation can be discharged by
+/// exhausting that traversal. Native ownership and metadata gaps are sticky.
+pub(crate) fn traversal_gap(reason: Option<&str>, more: bool) -> bool {
+    reason.is_some_and(|reason| {
+        !more
+            || !matches!(
+                reason,
+                "page_limit"
+                    | "page_byte_limit"
+                    | "page_element_limit"
+                    | "page_node_limit"
+                    | "page_time_limit"
+            )
+    })
+}
+
 fn validate_page(
     query: &ObserveQuery,
     elements: &[Element],
@@ -1639,6 +1777,21 @@ enum Action<'a> {
     Click(PixelPoint, ClickOptions),
     Pointer(&'a PointerGesture),
     Scroll(ScrollRequest),
+}
+
+impl Action<'_> {
+    fn requirements(self) -> (Capability, ObservationKind) {
+        match self {
+            Action::Pointer(gesture) => (gesture.capability(), ObservationKind::Pixels),
+            Action::Press(_) => (Capability::Press, ObservationKind::Semantic),
+            Action::Click(_, _) => (Capability::Click, ObservationKind::Pixels),
+            Action::SetValue(_, _) => (Capability::SetValue, ObservationKind::Semantic),
+            Action::ShowMenu(_) => (Capability::ShowMenu, ObservationKind::Semantic),
+            Action::SelectOption(_, _) => (Capability::SelectOption, ObservationKind::Semantic),
+            Action::TypeText(_, _) => (Capability::TypeText, ObservationKind::Semantic),
+            Action::Scroll(scroll) => (Capability::Scroll, scroll.anchor.kind()),
+        }
+    }
 }
 
 fn validate_pixel_point(point: PixelPoint, image_size: Option<(u32, u32)>) -> Result<(), Error> {

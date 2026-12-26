@@ -18,6 +18,10 @@ python -X utf8 .\app_protocol_probe.py `
   --dtw '<package>\bin\dtw.exe' --installed-package '<package>' `
   --output '<new-baseline-directory>'
 
+python -X utf8 .\app_protocol_probe.py `
+  --dtw '<package>\bin\dtw.exe' --installed-package '<package>' `
+  --scoped-refusal-only --output '<new-scoped-refusal-directory>'
+
 python -X utf8 .\feature_audit.py `
   --dtw '<package>\bin\dtw.exe' --installed-package '<package>' `
   --output '<new-feature-directory>'
@@ -32,6 +36,53 @@ For a development binary, omit `--installed-package`. The historical `--chrome`
 argument also accepts an installed Edge executable. Browser tests use a temporary
 guest profile and a loopback page; they check the owned top window before input.
 They do not automate an existing user's browser document.
+
+The optional `--scoped-refusal-only` run verifies the capability boundary on
+one disposable WinForms process. It uses the real Increment and Message
+controls, requesting `within` and `inWindow` for click and setValue. On
+the default Windows build each attempt must return
+`unsupported_capability` at the window stage, with exactly one
+`not_dispatched`, no focus preparation, unchanged independently published state
+and no input or mutation events through shutdown. Success establishes only
+these refusals. Grouped UIA writes, document identity, mixed DPI and
+physical-input interruption each require independent native acceptance.
+
+### Owned grouped-button experiment
+
+From this directory in a source checkout, compare the default executable
+and a separate build compiled with `--features next-windows-uia`. Keep both
+folders private. The fixture requires the .NET Framework compiler, creates
+its own controls and writes a local event journal. No browser is involved.
+The `--compile-only --output <directory>` CI run builds the fixture,
+leaves the executable and compiler logs, and produces no GUI report.
+
+```powershell
+python -X utf8 .\ledger_probe.py --dtw '<default>\dtw.exe' --repeat 10 `
+  --output '<new-ledger-refusal-directory>'
+python -X utf8 .\ledger_probe.py --dtw '<candidate>\dtw.exe' --repeat 10 `
+  --next-windows-uia --output '<new-ledger-candidate-directory>'
+```
+
+The default must refuse the constrained click. The candidate tests unscoped
+ambiguity, the unique group, duplicate and missing groups, a missing child
+with a matching neighbor, a disabled control and a reordered list. Each
+trial checks the original control handles and the final state after quit.
+Reorder rebinds the original controls before a new lookup. It does not
+simulate replacement halfway through an invocation.
+
+Each mode alternates ten fresh fixtures, starting cold. The supervisor
+observes the original groups and buttons before arranging any change. For
+a cold start it closes the observer and uses a fresh MCP connection whose
+first `exec` is the tested action. For a warm start the action follows those
+two reads on the same connection. The runner stops on a failure and retains
+the partial report. Unrun cases remain gaps.
+
+The experimental route requires a retained UIA group and button with
+native handles. After the last potentially blocking UIA checks it rechecks
+the foreground root, owner PID, generations of all three handles, enabled
+state and group ancestry before Invoke. This reduces the dispatch race.
+Timing, unresponsive applications, foreground changes, native handle reuse
+and competing desktop input still need Windows evidence.
 
 | Entry | Independently checked contracts |
 | --- | --- |

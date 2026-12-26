@@ -27,6 +27,7 @@ final class ComputerUseDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     var activateOnPresentation = false
     var configuredWindowX: CGFloat?
     var configuredWindowY: CGFloat?
+    private var impactCover: WitnessVisibility.Occluder?
     var writeError = ""
     var filePanelDelaySeconds: TimeInterval = 0
     var mainWindow: NSWindow!
@@ -84,6 +85,11 @@ final class ComputerUseDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
             if let delay = config?["file_panel_delay_ms"] as? Int, (0...5_000).contains(delay) {
                 filePanelDelaySeconds = Double(delay) / 1_000
             }
+            if let cover = config?["impact_cover"] as? [String: Any],
+               let pid = cover["pid"] as? Int32, let birth = cover["process_birth"] as? UInt64,
+               let id = cover["window_id"] as? UInt32 {
+                impactCover = WitnessVisibility.Occluder(pid: pid, birth: birth, id: id)
+            }
             configuredWindowX = (config?["window_x"] as? NSNumber).map { CGFloat(truncating: $0) }
             configuredWindowY = (config?["window_y"] as? NSNumber).map { CGFloat(truncating: $0) }
         } catch { writeError = "configuration: \(error.localizedDescription)" }
@@ -96,7 +102,9 @@ final class ComputerUseDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 900)
         let size = NSSize(width: min(1050, screen.width - 40), height: min(800, screen.height - 50))
         mainWindow = NSWindow(contentRect: NSRect(x: screen.minX + 20, y: screen.maxY - size.height - 30, width: size.width, height: size.height), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-        if let x = configuredWindowX, let y = configuredWindowY {
+        if impactCover != nil {
+            mainWindow.setFrameOrigin(NSPoint(x: screen.maxX - size.width - 20, y: mainWindow.frame.minY))
+        } else if let x = configuredWindowX, let y = configuredWindowY {
             let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
             mainWindow.setFrameOrigin(NSPoint(x: x, y: primaryTop - y - mainWindow.frame.height))
         }
@@ -110,18 +118,38 @@ final class ComputerUseDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         chat = ChatCanvas(frame: body.bounds); chat.owner = self; chat.isHidden = true; body.addSubview(chat)
         webView = WKWebView(frame: body.bounds, configuration: WKWebViewConfiguration()); webView.navigationDelegate = self; webView.isHidden = true; body.addSubview(webView)
         if let url = URL(string: webURL), ["http", "https"].contains(url.scheme ?? "") { webView.load(URLRequest(url: url)) } else { webError = "Invalid configured web_url" }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .leftMouseUp, .rightMouseUp, .leftMouseDragged, .scrollWheel, .keyDown]) { [weak self] event in
+        let impact = ProcessInfo.processInfo.environment["DTW_ACCEPTANCE_RUN_ID"] != nil
+        var monitored: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .leftMouseUp, .rightMouseUp, .leftMouseDragged, .scrollWheel, .keyDown]
+        if impact { monitored.formUnion([.keyUp, .flagsChanged, .otherMouseDown, .otherMouseUp]) }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: monitored) { [weak self] event in
             guard let self, event.window != nil else { return event }
             let p = event.locationInWindow
             var fields: [String: Any] = ["type": event.type.rawValue, "window": event.windowNumber, "x": self.finite(p.x), "y": self.finite(p.y)]
             if event.type == .scrollWheel { fields["delta_x"] = self.finite(event.scrollingDeltaX); fields["delta_y"] = self.finite(event.scrollingDeltaY) }
             if event.type == .leftMouseDown || event.type == .rightMouseDown { fields["click_count"] = event.clickCount }
-            if event.type == .keyDown { fields["key_code"] = event.keyCode }
+            if event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged { fields["key_code"] = event.keyCode }
+            if impact {
+                // Only a single owned primary document can provide unambiguous
+                // receiver evidence without a separate document oracle.
+                fields["sole_primary"] = event.window === self.mainWindow &&
+                    !self.peers.contains(where: { $0.isVisible }) && self.mainWindow.attachedSheet == nil
+                switch event.type {
+                case .keyDown: fields["input_phase"] = "key_down"
+                case .keyUp: fields["input_phase"] = "key_up"
+                case .flagsChanged: fields["input_phase"] = "modifier"
+                case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+                    fields["input_phase"] = "button_down"; fields["button"] = event.buttonNumber
+                case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+                    fields["input_phase"] = "button_up"; fields["button"] = event.buttonNumber
+                default: break
+                }
+            }
             fields["editing_receiver"] = event.window?.firstResponder === self.multilineNote ? "multiline" :
                 (self.note.currentEditor() != nil && event.window?.firstResponder === self.note.currentEditor() ? "note" : "other")
             fields["multiline_selection"] = ["location": self.multilineNote.selectedRange().location,
                                              "length": self.multilineNote.selectedRange().length]
-            self.event("input", fields); return event
+            let extra = [.keyUp, .flagsChanged, .otherMouseDown, .otherMouseUp].contains(event.type)
+            self.event(extra ? "impact-input" : "input", fields); return event
         }
         present(mainWindow, firstResponder: initialMultilineFocus ? multilineNote : note)
         event("launch", [:]); publish()
@@ -212,6 +240,7 @@ final class ComputerUseDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
     func event(_ kind: String, _ fields: [String: Any]) {
         sequence += 1
         var row = fields; row["sequence"] = sequence; row["kind"] = kind; row["uptime"] = ProcessInfo.processInfo.systemUptime
+        row["at_us"] = DispatchTime.now().uptimeNanoseconds / 1_000
         row["unix_ms"] = Date().timeIntervalSince1970 * 1_000
         row["frontmost_pid"] = NSWorkspace.shared.frontmostApplication?.processIdentifier as Any? ?? NSNull()
         row["pid"] = ProcessInfo.processInfo.processIdentifier
@@ -256,16 +285,36 @@ final class ComputerUseDelegate: NSObject, NSApplicationDelegate, WKNavigationDe
         let noteSelection = (note.currentEditor() as? NSTextView)?.selectedRange()
         let native: [String: Any] = ["counter": counter, "multiline_note": multilineNote.string, "multiline_focused": mainWindow.firstResponder === multilineNote, "note": noteText, "dirty": noteText != cleanNote, "quit": ["visible": quitConfirmation != nil, "requests": quitRequests, "cancellations": quitCancellations], "note_selection": noteSelection.map { ["location": $0.location, "length": $0.length, "unit": "utf16"] as [String: Any] } as Any? ?? NSNull(), "saved_note": savedNote, "saves": saves, "reviewed": reviewed.state == .on, "selection": choice.titleOfSelectedItem ?? "", "slider": slider.doubleValue, "slider_changes": sliderChanges, "audit_index": auditIndex, "audit_count": auditCount, "gestures": gestures, "left_scroll_y": leftScroll.contentView.bounds.origin.y, "right_scroll_y": rightScroll.contentView.bounds.origin.y, "peers": peers.enumerated().map { index, window in ["title": window.title, "counter": peerCounts[index], "note": peerFields[index].currentEditor()?.string ?? peerFields[index].stringValue] as [String: Any] }, "panel": ["kind": panelKind, "result": panelResult, "visible": panel?.isVisible ?? false, "opened_text": openedText, "error": fileError, "file_saves": fileSaves]]
         var chatState = chat.state; chatState["pins"] = chat.pinCount
-        let environment: [String: Any] = [
+        var environment: [String: Any] = [
             "pointer_screen": pointer.map { [finite($0.x), finite($0.y)] } as Any? ?? NSNull(),
             "frontmost_pid": NSWorkspace.shared.frontmostApplication?.processIdentifier as Any? ?? NSNull(),
             "application_active": NSApp.isActive,
             "key_window_id": NSApp.keyWindow?.windowNumber as Any? ?? NSNull(),
         ]
+        if let impactCover {
+            environment["witness_above"] = impactCover.coversPart(of: mainWindow)
+            environment["sample_us"] = DispatchTime.now().uptimeNanoseconds / 1_000
+        }
         let state: [String: Any] = ["schema_version": 1, "case": caseName, "pid": ProcessInfo.processInfo.processIdentifier, "process_birth": fixtureProcessBirth() as Any? ?? NSNull(), "pressed_mouse_buttons": NSEvent.pressedMouseButtons, "mode": mode, "ready": mainWindow.isVisible, "write_error": writeError, "environment": environment, "windows": rows, "anchors": anchors, "native": native, "chat": chatState, "web": ["url": webView.url?.absoluteString ?? webURL, "loaded": loaded, "error": webError]]
         do { let data = try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]); try data.write(to: root.appendingPathComponent("native-state.json"), options: .atomic) } catch { failIO("publish state", error) }
     }
-    func tick() { if let command = try? String(contentsOf: root.appendingPathComponent("command"), encoding: .utf8), command.trimmingCharacters(in: .whitespacesAndNewlines) == "quit" { cleanupRequested = true; NSApp.terminate(nil); return }; publish() }
+    func tick() {
+        guard !cleanupRequested else { return }
+        guard let command = try? String(contentsOf: root.appendingPathComponent("command"), encoding: .utf8),
+              command.trimmingCharacters(in: .whitespacesAndNewlines) == "quit" else {
+            publish()
+            return
+        }
+        cleanupRequested = true
+        if ProcessInfo.processInfo.environment["DTW_ACCEPTANCE_RUN_ID"] != nil && NSApp.isActive {
+            // Keep this PID live while WindowServer hands off focus. The
+            // supervisor records the handoff and never chooses a successor.
+            NSApp.hide(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { NSApp.terminate(nil) }
+        } else {
+            NSApp.terminate(nil)
+        }
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if cleanupRequested { return .terminateNow }
         guard noteText != cleanNote else { return .terminateNow }

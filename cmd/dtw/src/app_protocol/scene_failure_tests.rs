@@ -21,6 +21,9 @@ impl Factory for SceneCatalog {
     }
 }
 fn scene_agent() -> (Arc<Server<SceneCatalog>>, PagedBackend) {
+    scene_agent_with_limit(Impact::Standard)
+}
+fn scene_agent_with_limit(limit: Impact) -> (Arc<Server<SceneCatalog>>, PagedBackend) {
     let (_, backend) = setup();
     backend.base.0.model.lock().unwrap().inventory = Some(test_inventory(vec![WindowInfo {
         target: WindowTarget {
@@ -32,7 +35,10 @@ fn scene_agent() -> (Arc<Server<SceneCatalog>>, PagedBackend) {
         visible: true,
         scene: WindowLayout::new([0., 0., 20., 10.], 0),
     }]));
-    (Server::new(SceneCatalog(backend.clone())), backend)
+    (
+        Server::limited(SceneCatalog(backend.clone()), limit),
+        backend,
+    )
 }
 fn scene_exec(server: &Arc<Server<SceneCatalog>>, source: &str) -> Reply {
     match server.begin(
@@ -392,16 +398,116 @@ fn scene_optional_inventory_gaps_stay_visible_without_blocking_pixels() {
     assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn confirmed_already_focused_window_allows_the_fresh_capture() {
-    let (server, backend) = scene_agent();
+fn occluded() -> Error {
+    Error::NativeFailure {
+        code: "windows_capture_occluded".into(),
+        message: "The window was covered on the first sample".into(),
+    }
+}
+
+fn foreground_scene(
+    impact: Impact,
+    errors: impl IntoIterator<Item = Error>,
+) -> (Arc<Server<SceneCatalog>>, PagedBackend) {
+    let (server, backend) = scene_agent_with_limit(impact);
     {
         let mut model = backend.base.0.model.lock().unwrap();
         model.foreground_capture_masked = Some(false);
-        model.capture_errors.push_back(Error::NativeFailure {
-            code: "windows_capture_occluded".into(),
-            message: "The window was covered on the first sample".into(),
-        });
+        model.capture_errors.extend(errors);
+    }
+    (server, backend)
+}
+
+#[test]
+fn guarded_scene_capture_exposes_focus_denial_to_the_host() {
+    for (limit, code) in [
+        (Impact::ObserveOnly, "observation_only"),
+        (Impact::NoForeground, "foreground_required"),
+    ] {
+        let (server, backend) = foreground_scene(limit, [occluded()]);
+        let reply = scene_exec(&server, "await app.capture(); return 'done';");
+        assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 0);
+        let result = crate::app_protocol::projection::execution(reply);
+        assert!(result.is_error && result.image.is_none(), "{}", result.data);
+        assert_eq!(result.data["failure"]["code"], code);
+        assert_eq!(
+            result.data["failure"]["diagnostics"]["stage"],
+            "prepare_focus"
+        );
+    }
+}
+
+#[test]
+fn guarded_scene_capture_stops_after_uncertain_focus() {
+    let (server, backend) = foreground_scene(Impact::Standard, [occluded(), occluded()]);
+    backend.base.0.model.lock().unwrap().outcome = ActionOutcome::unknown(Error::TargetChanged);
+    let reply = scene_exec(&server, "await app.capture();");
+    assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 1);
+    assert_code(&reply, "target_changed");
+    let resolution = &reply.data["script"]["steps"][0]["resolution"];
+    assert_eq!(resolution["status"], "focus_failed");
+    let result = crate::app_protocol::projection::execution(reply);
+    assert_eq!(
+        result.data["failure"]["diagnostics"]["focus_preparation"]["dispatch"],
+        "unknown"
+    );
+}
+
+#[test]
+fn guarded_scene_capture_never_refocuses_after_a_failed_fresh_read() {
+    for (failure, code) in [
+        (Error::TargetChanged, "target_changed"),
+        (occluded(), "windows_capture_occluded"),
+    ] {
+        let (server, backend) =
+            foreground_scene(Impact::Standard, [occluded(), failure, occluded()]);
+        let reply = scene_exec(&server, "await app.capture();");
+        assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 2);
+        assert_code(&reply, code);
+        assert!(reply.image.is_none());
+        let resolution = &reply.data["script"]["steps"][0]["resolution"];
+        assert_eq!(resolution["status"], "capture_failed");
+        assert_eq!(resolution["error"]["code"], code);
+        let result = crate::app_protocol::projection::execution(reply);
+        assert_eq!(
+            result.data["failure"]["diagnostics"]["focus_preparation"]["dispatch"],
+            "dispatched"
+        );
+    }
+}
+
+#[test]
+fn guarded_scene_capture_retries_a_pure_transient_read_once() {
+    for limit in [Impact::Standard, Impact::ObserveOnly, Impact::NoForeground] {
+        let (server, backend) = foreground_scene(limit, [Error::TargetChanged]);
+        let reply = scene_exec(&server, "await app.capture();");
+        assert!(!reply.is_error && reply.image.is_some(), "{}", reply.data);
+        assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn guarded_scene_capture_keeps_the_next_calls_pure_read_retry() {
+    let (server, backend) = foreground_scene(Impact::Standard, [occluded()]);
+    backend.base.0.model.lock().unwrap().capture_error_at = Some((3, Error::TargetChanged));
+    let reply = scene_exec(&server, "await app.capture(); await app.capture();");
+    assert!(!reply.is_error && reply.image.is_some(), "{}", reply.data);
+    assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 4);
+    assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 1);
+    let steps = &reply.data["script"]["steps"];
+    assert_eq!(steps[0]["resolution"]["status"], "captured");
+    assert!(steps[1].get("resolution").is_none());
+}
+
+#[test]
+fn confirmed_already_focused_window_allows_the_fresh_capture() {
+    let (server, backend) = foreground_scene(Impact::Standard, [occluded()]);
+    {
+        let mut model = backend.base.0.model.lock().unwrap();
         model.outcome = ActionOutcome {
             dispatch: DispatchState::NotDispatched,
             evidence: EffectEvidence::Confirmed("window_focused".into()),

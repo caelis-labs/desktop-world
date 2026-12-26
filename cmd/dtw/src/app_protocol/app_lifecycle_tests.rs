@@ -568,3 +568,54 @@ fn wait_after_confirmed_quit_never_cold_starts_the_application() {
     let life = life.lock().unwrap();
     assert_eq!((life.launches, life.quits), (1, 1));
 }
+
+#[test]
+fn process_limits_block_cold_reads_before_launch_and_do_not_leak_across_connections() {
+    for (limit, code) in [
+        (Impact::ObserveOnly, "observation_only"),
+        (Impact::NoForeground, "foreground_required"),
+    ] {
+        let life = Arc::new(Mutex::new(Life::default()));
+        let factory = Installed {
+            provider: Provider {
+                life: life.clone(),
+                mock: MockBackend::new(),
+            },
+        };
+        let limited = Server::limited(factory.clone(), limit);
+        for source in [
+            "await app.look()",
+            "await app.capture()",
+            "await app.wait({role:'button',timeout_ms:50})",
+        ] {
+            let result = projection::mcp_execution(run(&limited, source));
+            assert_eq!(
+                result.data["error"]["code"], code,
+                "{source}: {}",
+                result.data
+            );
+            assert_eq!(
+                result.data["failure"]["diagnostics"]["stage"], "launch",
+                "{}",
+                result.data
+            );
+            assert!(result.data["effects"].is_null());
+        }
+        let scoped = run(
+            &limited,
+            "await app.getByRole('button',{inWindow:{title:'Old'}}).click()",
+        );
+        assert_eq!(scoped.data["error"]["code"], code);
+        assert_eq!(life.lock().unwrap().launches, 0);
+        let ordinary = Server::new(factory);
+        let strict = run(
+            &ordinary,
+            "await app.getByRole('button',{inWindow:{title:'Old'}}).click()",
+        );
+        assert!(strict.is_error);
+        assert_eq!(life.lock().unwrap().launches, 0);
+        let cold = run(&ordinary, "await app.look()");
+        assert!(!cold.is_error, "{}", cold.data);
+        assert_eq!(life.lock().unwrap().launches, 1);
+    }
+}

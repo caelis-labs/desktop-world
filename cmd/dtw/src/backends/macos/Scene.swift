@@ -5,6 +5,22 @@ import ImageIO
 import UniformTypeIdentifiers
 import Darwin
 
+// Private worker launch state, fixed by the supervisor and inherited by
+// dedicated Scene proof children. A script cannot supply or override it.
+private let passiveWorker = ProcessInfo.processInfo.environment["DTW_NATIVE_PASSIVE_READS"] == "1"
+private let passiveKey = "dev.caelis.dtw.native.passive"
+var dtwPassiveReads: Bool { passiveWorker || Thread.current.threadDictionary[passiveKey] != nil }
+
+// Calls into the resident Swift worker are synchronous. The optional private
+// per-call bit can only tighten its immutable launch policy.
+func dtwWithReadLimit<T>(_ request: [String: Any], _ body: () -> T) -> T {
+    guard request["_passive_read"] as? Bool == true, !dtwPassiveReads else { return body() }
+    let state = Thread.current.threadDictionary
+    state[passiveKey] = true
+    defer { state.removeObject(forKey: passiveKey) }
+    return body()
+}
+
 // Process-local prompt deduplication. macOS decides whether a previously
 // denied request can show UI; absence of a prompt is never treated as a grant.
 private final class PermissionRequests: @unchecked Sendable {
@@ -20,8 +36,10 @@ private final class PermissionRequests: @unchecked Sendable {
 private let permissionRequests = PermissionRequests()
 private func permissionGranted(_ capability: String, request: Bool,
                                gate: PermissionRequests = permissionRequests,
+                               passive: Bool = dtwPassiveReads,
                                preflight: () -> Bool, prompt: () -> Void) -> Bool {
     if preflight() { return true }
+    if passive { return false }
     if request { gate.once(capability, request: prompt) }
     return preflight()
 }
@@ -53,20 +71,25 @@ private func permissionHost() -> [String: Any]? {
 func dtwPermissionStatus() -> [String: Any] {
     var status: [String: Any] = ["accessibility": dtwAccessibilityGranted() ? "granted" : "required",
         "screen_recording": dtwScreenRecordingGranted() ? "granted" : "required",
-        "guidance": "On first use DTW requests missing macOS access. Grant the app named by macOS (often the launching Harness), not necessarily dtw. If no prompt appears, use System Settings > Privacy & Security. Screen Recording changes may require restarting that host app."]
+        "guidance": dtwPassiveReads
+            ? "This connection only checks existing macOS access. Review the launching app in System Settings > Privacy & Security. Screen Recording changes may require restarting that host app."
+            : "On first use DTW requests missing macOS access. Grant the app named by macOS (often the launching Harness), not necessarily dtw. If no prompt appears, use System Settings > Privacy & Security. Screen Recording changes may require restarting that host app."]
     if let host = permissionHost() { status["host"] = host }
     return status
 }
-func dtwPermissionError(_ capability: String) -> [String: Any] {
+func dtwPermissionError(_ capability: String, passive: Bool = dtwPassiveReads,
+                        host: [String: Any]? = permissionHost()) -> [String: Any] {
     let screen = capability == "screen_recording"
-    let host = permissionHost()
     let name = host?["name"] as? String
     let hint = name.map { " The launching app appears to be \($0); follow the app name shown by macOS." } ?? " Grant the app named by macOS, usually the launching Harness or terminal."
     var details: [String: Any] = ["capability": capability, "retryable": true,
-        "restart_may_be_required": screen, "prompt_requested": true]
+        "restart_may_be_required": screen, "prompt_requested": !passive]
     if let host { details["host"] = host }
+    let guidance = passive
+        ? "This connection does not request access. Review System Settings > Privacy & Security."
+        : "A system permission request was made; if no prompt appears, open System Settings > Privacy & Security."
     return ["error": "permission_required", "details": details,
-        "message": "macOS \(screen ? "Screen Recording" : "Accessibility") access is required. A system permission request was made; if no prompt appears, open System Settings > Privacy & Security." + hint + (screen ? " After granting, restart the host if macOS requests it, reconnect DTW, then retry." : " After granting, refresh the window state before retrying.")]
+        "message": "macOS \(screen ? "Screen Recording" : "Accessibility") access is required. " + guidance + hint + (screen ? " After granting, restart the host if macOS requests it, reconnect DTW, then retry." : " After granting, refresh the window state before retrying.")]
 }
 
 // DTW screenshot/input bridge; linked only with the native provider's guards.
@@ -81,6 +104,74 @@ private let windowServerExecutable = URL(fileURLWithPath:
 private func isSystemCursor(layer: Int, executable: () -> String?) -> Bool {
     layer == Int(CGWindowLevelForKey(.cursorWindow)) &&
         executable() == windowServerExecutable
+}
+private func isSystemCursor(layer: Int, pid: pid_t) -> Bool {
+    isSystemCursor(layer: layer) {
+        var bytes = [UInt8](repeating: 0, count: 4_096)
+        let count = bytes.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
+        guard count > 0, count < bytes.count, let zero = bytes.firstIndex(of: 0) else { return nil }
+        return String(bytes: bytes[..<zero], encoding: .utf8)
+    }
+}
+
+// Explicit frames require every pixel of the target to be unobscured.
+// A full-screen utility can have transparent areas. Never accept based on
+// layer, title or owner alone. Unknown or partial coverage stays blocked.
+private func visualStack(_ rows: [[String: Any]], id: CGWindowID, pid: pid_t, bounds: CGRect) -> [Window]? {
+    var covers: [Window] = []
+    for row in rows {
+        guard let owner = row[kCGWindowOwnerPID as String] as? Int32,
+              let window = row[kCGWindowNumber as String] as? UInt32,
+              let layer = row[kCGWindowLayer as String] as? Int,
+              let raw = row[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: raw),
+              [rect.minX, rect.minY, rect.width, rect.height].allSatisfy(\.isFinite),
+              let alpha = row[kCGWindowAlpha as String] as? Double, (0...1).contains(alpha) else { return nil }
+        if window == id {
+            return owner == pid && layer == 0 && rect == bounds && alpha == 1 ? covers : nil
+        }
+        // Zero window alpha does not attest that the window ignores input.
+        if rect.intersects(bounds) && !isSystemCursor(layer: layer, pid: owner) {
+            guard owner > 0, owner != pid, rect.contains(bounds), covers.count < 2 else { return nil }
+            covers.append(Window(pid: owner, id: window, layer: layer, rank: covers.count, rect: rect))
+        }
+    }
+    return nil
+}
+
+// The resident worker reads only the window list. An intersecting surface
+// requires a second, short-lived Scene process to verify all alpha samples.
+// Never initialize SCK in the long-lived AX worker.
+func dtwVisualStackToken(id: CGWindowID, pid: pid_t, bounds: CGRect,
+                         display: CGRect, scale: Double, deadline: TimeInterval,
+                         expected: String? = nil) -> String? {
+    func current() -> [Window]? {
+        guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0)
+                as? [[String: Any]] else { return nil }
+        return visualStack(rows, id: id, pid: pid, bounds: bounds)
+    }
+    func token(_ stack: [Window]) -> String? {
+        var key = "clear"
+        for w in stack {
+            guard w.rect == display, let birth = overlayProcessBirth(w.pid) else { return nil }
+            key += "/\(w.pid)-\(birth)-\(w.id)-\(w.layer)"
+        }
+        return key
+    }
+    guard let before = current(), let key = token(before) else { return nil }
+    guard let expected else { return key }
+    guard #available(macOS 14.2, *), !before.isEmpty, expected == key, scale == 1 || scale == 2,
+          bounds.integral == bounds, bounds.width * bounds.height * scale * scale <= 8_388_608,
+          dtwScreenRecordingGranted() else { return nil }
+    for cover in before {
+        guard cover.rect == display, ProcessInfo.processInfo.systemUptime < deadline, !dtwInputStopping() else { return nil }
+        let request: [String: Any] = ["window_id": Int(cover.id), "pid": Int(cover.pid)]
+        let result = capture(request, deadline: deadline, stopping: dtwInputStopping,
+                             alphaProbe: AlphaProbe(cover: cover.rect, region: bounds, scale: scale))
+        guard result["transparent"] as? Bool == true else { return nil }
+    }
+    guard let after = current(), token(after) == key else { return nil }
+    return key
 }
 // Candidates are supplied only by the worker's private peer-helper discovery.
 // They are hints, never a PID-wide, level-wide, or title-based exemption.
@@ -156,12 +247,7 @@ private func windows(excluding candidates: [SceneOverlayCandidate] = []) -> [Win
                   let rect = CGRect(dictionaryRepresentation: bounds), rect.width > 1, rect.height > 1,
                   (row[kCGWindowAlpha as String] as? Double ?? 1) > 0.01 else { return nil }
             let layer = row[kCGWindowLayer as String] as? Int ?? 0
-            if isSystemCursor(layer: layer, executable: {
-                var bytes = [UInt8](repeating: 0, count: 4_096)
-                let count = bytes.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
-                guard count > 0, count < bytes.count, let zero = bytes.firstIndex(of: 0) else { return nil }
-                return String(bytes: bytes[..<zero], encoding: .utf8)
-            }) {
+            if isSystemCursor(layer: layer, pid: pid) {
                 if ProcessInfo.processInfo.environment["DTW_SCENE_TRACE"] == "1" {
                     FileHandle.standardError.write(Data("dtw_scene excluded_system_cursor pid=\(pid) window=\(id)\n".utf8))
                 }
@@ -182,16 +268,45 @@ private func near(_ a: CGRect, _ b: CGRect) -> Bool {
     abs(a.minX-b.minX) <= 2 && abs(a.minY-b.minY) <= 2 && abs(a.width-b.width) <= 2 && abs(a.height-b.height) <= 2
 }
 private func fail(_ code: String, _ message: String) -> [String:Any] { ["error":code,"message":message] }
+private struct AlphaProbe {
+    let cover: CGRect
+    let region: CGRect
+    let scale: Double
+}
+
+// Read the original alpha bytes at native resolution. Never convert color,
+// save the image, encode it, or return individual samples for another app.
+private func fullyTransparent(_ image: CGImage) -> Bool {
+    guard image.bitsPerComponent == 8, image.bitsPerPixel == 32,
+          image.width > 0, image.height > 0, image.width <= 16384, image.height <= 16384,
+          image.bytesPerRow >= image.width * 4, image.bytesPerRow <= 262144,
+          let bytes = image.dataProvider?.data, let start = CFDataGetBytePtr(bytes),
+          CFDataGetLength(bytes) >= image.bytesPerRow * image.height else { return false }
+    let offset: Int
+    switch (image.bitmapInfo.intersection(.byteOrderMask), image.alphaInfo) {
+    case (.byteOrder32Little, .premultipliedFirst), (.byteOrder32Little, .first),
+         (.byteOrder32Big, .premultipliedLast), (.byteOrder32Big, .last): offset = 3
+    case (.byteOrder32Big, .premultipliedFirst), (.byteOrder32Big, .first),
+         (.byteOrder32Little, .premultipliedLast), (.byteOrder32Little, .last): offset = 0
+    default: return false
+    }
+    for y in 0..<image.height {
+        let row = start.advanced(by: y * image.bytesPerRow + offset)
+        for x in 0..<image.width where row[x * 4] != 0 { return false }
+    }
+    return true
+}
+
 @available(macOS 14.2, *)
 private func capture(_ request: [String:Any], deadline: TimeInterval? = nil,
-                     stopping: () -> Bool = { false }) -> [String:Any] {
+                     stopping: () -> Bool = { false }, alphaProbe: AlphaProbe? = nil) -> [String:Any] {
     guard dtwScreenRecordingGranted(request: true) else { return dtwPermissionError("screen_recording") }
     guard surfaceOwnerCurrent(request) else { return fail("target_changed", "Surface owner changed before capture") }
     let id = UInt32(request["window_id"] as? Int ?? 0)
     let pid = Int32(request["pid"] as? Int ?? 0)
     let cap = request["max_image_dimension"] as? Int ?? 1600
     let semaphore = DispatchSemaphore(value:0)
-    let tracing = ProcessInfo.processInfo.environment["DTW_SCENE_TRACE"] == "1"
+    let tracing = alphaProbe == nil && ProcessInfo.processInfo.environment["DTW_SCENE_TRACE"] == "1"
     let began = ProcessInfo.processInfo.systemUptime
     func trace(_ phase: String) {
         guard tracing else { return }
@@ -226,6 +341,15 @@ private func capture(_ request: [String:Any], deadline: TimeInterval? = nil,
         // The captured content must fill the dimensions used by bound_pixel_point.
         config.scalesToFit = true
         if let display { config.sourceRect = window.frame.offsetBy(dx:-display.frame.minX,dy:-display.frame.minY) }
+        if let probe = alphaProbe {
+            guard let display, probe.cover == window.frame, probe.cover == display.frame,
+                  probe.cover.contains(probe.region), Double(filter.pointPixelScale) == probe.scale else {
+                box.result = fail("sample_failed","Unconfirmed alpha geometry"); semaphore.signal(); return
+            }
+            config.width = Int(probe.region.width * probe.scale)
+            config.height = Int(probe.region.height * probe.scale)
+            config.sourceRect = probe.region.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+        }
         config.showsCursor = false; config.ignoreShadowsSingleWindow = true
         config.shouldBeOpaque = false
         config.includeChildWindows = false
@@ -237,6 +361,10 @@ private func capture(_ request: [String:Any], deadline: TimeInterval? = nil,
             guard surfaceOwnerCurrent(request) else { box.result = fail("target_changed", "Surface owner changed during capture"); semaphore.signal(); return }
             guard image.width==config.width,image.height==config.height else {
                 box.result=fail("capture_geometry_mismatch","SCK output dimensions differ from the configured frame");semaphore.signal();return
+            }
+            if alphaProbe != nil {
+                box.result = ["transparent": fullyTransparent(image)]
+                semaphore.signal(); return
             }
             if let sx = request["screen_x"] as? Double, let sy = request["screen_y"] as? Double {
                 let px = Int((sx-window.frame.minX)/window.frame.width*Double(image.width))
@@ -459,16 +587,13 @@ private func waitForFirstPoint(deadline: TimeInterval, stopping: () -> Bool,
         wait(min(0.015, max(0, until - now())))
     }
 }
-// Each additional click is a new dispatch boundary: the earlier pair may
-// already have changed the window stack. This shared sequence also drives the
-// deterministic overlay/cancellation controls without generating OS input.
+// Pointer placement can turn a transparent cover opaque without changing
+// its window signature. Recheck before the first down and every later pair.
 func dtwClickSequence(count: Int, validateNext: () -> [String: Any]?,
                       pair: (Int) -> Bool, between: () -> Void) -> [String: Any]? {
     for index in 1...count {
-        if index > 1 {
-            between()
-            if let error = validateNext() { return error }
-        }
+        if index > 1 { between() }
+        if let error = validateNext() { return error }
         if !pair(index) {
             return fail("native_stopping", "Input stopped after releasing admitted buttons")
         }
@@ -581,8 +706,9 @@ private func click(_ request: [String:Any]) -> [String:Any] {
         let current = windows(excluding: overlayCandidates)
         guard let live = current.first(where: { $0.id == id && $0.pid == pid }),
               live.rect == expected, signature(current) == signature(settled),
+              displayProvesPoint(point, bounds: expected),
               visibleAt(point, target: live, all: current, deadline: deadline) else {
-            return fail("stale_observation", "Window geometry or hit stack changed after the earlier click; no further click posted")
+            return fail("stale_observation", "Window geometry or visibility changed before click dispatch")
         }
         // Alpha sampling is asynchronous. Recheck after it, including the
         // typed surface identity, before admitting another down event.
@@ -773,6 +899,28 @@ private func directedPoint(_ request: [String:Any]) -> [String:Any] {
     return ["valid":true]
 }
 
+// The parent links the resident layer list to this Scene via the same
+// window registration and before/after geometry checks as an ordinary PNG.
+private func probeVisualStack(_ request: [String: Any]) -> [String: Any] {
+    let denied = fail("visual_stack_unproven", "Could not confirm full transparency")
+    guard surfaceOwnerCurrent(request), let id = request["window_id"] as? UInt32,
+          let pid = request["pid"] as? Int32, let expected = request["_visual_probe"] as? String,
+          let raw = request["_confirmed_bounds"] as? [Double], raw.count == 4,
+          let end = request["deadline_unix_ms"] as? Double else { return denied }
+    let bounds = CGRect(x: raw[0], y: raw[1], width: raw[2], height: raw[3])
+    let display = CGMainDisplayID()
+    let area = CGDisplayBounds(display)
+    let deadline = ProcessInfo.processInfo.systemUptime + end / 1000 - Date().timeIntervalSince1970
+    guard let mode = CGDisplayCopyDisplayMode(display), area.contains(bounds),
+          CGDisplayRotation(display) == 0, mode.pixelWidth > 0,
+          Double(mode.pixelWidth) / area.width == Double(mode.pixelHeight) / area.height,
+          dtwVisualStackToken(id: id, pid: pid, bounds: bounds, display: area,
+                              scale: Double(mode.pixelWidth) / area.width,
+                              deadline: deadline, expected: expected) != nil,
+          surfaceOwnerCurrent(request) else { return denied }
+    return ["transparent": true, "bounds": raw]
+}
+
 @_cdecl("dtw_scene_call")
 public func dtwSceneCall(_ raw: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? {
     autoreleasepool {
@@ -782,8 +930,14 @@ public func dtwSceneCall(_ raw: UnsafePointer<CChar>) -> UnsafeMutablePointer<CC
             let request = try JSONSerialization.jsonObject(with:Data(String(cString:raw).utf8)) as? [String:Any] ?? [:]
             switch request["operation"] as? String {
             case "capture":
-                if #available(macOS 14.2, *) { result = capture(request) }
-                else { result = fail("unsupported_platform","SCK screenshots require macOS 14.2+") }
+                result = dtwWithReadLimit(request) {
+                    if request["_visual_probe"] != nil {
+                        guard !dtwPassiveReads else { return fail("observation_only", "Passive reads cannot sample covering windows") }
+                        return probeVisualStack(request)
+                    }
+                    if #available(macOS 14.2, *) { return capture(request) }
+                    return fail("unsupported_platform","SCK screenshots require macOS 14.2+")
+                }
             case "click": result = click(request)
             case "move", "drag": result = pointerGesture(request)
             case "validate_directed_point": result = directedPoint(request)

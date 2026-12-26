@@ -417,3 +417,8 @@ mod scene_canvas_tests;
 mod scene_contract_tests;
 #[path = "scene_sequence_tests.rs"]
 mod scene_sequence_tests;
+#[path = "scene_visual_tests.rs"]
+mod scene_visual_tests;
+
+#[path = "ledger_tests.rs"]
+mod ledger_tests;

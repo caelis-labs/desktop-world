@@ -6,6 +6,7 @@ import unittest
 
 from computer_use_benchmark import BenchmarkReport, fixture_module, load_targets, summarize
 from computer_use_target import expected_errors_verified, target_status
+from cursor_audit import POLICY_VERSION as HISTORICAL_POLICY
 
 
 class TargetEvidenceTests(unittest.TestCase):
@@ -30,7 +31,8 @@ class TargetEvidenceTests(unittest.TestCase):
     def target_report(self, status):
         report = BenchmarkReport(load_targets(), {})
         report.data.update(selected_scenarios=['W04'], cleanup={'passed': True}, clean_run=True,
-                           cursor_policy={'passed': True})
+                           cursor_policy={'version': HISTORICAL_POLICY, 'passed': True})
+        report.record('P02', 'passed', {})
         detail = {'capture_sha256': 'original'} if status == 'pending_review' else {}
         report.record('W04', status, detail)
         return report.snapshot()
@@ -41,6 +43,7 @@ class TargetEvidenceTests(unittest.TestCase):
         self.assertFalse(result['acceptance_passed'])
         self.assertFalse(result['target_baseline_passed'])
         self.assertFalse(summarize({**result, 'cursor_policy': {'passed': False}})['targeted_acceptance_passed'])
+        self.assertFalse(summarize({**result, 'cursor_policy': {'passed': True}})['targeted_acceptance_passed'])
 
     def test_unfinished_or_unsupported_target_cannot_pass(self):
         for status in ('blocked', 'unsupported', 'failed', 'pending_review'):

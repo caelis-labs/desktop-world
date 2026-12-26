@@ -1195,29 +1195,58 @@ fn selection_ownership_gap_can_recover_with_a_fresh_query_and_one_action() {
 
 #[test]
 fn selection_windows_page_limit_keeps_paging_to_prove_uniqueness() {
-    for duplicate in [false, true] {
-        let mut first = page(vec![element(1, true)], true, false, 1);
-        first.discovery.reason = Some("page_limit".into());
-        let last = if duplicate {
-            vec![element(2, true)]
-        } else {
-            vec![]
-        };
-        let (owner, backend) = setup(vec![Ok(first), Ok(page(last, false, true, 2))]);
+    for limit in [
+        "page_limit",
+        "page_byte_limit",
+        "page_element_limit",
+        "page_node_limit",
+        "page_time_limit",
+    ] {
+        for duplicate in [false, true] {
+            let mut first = page(vec![element(1, true)], true, false, 1);
+            first.discovery.reason = Some(limit.into());
+            let last = if duplicate {
+                vec![element(2, true)]
+            } else {
+                vec![]
+            };
+            let (owner, backend) = setup(vec![Ok(first), Ok(page(last, false, true, 2))]);
+            let reply = script(
+                &owner,
+                "windows-page-limit",
+                "await app.press({window_ref,selector:{text:'Save'},timeout_ms:0});",
+            );
+            assert_eq!(backend.advances.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.queries.lock().unwrap().len(), 1);
+            assert_eq!(
+                backend.base.0.actions.load(Ordering::SeqCst),
+                usize::from(!duplicate)
+            );
+            assert_eq!(reply.is_error, duplicate, "{}", reply.data);
+            if duplicate {
+                assert_eq!(step(&reply)["error"]["code"], "selector_ambiguous");
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_or_unknown_page_reasons_never_prove_uniqueness() {
+    for (reason, more) in [
+        ("page_byte_limit", false),
+        ("page_node_limit", false),
+        ("page_unknown_limit", true),
+        ("node_unavailable", true),
+    ] {
+        let mut first = page(vec![element(1, true)], more, false, 1);
+        first.discovery.reason = Some(reason.into());
+        let (owner, backend) = setup(vec![Ok(first), Ok(page(vec![], false, true, 2))]);
         let reply = script(
             &owner,
-            "windows-page-limit",
+            "native-coverage-gap",
             "await app.press({window_ref,selector:{text:'Save'},timeout_ms:0});",
         );
-        assert_eq!(backend.advances.load(Ordering::SeqCst), 1);
-        assert_eq!(backend.queries.lock().unwrap().len(), 1);
-        assert_eq!(
-            backend.base.0.actions.load(Ordering::SeqCst),
-            usize::from(!duplicate)
-        );
-        assert_eq!(reply.is_error, duplicate, "{}", reply.data);
-        if duplicate {
-            assert_eq!(step(&reply)["error"]["code"], "selector_ambiguous");
-        }
+        assert!(reply.is_error, "{}", reply.data);
+        assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 0);
     }
 }

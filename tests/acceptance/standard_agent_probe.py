@@ -21,6 +21,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import queue
@@ -171,6 +172,15 @@ class Mcp:
         self.exec_summaries = {}
         self.projection_checks = []
         self.lock = threading.Lock()
+        if os.environ.get('DTW_ACCEPTANCE_RUN_ID'):
+            # One new, private trace per actual transport. Neither the script
+            # nor the MCP request can provide a destination or run identity.
+            directory = output.resolve() / 'execution-trace'
+            directory.mkdir(mode=0o700)
+            env = dict(os.environ if env is None else env, DTW_EXECUTION_RUN_ID=os.environ['DTW_ACCEPTANCE_RUN_ID'],
+                       DTW_EXECUTION_TRACE_FILE=str(directory / 'events.jsonl'))
+            if os.environ.get('DTW_ACCEPTANCE_NO_FOREGROUND') == '1' and '--no-foreground' not in mcp_args:
+                mcp_args = (*mcp_args, '--no-foreground')
         self.transcript = (output / "mcp.jsonl").open("w")
         self.stderr = (output / "dtw-stderr.log").open("w")
         try:
@@ -187,6 +197,7 @@ class Mcp:
     def _record(self, direction, message):
         with self.lock:
             self.transcript.write(json.dumps({"direction": direction,
+                                             "at_us": time.monotonic_ns() // 1000,
                                              "at_unix_ms": int(time.time() * 1000),
                                              "message": message}, ensure_ascii=False) + "\n")
             self.transcript.flush()

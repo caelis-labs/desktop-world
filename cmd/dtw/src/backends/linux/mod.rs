@@ -11,7 +11,12 @@ pub struct Platform;
 pub type NativeBackend = native_client::NativeBackend<Platform>;
 impl PlatformContract for Platform {
     const ID: &'static str = "dtw-linux-x11-experimental";
-    const COVERAGE: &'static str = "local X11/EWMH window inventory with XRes PID proof, visible client pixels, XTest foreground input, bounded single-window AT-SPI semantics and restricted XDG application startup";
+    const SINGLE_WINDOW_SELECTOR_WRITES: bool = cfg!(feature = "next-native");
+    const COVERAGE: &'static str = if cfg!(feature = "next-native") {
+        "local X11/EWMH inventory with XRes PID proof, visible client pixels, XTest foreground input, single-window AT-SPI actions, optional two-window AT-SPI reads and restricted XDG application startup"
+    } else {
+        "local X11/EWMH window inventory with XRes PID proof, visible client pixels, XTest foreground input, bounded single-window AT-SPI semantics and restricted XDG application startup"
+    };
     const CONDITIONS: &'static [&'static str] = &[
         "requires a local X11 DISPLAY, EWMH window manager, XRes 1.2, XInput 2 and XTest",
         "Wayland and XWayland are unsupported",
@@ -19,7 +24,11 @@ impl PlatformContract for Platform {
         "launch is limited to trusted absolute ELF paths in XDG entries; trusted /usr/share/applications entries also allow /usr/bin bare names and one trailing %f/%F/%u/%U",
         "text uses keyboard group zero and may temporarily borrow empty non-modifier keycodes for Unicode; verify insertion",
         "input establishes foreground focus and uses the shared pointer and keyboard",
-        "AT-SPI semantics require a matching single X11 window, local accessibility bus, and toolkit support",
+        if cfg!(feature = "next-native") {
+            "AT-SPI writes require a matching single X11 window. A proven pair permits only semantic inspection and readText on the local accessibility bus"
+        } else {
+            "AT-SPI semantics require a matching single X11 window, local accessibility bus, and toolkit support"
+        },
         "pointer gestures stay within one visible client window",
     ];
     const CAPABILITIES: &'static [Capability] = &[

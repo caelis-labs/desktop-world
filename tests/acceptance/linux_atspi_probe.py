@@ -15,12 +15,13 @@ import time
 import uuid
 
 import linux_x11_probe as x11
+from app_client import require, scoped_refusals
 
 
 STARTUP_SECONDS = 8
 
 
-def fixture(state_file, ready_fd):
+def fixture(state_file, ready_fd, *, track_refusals=False):
     os.set_inheritable(ready_fd, False)
     faulthandler.enable()
     faulthandler.dump_traceback_later(STARTUP_SECONDS - 1)
@@ -42,12 +43,23 @@ def fixture(state_file, ready_fd):
     increment = Gtk.Button(label="Increment fixture")
     other_window = Gtk.Button(label="Open another fixture window")
     state = {"clicks": 0, "multi_window": False}
+    if track_refusals:
+        state.update(pid=os.getpid(), changes=0, peer_clicks=0, peer_changes=0, key_events=0, sequence=0)
     second = None
 
     def save(*_):
+        if track_refusals:
+            state["sequence"] += 1
         temp = state_file.with_suffix(".tmp")
         temp.write_text(json.dumps({**state, "value": entry.get_text()}))
         temp.replace(state_file)
+
+    def observed(key):
+        def update(*_):
+            state[key] += 1
+            save()
+            return False
+        return update
 
     def click(*_):
         state["clicks"] += 1
@@ -56,6 +68,19 @@ def fixture(state_file, ready_fd):
     def open_window(*_):
         nonlocal second
         second = Gtk.Window(title="DTW owned AT-SPI peer", default_width=180, default_height=100)
+        if track_refusals:
+            # A second document repeats the real control names. A backend
+            # that drops the target constraint must not mutate either one.
+            peer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            peer_entry = Gtk.Entry()
+            peer_entry.get_accessible().set_name("Fixture entry")
+            peer_entry.connect("changed", observed("peer_changes"))
+            peer_button = Gtk.Button(label="Increment fixture")
+            peer_button.connect("clicked", observed("peer_clicks"))
+            peer.add(peer_entry)
+            peer.add(peer_button)
+            second.add(peer)
+            second.connect("key-press-event", observed("key_events"))
         second.move(20, 40)
         second.show_all()
         state["multi_window"] = True
@@ -64,9 +89,18 @@ def fixture(state_file, ready_fd):
     for widget in (entry, password, increment, other_window):
         layout.pack_start(widget, False, False, 0)
     window.add(layout)
-    entry.connect("changed", save)
+    entry.connect("changed", observed("changes") if track_refusals else save)
     increment.connect("clicked", click)
     other_window.connect("clicked", open_window)
+    if track_refusals:
+        window.connect("key-press-event", observed("key_events"))
+
+        def publish():
+            if second is None and state_file.with_suffix(".peer").exists():
+                open_window()
+            save()
+            return GLib.SOURCE_CONTINUE
+        GLib.timeout_add(50, publish)
 
     def ready():
         save()
@@ -125,7 +159,42 @@ def dbus(env, address, destination, path, method, *arguments):
                         "-m", method, *arguments], env, timeout=5)
 
 
-def acceptance(binary, output, root):
+def refusal_state(path, child, *, multiple):
+    """Require a new GTK main-loop publication and no transient edits."""
+    def read():
+        return json.loads(path.read_text())
+    previous = read()["sequence"]
+    current = poll(read, lambda row: row["sequence"] > previous, "fresh GTK refusal witness")
+    current.pop("sequence")
+    require(child.poll() is None and current == {
+        "pid": child.pid, "multi_window": multiple, "clicks": 0, "value": "A😀BC",
+        "changes": 0, "peer_changes": 0, "peer_clicks": 0, "key_events": 0,
+    }, current)
+    return current
+
+
+def check_peer(view, pair_reads):
+    """A caller must name the expected build before seeing its response."""
+    windows = view["windows"]
+    titles = {"DTW owned AT-SPI fixture", "DTW owned AT-SPI peer"}
+    require(len(windows) == 2 and {w["title"] for w in windows} == titles
+            and all(w["visible"] is True for w in windows), view)
+    scope = view["semantics"]
+    if not pair_reads:
+        require(not view["elements"] and scope["complete"] is False
+                and scope["reason"] == "atspi_window_unproven", view)
+        return "atspi_window_unproven"
+    owner = windows[0]
+    require(owner["title"] == "DTW owned AT-SPI fixture" and scope["complete"] is True
+            and scope["window_id"] == owner["id"], view)
+    elements = view["elements"]
+    require(all(e["id"].startswith(owner["id"] + ".") and e["actions"] == [] for e in elements), view)
+    for role, name in (("button", "Increment fixture"), ("text_field", "Fixture entry")):
+        require(sum(e.get("role") == role and e.get("name") == name for e in elements) == 1, view)
+    return "paired_read_only"
+
+
+def acceptance(binary, output, root, *, refusals=False, pair_reads=False):
     env = os.environ.copy()
     owned = x11.Children()
     logs = []
@@ -181,6 +250,8 @@ def acceptance(binary, output, root):
         shutil.copy2(sys.executable, executable)
         state = output / "fixture.json"
         command = [str(executable), str(Path(__file__).resolve()), "--fixture", str(state)]
+        if refusals:
+            command.append("--scoped-refusal-only")
         process = start_fixture(owned, command, env, log("fixture.log"))
         poll(lambda: x11.command(["xprop", "-root", "_NET_CLIENT_LIST"], env),
              lambda data: data["status"] == 0 and "0x" in data["stdout"], "managed GTK window")
@@ -195,6 +266,14 @@ def acceptance(binary, output, root):
         def execute(source, **kwargs):
             return client.tool("exec", {"app": str(executable), "source": source}, **kwargs)["structuredContent"]
 
+        def check_windows():
+            if pair_reads:
+                view = execute('const v = await app.wait({title:"DTW owned AT-SPI fixture",timeout_ms:4000});'
+                               'return {windows:v.windows,semantics:v.semantics,elements:v.elements};')["result"]
+            else:
+                view = execute("await app.look({full:true,interactive:true});")["view"]
+            return check_peer(view, pair_reads)
+
         view = execute("await app.look({full:true});")["view"]
         if view["semantics"]["complete"] is not True:
             raise RuntimeError(f"AT-SPI window identity or discovery unproven: {view}")
@@ -203,6 +282,32 @@ def acceptance(binary, output, root):
             raise RuntimeError(f"editable semantic receiver unproven: {elements}")
         if "press" not in elements["Increment fixture"]["actions"]:
             raise RuntimeError(f"native press receiver unproven: {elements}")
+
+        if refusals:
+            def reject(source):
+                reply = client.tool("exec", {"app": str(executable), "source": source},
+                                    error_code="unsupported_capability")
+                return reply["structuredContent"], reply
+
+            original_map = subprocess.check_output(["xmodmap", "-pke"], env=env)
+            for multiple in (False, True):
+                if multiple:
+                    state.with_suffix(".peer").touch(exist_ok=False)
+                    poll(lambda: json.loads(state.read_text()), lambda row: row["multi_window"], "owned peer")
+                    poll(lambda: x11.command(["xprop", "-root", "_NET_CLIENT_LIST"], env),
+                         lambda data: data["status"] == 0 and data["stdout"].count("0x") == 2,
+                         "two managed GTK windows")
+                    check_windows()
+                proof = scoped_refusals(reject, lambda: refusal_state(state, process, multiple=multiple),
+                                        button="Increment fixture", editor="Fixture entry",
+                                        title="DTW owned AT-SPI fixture")
+                require(subprocess.check_output(["xmodmap", "-pke"], env=env) == original_map,
+                        "Keyboard mapping changed during guarded refusal")
+                x11.emit("scoped_refusal", multiple=multiple, **proof)
+            x11.finish(client)
+            refusal_state(state, process, multiple=True)
+            x11.emit("pass", scope="private Xvfb guarded refusals only", scoped_writes_supported=False)
+            return
 
         entry = json.dumps(elements["Fixture entry"]["id"])
         protected = json.dumps(elements["Fixture password"]["id"])
@@ -265,11 +370,9 @@ def acceptance(binary, output, root):
         poll(lambda: x11.command(["xprop", "-root", "_NET_CLIENT_LIST"], env),
              lambda data: data["status"] == 0 and data["stdout"].count("0x") == 2,
              "second managed GTK window")
-        view = execute("await app.look({full:true});")["view"]
-        if len(view["windows"]) != 2 or view["elements"] or view["semantics"]["reason"] != "atspi_window_unproven":
-            raise RuntimeError(f"multi-window semantics did not fail closed: {view}")
+        multi_window = check_windows()
         x11.finish(client)
-        x11.emit("pass", multi_window_semantics="atspi_window_unproven", password_text="unsupported_capability")
+        x11.emit("pass", multi_window_semantics=multi_window, password_text="unsupported_capability")
     finally:
         owned.close()
         for stream in logs:
@@ -283,9 +386,13 @@ def main():
     parser.add_argument("--private", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--next-native", action="store_true",
+                        help="Require the candidate's read-only X11 and AT-SPI pair binding")
+    parser.add_argument("--scoped-refusal-only", action="store_true",
+                        help="Check named-window and group locator refusals on one and two owned GTK windows")
     args = parser.parse_args()
     if args.fixture:
-        fixture(args.fixture, args.ready_fd)
+        fixture(args.fixture, args.ready_fd, track_refusals=args.scoped_refusal_only)
         return 0
     if not args.binary or not args.output:
         parser.error("--binary and --output are required")
@@ -295,7 +402,7 @@ def main():
                 or "DISPLAY" in os.environ or "WAYLAND_DISPLAY" in os.environ
                 or not os.environ.get("DBUS_SESSION_BUS_ADDRESS")):
             parser.error("private mode requires the isolated launcher")
-        acceptance(binary, output, args.private)
+        acceptance(binary, output, args.private, refusals=args.scoped_refusal_only, pair_reads=args.next_native)
         return 0
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     with binary.open("rb") as stream:
@@ -311,7 +418,9 @@ def main():
                    XDG_SESSION_TYPE="x11", GDK_BACKEND="x11", GTK_USE_PORTAL="0", GTK_A11Y="atspi",
                    GSETTINGS_BACKEND="memory", GIO_USE_VFS="local", QT_QPA_PLATFORM="xcb", KWIN_COMPOSE="N")
         return subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
-                               "--private", directory, "--binary", str(binary), "--output", str(output)],
+                               "--private", directory, "--binary", str(binary), "--output", str(output),
+                               *(["--scoped-refusal-only"] if args.scoped_refusal_only else []),
+                               *(["--next-native"] if args.next_native else [])],
                               env=env, timeout=120).returncode
 
 

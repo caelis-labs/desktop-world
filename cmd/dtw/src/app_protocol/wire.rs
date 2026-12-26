@@ -40,6 +40,12 @@ pub enum ScrollLocation {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DiscoveryScope {
     Menu,
+    // Only constructed by the trusted locator resolver, never parsed from JS.
+    NamedWindow,
+    Descendants {
+        observation_ref: String,
+        element_ref: String,
+    },
     Subtree {
         observation_ref: String,
         element_ref: String,
@@ -127,6 +133,8 @@ pub enum Command {
         cursor: String,
     },
     Capture,
+    // Internal only. No script or wire request selects this policy.
+    FrameCheck,
     Find {
         selector: ElementSelector,
         timeout_ms: u64,
@@ -306,6 +314,126 @@ pub(super) fn selection(command: &Map<String, Value>) -> Result<(ElementSelector
         return Err(invalid("selector requires role, text or name"));
     }
     Ok((selector, read_wait_timeout(command)?))
+}
+
+// A private bridge shape for the locator methods only. In particular the
+// legacy selector shorthand never accepts or strips scope constraints.
+#[derive(Debug)]
+pub(super) struct LocatorRequest {
+    pub command: Command,
+    pub within: Option<ElementSelector>,
+    pub title: Option<String>,
+    pub timeout: Option<u64>,
+    pub verify: Option<Appeared>,
+}
+
+#[derive(Debug)]
+pub(super) struct Appeared {
+    pub role: String,
+    pub name: String,
+    pub timeout: u64,
+}
+
+pub(super) fn locator(op: &str, args: &Value) -> Result<LocatorRequest, WireError> {
+    let args = object(args, "locator arguments")?;
+    let allowed: &[&str] = match op {
+        "click" => &["locator", "timeout", "verify"],
+        "setValue" => &["locator", "timeout", "value"],
+        "waitFor" => &["locator", "timeout", "state", "value"],
+        _ => return Err(invalid("Unknown locator method")),
+    };
+    fields(args, allowed, "locator arguments")?;
+    let query = object(args.get("locator").unwrap_or(&Value::Null), "locator")?;
+    fields(
+        query,
+        &["role", "name", "exact", "within", "inWindow"],
+        "locator",
+    )?;
+    let required = |obj: &Map<String, Value>, key: &str, limit: usize| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.contains('\0') && s.chars().count() <= limit)
+            .map(str::to_owned)
+            .ok_or_else(|| invalid(format!("{key} requires 1 to {limit} characters")))
+    };
+    let timeout = |obj: &Map<String, Value>, limit| {
+        obj.get("timeout")
+            .map(|v| {
+                v.as_u64()
+                    .filter(|n| *n <= limit)
+                    .ok_or_else(|| invalid(format!("timeout must be an integer from 0 to {limit}")))
+            })
+            .transpose()
+    };
+    let within = query
+        .get("within")
+        .map(|value| {
+            let parent = object(value, "within")?;
+            fields(parent, &["role", "name"], "within")?;
+            Ok(ElementSelector {
+                role: Some(required(parent, "role", 64)?),
+                name: Some(required(parent, "name", 256)?),
+                exact: true,
+                text: None,
+                scope: SelectorScope::Window,
+            })
+        })
+        .transpose()?;
+    let title = query
+        .get("inWindow")
+        .map(|value| {
+            let window = object(value, "inWindow")?;
+            fields(window, &["title"], "inWindow")?;
+            required(window, "title", 256)
+        })
+        .transpose()?;
+    let verify = args
+        .get("verify")
+        .map(|value| {
+            let v = object(value, "verify")?;
+            fields(v, &["role", "name", "transition", "timeout"], "verify")?;
+            if v.get("transition").and_then(Value::as_str) != Some("appeared") {
+                return Err(invalid("verify requires transition:'appeared'"));
+            }
+            Ok(Appeared {
+                role: required(v, "role", 64)?,
+                name: required(v, "name", 256)?,
+                timeout: timeout(v, 10_000)?.unwrap_or(2_000),
+            })
+        })
+        .transpose()?;
+    let timeout = timeout(args, if op == "waitFor" { 30_000 } else { 10_000 })?;
+    let mut selector = json!({"role":required(query, "role", 64)?});
+    for key in ["name", "exact"] {
+        if let Some(value) = query.get(key) {
+            selector[key] = value.clone();
+        }
+    }
+    let mut action = json!({"selector":selector, "kind":match op {
+        "click"=>"press", "waitFor"=>"wait", _=>"setValue"
+    }});
+    if let Some(v) = args.get("value") {
+        action["value"] = v.clone();
+    }
+    if let Some(ms) = timeout {
+        action["timeout_ms"] = json!(ms);
+    }
+    if op == "waitFor" {
+        action["state"] = match args.get("state") {
+            Some(v) if v == "attached" => json!("present"),
+            Some(v) if v == "detached" => json!("absent"),
+            Some(v) if v == "enabled" || v == "disabled" => v.clone(),
+            None if args.contains_key("value") => json!("present"),
+            _ => return Err(invalid("waitFor requires a state or value")),
+        };
+    }
+    Ok(LocatorRequest {
+        command: parse_command(&action)?,
+        within,
+        title,
+        timeout,
+        verify,
+    })
 }
 
 fn read_wait_timeout(command: &Map<String, Value>) -> Result<u64, WireError> {

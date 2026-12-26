@@ -336,6 +336,25 @@ for subrole in [kAXCloseButtonSubrole,kAXMinimizeButtonSubrole,kAXZoomButtonSubr
 }
 coldElectronShell.add(role:kAXGroupRole,children:0,depth:2,parentRole:kAXButtonRole,decoration:true)
 surfaceCheck(coldElectronShell.shellOnly)
+private var passiveOptIns = 0
+private func tryOptIn() -> SemanticEnablement {
+    passiveOptIns += 1
+    return SemanticEnablement(manual:true, manualResult:0, manualAttemptedAt:10,
+                              enhancedResult:nil, enhancedAttemptedAt:nil)
+}
+private let passiveTree = semanticEnablement(passive:true, cached:nil, optIn:tryOptIn)
+surfaceCheck(passiveOptIns == 0 && !passiveTree.manual && passiveTree.manualResult == nil
+    && passiveTree.manualAttemptedAt == nil && passiveTree.enhancedResult == nil
+    && passiveTree.enhancedAttemptedAt == nil)
+private let optedIn = semanticEnablement(passive:false, cached:nil, optIn:tryOptIn)
+surfaceCheck(optedIn.manual && passiveOptIns == 1)
+surfaceCheck(semanticEnablement(passive:false, cached:optedIn, optIn:tryOptIn).manual)
+surfaceCheck(!semanticEnablement(passive:true, cached:optedIn, optIn:tryOptIn).manual)
+surfaceCheck(passiveOptIns == 1)
+surfaceCheck(coldElectronShell.decision(manualOptIn:false,elapsed:0,passive:true) == .emptyContent)
+surfaceCheck(ordinary.decision(manualOptIn:false,elapsed:0,passive:true) == .ready)
+surfaceCheck(web.decision(manualOptIn:false,elapsed:0,passive:true) == .ready)
+print("Passive semantics skip AX opt-ins and preserve unproven content; no target mutations")
 surfaceCheck(coldElectronShell.decision(manualOptIn:true,elapsed:0.007,materializationRemaining:2.993) == .pending)
 // The final read can complete just as the original attempt expires. Keep the
 // elapsed attempt in the decision rather than reclassifying the shell as ready.
@@ -1301,6 +1320,14 @@ print("Scoped association proof requires its helper hook, retains exact identiti
 // Only the resident guard of an already leased Scene skips pixel acquisition.
 // It still requires a fresh matching root and the original owner birth twice.
 private var ordinaryPixelReads = 0
+for (sameOwner, role, inset, expected) in [
+    (true, kAXWindowRole, false, false), (true, kAXSheetRole, false, false),
+    (true, kAXMenuRole, false, true), (true, kAXSheetRole, true, true),
+    (false, kAXWindowRole, false, true)
+] {
+    surfaceCheck(AssociationProofScope.inventory.eligible(sameOwner: sameOwner, role: role, insetSheet: inset) == expected)
+    surfaceCheck(AssociationProofScope.full.eligible(sameOwner: sameOwner, role: role, insetSheet: inset))
+}
 private let ordinaryPixelProof = try AssociationProofScope.full.provePixels {
     ordinaryPixelReads += 1; return true
 }

@@ -19,6 +19,23 @@ mod worker;
 pub use cursor::CursorSession;
 pub use native_client::AppInfo;
 pub use worker::{parent_alive_check, request_stop, worker_entry};
+// QPC has the same origin in both the worker and the MCP process.
+#[cfg(any(feature = "acceptance-trace", feature = "next-windows-uia"))]
+pub(crate) fn performance_us() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryPerformanceCounter(t: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(f: *mut i64) -> i32;
+    }
+    let (mut t, mut f) = (0, 0);
+    // SAFETY: both out parameters are writable LARGE_INTEGERs.
+    if unsafe { QueryPerformanceCounter(&mut t) == 0 || QueryPerformanceFrequency(&mut f) == 0 }
+        || f <= 0
+    {
+        return 0;
+    }
+    (t as u128 * 1_000_000 / f as u128) as u64
+}
 pub struct Platform;
 pub type NativeBackend = native_client::NativeBackend<Platform>;
 impl PlatformContract for Platform {
@@ -65,6 +82,8 @@ impl PlatformContract for Platform {
         ObserveScopeKind::Subtree,
         ObserveScopeKind::Region,
         ObserveScopeKind::Menu,
+        #[cfg(feature = "next-windows-uia")]
+        ObserveScopeKind::Descendants,
     ];
     fn worker_args() -> Result<Vec<String>, Error> {
         Ok(vec![

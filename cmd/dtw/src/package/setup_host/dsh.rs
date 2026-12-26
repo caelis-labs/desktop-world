@@ -1,4 +1,4 @@
-use super::{package_path, Mode};
+use super::{package_path, DirectoryLock, Mode};
 use serde_json::{json, Value};
 use std::{collections::HashSet, ffi::OsString, path::Path};
 
@@ -272,13 +272,13 @@ fn edit_profile(home: &Path, url: &str, previous: &[&str], mode: Mode) -> Option
     };
 
     let (path, directory_lock) = open_profile_patch(home, url)?;
-    if directory_lock.try_lock().is_err() {
+    let Some(_guard) = DirectoryLock::acquire(directory_lock) else {
         return Some(super::host_action(
             "dsh_patch_lock_unavailable",
             "check_host_access",
             "Wait for the DSH profile operation to finish and check access to its configuration directory, then run setup resume.",
         ));
-    }
+    };
     let dir = path.parent()?;
     let (original, metadata) = read_patch(&path)?;
     let Edit::Write(updated) = plan_edit(&original, url, previous, mode)? else {
@@ -404,9 +404,9 @@ fn read_patch(path: &Path) -> Option<(String, std::fs::Metadata)> {
 }
 
 #[cfg(unix)]
-fn check_patch(home: &Path, path: &Path, url: &str) -> Option<std::fs::File> {
-    let (current, lock) = open_profile_patch(home, url)?;
-    lock.try_lock().ok()?;
+fn check_patch(home: &Path, path: &Path, url: &str) -> Option<DirectoryLock> {
+    let (current, file) = open_profile_patch(home, url)?;
+    let lock = DirectoryLock::acquire(file)?;
     if current != path {
         return None;
     }
@@ -417,7 +417,7 @@ fn check_patch(home: &Path, path: &Path, url: &str) -> Option<std::fs::File> {
 pub(in crate::package) fn check_registration(
     registered: &Value,
     install: &Value,
-) -> Option<std::fs::File> {
+) -> Option<DirectoryLock> {
     #[cfg(unix)]
     {
         let home = super::home()?.canonicalize().ok()?;
@@ -519,7 +519,7 @@ mod tests {
         let path = profile.join("cordis.patch.yml");
         fs::write(&path, "[]\n").unwrap();
         let (_, lock) = open_profile_patch(&home, NEW).unwrap();
-        lock.try_lock().unwrap();
+        let lock = DirectoryLock::acquire(lock).unwrap();
         let blocked = edit_profile(&home, NEW, &[], Mode::New).unwrap();
         assert_eq!(blocked["reason_code"], "dsh_patch_lock_unavailable");
         assert_eq!(blocked["manual_registration"], Value::Null);
@@ -540,7 +540,13 @@ mod tests {
         assert_eq!(fs::read_dir(profile).unwrap().count(), 2);
         let home = home.canonicalize().unwrap();
         let path = path.canonicalize().unwrap();
+        let held = check_patch(&home, &path, NEW).unwrap();
+        // A concurrent child can inherit this open file description until exec.
+        let inherited = held.0.try_clone().unwrap();
+        assert!(check_patch(&home, &path, NEW).is_none());
+        drop(held);
         assert!(check_patch(&home, &path, NEW).is_some());
+        drop(inherited);
         assert!(check_patch(&home, &path, OLD).is_none());
         let overlay = home.join(".dsh/cordis.patch.yml");
         fs::write(&overlay, "[]\n").unwrap();

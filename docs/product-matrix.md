@@ -2,6 +2,8 @@
 
 此页描述当前源码能力；已发行版本以对应 [Release](https://github.com/caelis-labs/desktop-world/releases) 的资产和说明为准。构建、原生测试、真实 Agent 任务和最终安装包验收是不同证据，不相互替代。当前开发分支的实机条件与结果见 [PR #107 Windows 验收](windows-pr107-acceptance-2026-11-05.md)、[Windows 修复验收](windows-fixes-acceptance-2026-11-03.md) 和 [macOS 连续操作验收](macos-usability-acceptance-2026-11-04.md)。DSH 输入问题的[定向回归](dsh-v035-input-regression-2026-11-05.md)与完整 Cordis 插件的[56 项待测方案](dsh-cordis-acceptance-plan-2026-11-05.md)另列；不能把后者视为已通过。
 
+限定父组和窗口、新回执、带保护的图像点击目前只进入[独立验证构建](next-validation.md)。没有启用相应 provider 的平台会拒绝这些调用。下表和发行包 Skill 继续描述已发布范围。观察与前台限制的行为见[候选接口说明](next-api.md)。
+
 | 能力 | 当前支持 | 限制 |
 | --- | --- | --- |
 | Agent 接入 | 标准本地 stdio MCP + Skill；Caelis、DSH、agy、OpenCode、Pi、Grok Build；`apps` + `exec({app, source})`，脚本方法见[随包 API](../skills/dtw/API.md#methods) | 新增三宿主仅有 [macOS 基本安装/GUI 验收](agent-install-acceptance-2026-11-17.md)；Harness 自行负责审批；远程传输尚未接入 |

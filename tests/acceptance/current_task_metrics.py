@@ -4,6 +4,7 @@ import re
 
 from browser_workbench_probe import PAYLOAD_MEASUREMENT, decode_tool_output, denied_route_attempt, json_bytes, record_rows
 from app_client import require
+from execution_evidence import attach_trace, identifier, image_pixels, natural, write_metrics
 
 
 def selected_calls(calls, name):
@@ -85,7 +86,42 @@ def check_catalog(data, model_text):
                 rest[1 + end:]) is not None, 'Invalid textual app name or state')
 
 
-def metrics(calls, name, *, allowed_apps):
+def model_admission(executions, host_exposure):
+    """Join a supervisor's model-input record, never infer admission from MCP bytes."""
+    result = {'model_image_count': None, 'model_image_pixels': None,
+              'model_tokens': None, 'tokenizer': None,
+              'image_unavailable_calls': sum(row.get('image_unavailable') is True for row in executions)}
+    if host_exposure is None:
+        return result
+    require(isinstance(host_exposure, list) and len(host_exposure) == len(executions)
+            and executions, 'Incomplete model exposure')
+    tokens, tokenizers = [], set()
+    images = pixels = 0
+    for execution, observed in zip(executions, host_exposure):
+        require(isinstance(observed, dict) and natural(observed.get('agent_call'))
+                and observed['agent_call'] == execution['agent_call']
+                and identifier(observed.get('execution_id'))
+                and observed['execution_id'] == execution.get('execution_id'), 'Model exposure identity mismatch')
+        count, area = observed.get('images'), observed.get('image_pixels')
+        require(natural(count) and natural(area) and count <= 1 and bool(count) == bool(area)
+                and (not count or execution.get('image_count') == 1)
+                and not (count and execution.get('image_unavailable')), 'Invalid model image admission')
+        images += count
+        pixels += area
+        if observed.get('tokens') is not None:
+            require(natural(observed['tokens']) and identifier(observed.get('tokenizer')),
+                    'Invalid model token measurement')
+            tokens.append(observed['tokens'])
+            tokenizers.add(observed['tokenizer'])
+    result.update(model_image_count=images, model_image_pixels=pixels)
+    if (len(tokens) == len(executions) and len(tokenizers) == 1
+            and len({row.get('payload_format') for row in executions}) == 1):
+        result.update(model_tokens=sum(tokens), tokenizer=tokenizers.pop())
+    return result
+
+
+def metrics(calls, name, *, allowed_apps, trace=None, run_id=None, writes=None,
+            expected_writes=None, host_exposure=None):
     issues = [{'agent_call': number, 'kind': 'denied_route_attempt'}
               for number, call in enumerate(calls, 1) if denied_route_attempt(call)]
     executions = []; total_json = total_text = total_images = image_count = source_bytes = 0
@@ -93,6 +129,11 @@ def metrics(calls, name, *, allowed_apps):
     durations = []
     for number, call, method, arguments in selected:
         row = {'agent_call': number, 'execution_id': None, 'follows_failed_exec': previous_failed}
+        if method == 'exec' and isinstance(arguments, dict) and isinstance(arguments.get('source'), str):
+            # Failed attempts consumed these bytes too, including a lost reply.
+            source_bytes += len(arguments['source'].encode('utf-8', errors='replace'))
+        if call.get('image_unavailable'):
+            row['image_unavailable'] = True
         failed = False
         shutdown_errors = None
         try:
@@ -103,6 +144,7 @@ def metrics(calls, name, *, allowed_apps):
             shutdown_errors = data.get('shutdown_errors')
             if shutdown_errors:
                 row['shutdown_errors'] = shutdown_errors
+            row['payload_format'] = 'json' if model_text is None else 'text'
             if model_text is None:
                 total_json += json_bytes(data)
             else:
@@ -112,6 +154,9 @@ def metrics(calls, name, *, allowed_apps):
             if call.get('image_unavailable') or images is None:
                 images_complete = False
             else:
+                require(natural(images), 'Invalid image byte count')
+                row['image_count'] = int(bool(images))
+                row['image_pixels'] = image_pixels(data, row['image_count'])
                 total_images += images
             # Image bytes/count describe exposed payloads, not model admission.
             if images:
@@ -125,7 +170,6 @@ def metrics(calls, name, *, allowed_apps):
                         require(isinstance(data.get('view'), dict), 'Textual scene lacks view metadata')
                     retain_diagnostics(row, model_text.sections)
                 check_execution(data, arguments, allowed_apps)
-                source_bytes += len(arguments['source'].encode())
             elif method == 'apps':
                 require(isinstance(arguments, dict) and set(arguments) <= {'query', 'state', 'offset', 'limit', 'snapshot'}, 'Invalid apps arguments')
                 check_catalog(data, model_text)
@@ -143,7 +187,7 @@ def metrics(calls, name, *, allowed_apps):
             issues.append(issue)
             images_complete = False
         duration = call.get('duration_seconds')
-        if isinstance(duration, (int, float)) and duration >= 0:
+        if type(duration) in (int, float) and 0 <= duration < float('inf'):
             durations.append(duration)
         if method == 'exec':
             row['failed'] = failed
@@ -151,24 +195,44 @@ def metrics(calls, name, *, allowed_apps):
             executions.append(row)
     if not executions:
         issues.append({'kind': 'missing_task_execution'})
-    return {'protocol': 'apps/exec', 'agent_tool_calls': len(calls), 'mcp_calls': len(selected),
+    result = {'protocol': 'apps/exec', 'agent_tool_calls': len(calls), 'mcp_calls': len(selected),
             'exec_calls': len(executions), 'mcp_json_bytes': total_json, 'mcp_text_bytes': total_text,
             'mcp_payload_bytes': total_json + total_text, 'source_bytes': source_bytes,
             'payload_measurement': PAYLOAD_MEASUREMENT,
             'image_bytes': total_images if images_complete else None,
-            'image_bearing_calls': image_count, 'image_measurement': 'exposed_payload; model admission requires harness evidence',
+            'image_bearing_calls': image_count,
+            'mcp_image_count': image_count if images_complete else None,
+            'mcp_image_pixels': sum(row['image_pixels'] for row in executions) if images_complete
+                and all(natural(row.get('image_pixels')) for row in executions) else None,
+            'image_measurement': 'exposed payload; model admission requires harness evidence',
             'mcp_call_seconds': sum(durations) if len(durations) == len(selected) else None,
-            'timing_measurement': 'harness tool duration; includes transport, not isolated native time',
+            'timing_measurement': 'cumulative harness tool durations including transport, wall time unknown without intervals',
             'read_refreshes': None, 'script_host_calls': None,
             'counter_boundary': 'compact output has no method/read-refresh counters; do not infer them from source',
             'duplicate_business_writes': None, 'write_measurement': 'independent fixture journal, never dispatch counts',
             'executions': executions, 'issues': issues}
+    if trace is not None or run_id is not None:
+        attach_trace(result, trace, run_id)
+    if expected_writes is not None:
+        result.update(write_metrics(writes, expected_writes))
+        if result['business_write_predicate'] is not True:
+            issues.append({'kind': 'business_write_mismatch' if writes is not None else 'missing_business_journal'})
+    try:
+        result.update(model_admission(executions, host_exposure))
+    except AssertionError as error:
+        result.update(model_admission(executions, None))
+        issues.append({'kind': 'invalid_model_exposure', 'reason': str(error)})
+    return result
 
 
 def recovery_metrics(calls, name):
     apps = {arguments.get('app') for _, _, method, arguments in selected_calls(calls, name)
             if method == 'exec' and isinstance(arguments, dict) and isinstance(arguments.get('app'), str)}
     rows = metrics(calls, name, allowed_apps=apps)['executions']
+    for row in rows:
+        # Recovery diagnostics remain comparable across wire projections.
+        for field in ('payload_format', 'image_count', 'image_pixels'):
+            row.pop(field, None)
     return {'executions': rows, 'attempted_exec': len(rows),
             'failed_exec': sum(row['failed'] for row in rows),
             'successful_exec': sum(not row['failed'] for row in rows),

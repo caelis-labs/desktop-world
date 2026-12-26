@@ -34,6 +34,32 @@ fn atomic_capture_without_a_script_ledger_never_prepares_focus() {
 }
 
 #[test]
+fn process_limits_deny_occluded_capture_before_focus_or_retry() {
+    for (impact, code) in [
+        (Impact::ObserveOnly, "observation_only"),
+        (Impact::NoForeground, "foreground_required"),
+    ] {
+        let (mut owner, backend) = coordinator();
+        Arc::get_mut(&mut owner).unwrap().impact = impact;
+        backend
+            .0
+            .model
+            .lock()
+            .unwrap()
+            .capture_errors
+            .push_back(occluded());
+        let reply = capture_script(&owner);
+        assert_code(&reply, code);
+        assert!(reply.image.is_none());
+        assert_eq!(backend.0.captures.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.0.actions.load(Ordering::SeqCst), 0);
+        let resolution = &reply.data["script"]["steps"][1]["resolution"];
+        assert_eq!(resolution["stage"], "prepare_focus");
+        assert!(resolution.get("focus_preparation").is_none());
+    }
+}
+
+#[test]
 fn occluded_capture_prepares_focus_once_and_retains_action_evidence() {
     let (owner, backend) = coordinator();
     {

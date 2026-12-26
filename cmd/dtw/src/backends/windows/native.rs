@@ -3,6 +3,8 @@
 use super::input;
 mod gestures;
 mod lifecycle;
+#[cfg(feature = "next-windows-uia")]
+mod locator;
 use crate::backends::input_sequence::{self, Step};
 use crate::image_wire::{foreground_frame, foreground_json};
 use crate::{
@@ -433,6 +435,8 @@ fn child_element_incarnation(
 struct ObservedElement {
     element: IUIAutomationElement,
     incarnation: Option<(HWND, u64)>,
+    #[cfg(feature = "next-windows-uia")]
+    locator_name: Option<String>,
 }
 impl ObservedElement {
     fn validate(&self, window: HWND) -> Result<(), Error> {
@@ -451,6 +455,8 @@ struct Query {
     target: WindowTarget,
     root: IUIAutomationElement,
     scope_root: IUIAutomationElement,
+    #[cfg(feature = "next-windows-uia")]
+    parent: Option<ObservedElement>,
     menu_scope: bool,
     frontier: Vec<(IUIAutomationElement, u32)>,
     visited: HashSet<Vec<i32>>,
@@ -973,12 +979,41 @@ impl Store {
             let root = unsafe { uia.ElementFromHandle(window) }.map_err(uia_read_failure)?;
             let scope = &r["query"]["scope"];
             let mut first = root.clone();
+            #[cfg(feature = "next-windows-uia")]
+            let mut parent = None;
             let mut region = None;
             let mut capture_bounds = None;
             let mut source_render_size = None;
             match scope["kind"].as_str().unwrap_or("window") {
                 "window" => (),
                 "menu" => (),
+                #[cfg(feature = "next-windows-uia")]
+                "descendants" => {
+                    let old = self
+                        .queries
+                        .get(string(scope, "binding")?)
+                        .ok_or(Error::StaleObservation)?;
+                    if old.target != target
+                        || old.expires <= Instant::now()
+                        || old.role.as_deref() != Some("group")
+                        || old.menu_scope
+                        || old.region.is_some()
+                        || old.parent.is_some()
+                        || old.gap.is_some()
+                        || !old.frontier.is_empty()
+                        || old.pending.is_some()
+                        || role.as_deref() != Some("button")
+                        || !unsafe { uia.CompareElements(&old.root, &old.scope_root) }
+                            .map_err(failed)?
+                            .as_bool()
+                    {
+                        return Err(Error::StaleObservation);
+                    }
+                    let selected = old.element(number(scope, "element")?, window)?;
+                    locator::group(&uia, selected, window, target.app.pid, &root, until)?;
+                    first = selected.element.clone();
+                    parent = Some(selected.clone());
+                }
                 "subtree" => {
                     let old = self
                         .queries
@@ -1052,6 +1087,8 @@ impl Store {
                 target: target.clone(),
                 frontier: vec![(first.clone(), 0)],
                 scope_root: first,
+                #[cfg(feature = "next-windows-uia")]
+                parent,
                 menu_scope: scope["kind"] == "menu",
                 root,
                 visited: HashSet::new(),
@@ -1086,6 +1123,10 @@ impl Store {
         owned(&uia, &q.scope_root, &q.root, until).map_err(retained_error)?;
         let current_root = unsafe { uia.ElementFromHandle(window) }.map_err(failed)?;
         owned(&uia, &q.scope_root, &current_root, until).map_err(retained_error)?;
+        #[cfg(feature = "next-windows-uia")]
+        if let Some(parent) = &q.parent {
+            locator::group(&uia, parent, window, target.app.pid, &current_root, until)?;
+        }
         let walker = unsafe { uia.RawViewWalker() }.map_err(failed)?;
         let metadata_cache = super::discovery_cache::Cache::new(&uia);
         let page_started = Instant::now();
@@ -1242,6 +1283,17 @@ impl Store {
                 ObservedElement {
                     element,
                     incarnation,
+                    #[cfg(feature = "next-windows-uia")]
+                    locator_name: if matches!(row["role"].as_str(), Some("group" | "button"))
+                        && row["name_incomplete"] != true
+                    {
+                        row["name"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty() && s.chars().count() <= 256)
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    },
                 },
             );
             let size = row.to_string().len();
@@ -2058,6 +2110,19 @@ impl Store {
         query: &Query,
         until: Instant,
     ) -> Result<input_sequence::Mutation<'static>, Error> {
+        self.semantic_checks(target, window, uia, element, query, until)?;
+        self.input_boundary(target, window, until)?;
+        input::mutation(until)
+    }
+    fn semantic_checks(
+        &self,
+        target: &WindowTarget,
+        window: HWND,
+        uia: &IUIAutomation,
+        element: &IUIAutomationElement,
+        query: &Query,
+        until: Instant,
+    ) -> Result<(), Error> {
         // Pattern and property getters can block. Re-prove membership after
         // those reads, while still outside the active mutation/cleanup interval.
         if !unsafe { element.CurrentIsEnabled() }
@@ -2072,8 +2137,7 @@ impl Store {
         if !unsafe { IsWindowEnabled(window) }.as_bool() {
             return Err(failed("Target is disabled by a modal window"));
         }
-        self.input_boundary(target, window, until)?;
-        input::mutation(until)
+        Ok(())
     }
     fn action(&mut self, r: &Value, until: Instant) -> Value {
         let mut dispatched = false;
@@ -2104,6 +2168,23 @@ impl Store {
                 let observed = q.element(number(r, "element")?, window)?;
                 let element = observed.element.clone();
                 let uia = self.uia()?;
+                #[cfg(feature = "next-windows-uia")]
+                let strict = q.parent.is_some() || r.get("_locator_before_us").is_some();
+                #[cfg(not(feature = "next-windows-uia"))]
+                let strict = false;
+                #[cfg(feature = "next-windows-uia")]
+                let preparation_scope = if strict {
+                    let scope = locator::prove(&uia, &q, observed, window, r, until)?;
+                    unsafe {
+                        element
+                            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    }
+                    .map_err(|_| Error::UnsupportedCapability)?;
+                    locator::deadline(r)?;
+                    Some(scope)
+                } else {
+                    None
+                };
                 owned(&uia, &element, &q.root, until)?;
                 if !unsafe { element.CurrentIsEnabled() }
                     .map_err(failed)?
@@ -2116,6 +2197,10 @@ impl Store {
                 check(until)?;
                 let receiver = keyboard_window(window, target.app.pid)?;
                 let mut cursor = super::cursor::Emitter::new(&r["cursor_feedback"], &target);
+                #[cfg(feature = "next-windows-uia")]
+                if let Some(scope) = preparation_scope {
+                    scope.confirm(r, until)?;
+                }
                 self.prepare_receiver(&target, receiver, until, &mut preparation, cursor.as_mut())?;
                 observed.validate(window)?;
                 route = Some("foreground");
@@ -2125,7 +2210,8 @@ impl Store {
                     None
                 };
                 let mut menu_expansion = None;
-                if op == "press"
+                if !strict
+                    && op == "press"
                     && unsafe { element.CurrentControlType() }.map_err(failed)?
                         == UIA_MenuItemControlTypeId
                 {
@@ -2207,10 +2293,25 @@ impl Store {
                 } else if let Ok(pattern) = unsafe {
                     element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                 } {
-                    let _mutation =
-                        self.semantic_admission(&target, window, &uia, &element, &q, until)?;
+                    self.semantic_checks(&target, window, &uia, &element, &q, until)?;
+                    // Scope proof calls into the provider. Complete it before
+                    // acquiring the mutation guard needed by input cleanup.
+                    #[cfg(feature = "next-windows-uia")]
+                    let invoke_scope = if strict {
+                        Some(locator::prove(&uia, &q, observed, window, r, until)?)
+                    } else {
+                        None
+                    };
+                    self.input_boundary(&target, window, until)?;
+                    let _mutation = input::mutation(until)?;
+                    #[cfg(feature = "next-windows-uia")]
+                    if let Some(scope) = invoke_scope {
+                        scope.before_invoke(r, until)?;
+                    }
                     dispatched = true;
                     unsafe { pattern.Invoke() }.map_err(failed)?;
+                } else if strict {
+                    return Err(Error::UnsupportedCapability);
                 } else if let Ok(pattern) = unsafe {
                     element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                 } {
@@ -2367,6 +2468,8 @@ pub(super) fn role(id: UIA_CONTROLTYPE_ID) -> &'static str {
         50023 => "tree",
         50024 => "tree_item",
         50025 => "custom",
+        #[cfg(feature = "next-windows-uia")]
+        50026 => "group",
         50028 => "data_grid",
         50029 => "data_item",
         50030 => "document",

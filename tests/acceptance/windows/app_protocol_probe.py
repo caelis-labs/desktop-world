@@ -14,7 +14,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app_client import AppClient, METHODS, artifact_identity, require
+from app_client import AppClient, METHODS, artifact_identity, require, scoped_refusals
 from windows.transport import read
 
 
@@ -41,11 +41,26 @@ def wait_state(root, predicate, timeout=8):
     return wait(matched, timeout)
 
 
+def refusal_state(root, child):
+    """Wait for a fresh UI-thread publication and include transient events."""
+    first = wait_state(root, lambda row: row['ready'] and row['pid'] == child.pid)
+    current = wait_state(root, lambda row: row['sequence'] > first['sequence'])
+    require(child.poll() is None and current['pid'] == child.pid and current['ready']
+            and not current['closed'] and not current['keys_down_global'], 'WinForms witness unavailable')
+    events = (root / 'events.jsonl').read_text(encoding='utf-8-sig')
+    require(events.endswith('\n') and [json.loads(line)['kind'] for line in events.splitlines()] == ['shown'],
+            'Unexpected input or incomplete WinForms event journal')
+    return {k: current[k] for k in ('pid', 'hwnd', 'foreground', 'text', 'editor_focused', 'saved',
+                                    'saves', 'increments', 'modal_open', 'menu_open', 'left_up', 'right_up')}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dtw', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--installed-package', type=Path)
+    parser.add_argument('--scoped-refusal-only', action='store_true',
+                        help='Check unsupported guarded writes against one owned WinForms target')
     args = parser.parse_args()
     require(os.name == 'nt', 'Windows desktop required; cross compilation is not GUI acceptance')
     output = args.output.resolve()
@@ -83,6 +98,16 @@ def main():
         returned, _ = client.execute(app, 'return await app.look({full:true});')
         require(returned['view']['kind'] == 'full' and 'result' not in returned, returned)
         require(returned['view']['semantics']['complete'] and returned['view']['elements'], returned)
+        if args.scoped_refusal_only:
+            report['scope'] = 'Windows named-window and group locator refusal only, no positive support claim'
+            names = {row.get('name') for row in returned['view']['elements']}
+            require({'Increment', 'Message'} <= names, 'Missing unscoped controls')
+            proof = scoped_refusals(lambda source: client.execute(app, source, allow_error=True),
+                                    lambda: refusal_state(root, child), button='Increment', editor='Message',
+                                    title='DTW Windows Smoke A')
+            record('unsupported_scoped_writes', **proof)
+            report['passed'] = True
+            return
         unchanged, _ = client.execute(app, 'return await app.look();')
         require(unchanged['view'] == {'kind': 'unchanged'} and 'result' not in unchanged, unchanged)
         require(client.metrics[-1]['json_bytes'] <= 512, client.metrics[-1])
@@ -148,6 +173,13 @@ def main():
             report['fixture_exit'] = child.returncode
             if child.returncode != 0:
                 cleanup_errors.append('owned fixture exited nonzero')
+            if args.scoped_refusal_only and report['passed']:
+                try:
+                    events = (root / 'events.jsonl').read_text(encoding='utf-8-sig')
+                    require(events.endswith('\n') and [json.loads(line)['kind'] for line in events.splitlines()]
+                            == ['shown', 'closed'], 'Late input or missing WinForms closure')
+                except (OSError, ValueError, KeyError, TypeError, AssertionError) as error:
+                    cleanup_errors.append(str(error))
         if cleanup_errors:
             report['passed'] = False
             report['cleanup_errors'] = cleanup_errors

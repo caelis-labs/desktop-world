@@ -87,7 +87,9 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                 let probe = validate_probe(
                     target,
                     desired,
-                    self.backend.probe_window_state(target, desired, &call)?,
+                    provider_read("windowState", || {
+                        self.backend.probe_window_state(target, desired, &call)
+                    })?,
                 )?;
                 self.remaining(deadline, Some(deadline))?;
                 if self.backend.stamp() != provider {
@@ -107,7 +109,7 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                     .saturating_duration_since(self.clock.now())
                     .min(deadline.saturating_duration_since(self.clock.now()))
                     .min(Duration::from_millis(20));
-                std::thread::sleep(delay);
+                crate::runtime::probe_delay(delay);
                 if self.clock.now() >= until {
                     return Ok(WindowWaitResult { probe, samples });
                 }

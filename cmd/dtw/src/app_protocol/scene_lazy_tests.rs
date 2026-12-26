@@ -152,6 +152,85 @@ fn selector_follows_popup_after_read(read_delay: Duration) {
 }
 
 fn selector_with_popup_after_read(source: &'static str, read_delay: Duration) -> (Reply, Catalog) {
+    selector_after_read(source, read_delay, false, true)
+}
+
+#[test]
+fn single_window_selector_writes_cannot_follow_a_new_or_replacement_receiver() {
+    for keep_first in [true, false] {
+        let (reply, catalog) = selector_after_read(
+            "await app.click('Popup action');",
+            Duration::ZERO,
+            true,
+            keep_first,
+        );
+        assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            reply.data["error"]["code"], "target_changed",
+            "{}",
+            reply.data
+        );
+        let result = crate::app_protocol::projection::execution(reply);
+        assert_eq!(
+            result.data["failure"]["dispatch"], "not_dispatched",
+            "{}",
+            result.data
+        );
+    }
+}
+
+#[test]
+fn read_only_pair_never_admits_an_implicit_press_or_edit() {
+    let (server, catalog) = agent();
+    {
+        let mut model = catalog.backend.0.model.lock().unwrap();
+        model.single_window_selector_writes = true;
+        model.filtered_observation = true;
+        model.inventory = Some(test_inventory(vec![
+            scene_window(application(), 101, 0, "First"),
+            scene_window(application(), 102, 1, "Second"),
+        ]));
+    }
+    for (id, source) in [
+        ("pair_press", "await app.click('Increment');"),
+        (
+            "pair_edit",
+            "await app.setValue({selector:{text:'Increment'},value:'forbidden'});",
+        ),
+    ] {
+        let reply = exec(&server, id, source);
+        assert_eq!(
+            reply.data["error"]["code"], "unsupported_capability",
+            "{}",
+            reply.data
+        );
+        let result = crate::app_protocol::projection::execution(reply);
+        assert_eq!(
+            result.data["failure"]["dispatch"], "not_dispatched",
+            "{}",
+            result.data
+        );
+    }
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
+    let read = exec(&server, "pair_read", "await app.look({full:true});");
+    assert!(!read.is_error, "{}", read.data);
+    catalog.backend.0.model.lock().unwrap().inventory = Some(test_inventory(vec![scene_window(
+        application(),
+        102,
+        0,
+        "Second",
+    )]));
+    let fresh = exec(&server, "new_single", "await app.click('Increment');");
+    assert!(!fresh.is_error, "{}", fresh.data);
+    assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 1);
+}
+
+fn selector_after_read(
+    source: &'static str,
+    read_delay: Duration,
+    single_window: bool,
+    keep_first: bool,
+) -> (Reply, Catalog) {
     let (server, catalog) = agent();
     let window = |native_id, rank| WindowInfo {
         target: WindowTarget {
@@ -166,6 +245,7 @@ fn selector_with_popup_after_read(source: &'static str, read_delay: Duration) ->
     {
         let mut model = catalog.backend.0.model.lock().unwrap();
         model.filtered_observation = true;
+        model.single_window_selector_writes = single_window;
         model.inventory = Some(test_inventory(vec![window(101, 1)]));
         model.window_semantics.insert(101, vec![]);
         let action = Element {
@@ -190,8 +270,11 @@ fn selector_with_popup_after_read(source: &'static str, read_delay: Duration) ->
     let worker = std::thread::spawn(move || exec(&running, "late_popup", source));
     gate.entered();
     std::thread::sleep(read_delay);
-    catalog.backend.0.model.lock().unwrap().inventory =
-        Some(test_inventory(vec![window(102, 0), window(101, 1)]));
+    let mut next = vec![window(102, 0)];
+    if keep_first {
+        next.push(window(101, 1));
+    }
+    catalog.backend.0.model.lock().unwrap().inventory = Some(test_inventory(next));
     gate.release();
     (worker.join().unwrap(), catalog)
 }

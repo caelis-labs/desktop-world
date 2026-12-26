@@ -97,10 +97,42 @@ fn desktop_read(operation: &str) -> bool {
             | "observe"
             | "observe_next"
             | "read_text"
+            | "group_hints"
+            | "visual_sample"
             | "probe_window_state"
             | "capture"
             | "prove_associated_surface"
     )
+}
+
+pub(super) fn passive_operation(request: &Value) -> bool {
+    let op = request["operation"].as_str().unwrap_or("");
+    if matches!(op, "release" | "end_input_scope" | "end_execution") {
+        return true;
+    }
+    // A request to read the target is not authority to sample a different
+    // window for attribution, even when only its alpha would be returned.
+    if op == "prove_associated_surface" || request.get("_visual_probe").is_some() {
+        return false;
+    }
+    // Input hints can acquire a display assertion, start presentation, or
+    // prepare activation even before a payload arrives. Reject them on reads.
+    (desktop_read(op)
+        || matches!(
+            op,
+            "catalog" | "discover_apps" | "resolve_app" | "application_exited" | "validate"
+        ))
+        && [
+            "_defer_foreground",
+            "_execution_foreground",
+            "_execution_guard",
+            "_allow_activation",
+            "_scroll_guard",
+            "_semantic_presentation",
+            "_cursor_endpoint",
+        ]
+        .iter()
+        .all(|key| request.get(*key).is_none())
 }
 
 fn desktop_refusal(operation: &str, get_state: impl FnOnce() -> i32) -> Option<Value> {
@@ -765,12 +797,29 @@ fn background(
     background_result(result, !directed_chrome_hover && !middle_click)
 }
 
-fn dispatch(request: Value, leased: &mut bool, scene_worker: bool) -> Value {
+fn dispatch(request: Value, leased: &mut bool, scene_worker: bool, passive_reads: bool) -> Value {
+    let restricted = passive_reads || request["_passive_read"] == true;
+    if restricted && !passive_operation(&request) {
+        return json!({"error":"observation_only","message":super::PASSIVE_DENIAL,
+            "dispatch":"not_dispatched","evidence":"unverified"});
+    }
     let _execution = super::execution_guard::Scope::new(&request, remaining(&request), || {
         TERMINATING.load(Ordering::Relaxed)
     });
-    let proofs = super::associated_proof::Scope::new(scene_worker && *leased, remaining(&request));
-    let mut result = dispatch_request(request, leased, scene_worker, native);
+    let proofs = super::associated_proof::Scope::new(
+        scene_worker && *leased,
+        remaining(&request),
+        restricted,
+    );
+    let mut result = dispatch_request(request, leased, scene_worker, |call, scene| {
+        if restricted && call["_passive_read"] != true {
+            // Include any helper reads synthesized inside this worker.
+            let mut tightened = call.clone();
+            tightened["_passive_read"] = json!(true);
+            return native(&tightened, scene);
+        }
+        native(call, scene)
+    });
     proofs.finish(&mut result);
     if let Some(error) = super::execution_guard::failure() {
         result["error"] = error["error"].clone();
@@ -1146,6 +1195,9 @@ fn dispatch_owned(
     request["pid"] = before["surface_owner"]["pid"].clone();
     request["surface_owner"] = before["surface_owner"].clone();
     request["window_id"] = request["target"]["native_id"].clone();
+    if request.get("_visual_probe").is_some() {
+        request["_confirmed_bounds"] = before["bounds"].clone();
+    }
     if matches!(op.as_str(), "click" | "move" | "drag") {
         let mut focus = request.clone();
         focus["operation"] = json!("focus");
@@ -1281,12 +1333,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn passive_workers_refuse_effects_before_dispatch_and_keep_cleanup_available() {
+        for op in [
+            "catalog",
+            "discover_apps",
+            "resolve_app",
+            "application_exited",
+            "validate",
+            "windows",
+            "bind_window",
+            "observe",
+            "observe_next",
+            "read_text",
+            "group_hints",
+            "visual_sample",
+            "probe_window_state",
+            "capture",
+            "release",
+            "end_input_scope",
+            "end_execution",
+        ] {
+            assert!(passive_operation(&json!({"operation":op})), "{op}");
+        }
+        for op in [
+            "prove_associated_surface",
+            "launch_app",
+            "quit_app",
+            "close_window",
+            "focus",
+            "focus_app",
+            "keypress",
+            "keypress_app",
+            "press",
+            "type_text",
+            "set_value",
+            "show_menu",
+            "invoke_menu",
+            "select_option",
+            "scroll",
+            "click",
+            "drag",
+            "move",
+            "prepare_foreground",
+            "begin_execution_focus",
+            "validate_background",
+            "try_native_point_press",
+            "try_sheet_cancel",
+            "try_native_window_move",
+            "future_operation",
+        ] {
+            assert!(!passive_operation(&json!({"operation":op})), "{op}");
+            for scene in [false, true] {
+                for (launch, call) in [(true, false), (false, true), (true, true)] {
+                    let mut leased = false;
+                    let result = dispatch(
+                        json!({"operation":op,"passive_reads":false,"_passive_read":call}),
+                        &mut leased,
+                        scene,
+                        launch,
+                    );
+                    assert_eq!(result["error"], "observation_only");
+                    assert_eq!(result["dispatch"], "not_dispatched");
+                    assert!(!leased);
+                }
+            }
+        }
+        for flag in [
+            "_defer_foreground",
+            "_execution_guard",
+            "_cursor_endpoint",
+            "_visual_probe",
+        ] {
+            assert!(!passive_operation(
+                &json!({"operation":"capture",(flag):true})
+            ));
+        }
+    }
+
+    #[test]
     fn lock_blocks_new_work_without_stranding_cleanup_or_reporting_empty_views() {
         for op in [
             "windows",
             "observe",
             "observe_next",
             "read_text",
+            "group_hints",
+            "visual_sample",
             "capture",
             "launch_app",
             "focus",
@@ -1605,13 +1737,14 @@ mod tests {
         let mut leased = false;
         let request =
             json!({"operation":"prove_associated_surface", "deadline_unix_ms":now_ms()+1000});
-        let result = dispatch(request, &mut leased, false);
+        let result = dispatch(request, &mut leased, false, false);
         assert_eq!(result["error"], "invalid_request");
         assert!(!leased);
         let result = dispatch(
             json!({"operation":"prove_associated_surface", "deadline_unix_ms":0}),
             &mut leased,
             true,
+            false,
         );
         assert_eq!(result["error"], "deadline_exceeded");
         assert!(!leased);
@@ -1919,7 +2052,7 @@ mod tests {
     fn resident_ax_worker_never_acquires_a_scene_or_dispatches_pixel_input() {
         for operation in ["capture", "click", "scroll"] {
             let mut leased = false;
-            let reply = dispatch(json!({"operation":operation}), &mut leased, false);
+            let reply = dispatch(json!({"operation":operation}), &mut leased, false, false);
             assert_eq!(reply["error"], "invalid_request");
             assert!(!leased);
             if input_operation(operation) {
@@ -1983,6 +2116,7 @@ pub fn worker_entry() -> bool {
         Some("--dtw-scene-worker") => true,
         _ => return false,
     };
+    let passive_reads = std::env::var_os(super::PASSIVE_READS_ENV).is_some_and(|v| v == "1");
     unsafe {
         dtw_set_pointer_presenter(Some(super::pointer_presentation::native_posted));
         dtw_set_associated_surface_prover(
@@ -2019,8 +2153,8 @@ pub fn worker_entry() -> bool {
         if TERMINATING.load(Ordering::Relaxed) {
             break;
         }
-        let result =
-            json!({"request_id":request_id,"result":dispatch(request,&mut leased,scene_worker)});
+        let result = json!({"request_id":request_id,
+            "result":dispatch(request,&mut leased,scene_worker,passive_reads)});
         if writeln!(output, "{result}")
             .and_then(|_| output.flush())
             .is_err()

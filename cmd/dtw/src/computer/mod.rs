@@ -301,6 +301,26 @@ pub struct ImageFrame {
     pub png: Vec<u8>,
 }
 
+/// A private, independently sampled single-display surface. Providers must
+/// prove full visibility and equal layer order before and after capture. Geometry is in the same screen space as WindowLayout.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisualSurface {
+    pub target: WindowTarget,
+    pub bounds: [f64; 4],
+    pub display_id: u64,
+    pub display_bounds: [f64; 4],
+    pub display_pixels: [u32; 2],
+    /// Provider-local comparison only. Never serialized into the model view.
+    pub stack_token: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisualSample {
+    pub surface: VisualSurface,
+    /// Only fully visible, non-sensitive objects from the supplied binding.
+    pub regions: Vec<(ElementId, [f64; 4])>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PixelPoint {
     pub x: f64,
@@ -321,6 +341,9 @@ pub enum ObserveScopeKind {
     Menu,
     Subtree,
     Region,
+    // Internal proofs. These are not user-selectable observation scopes.
+    Descendants,
+    NamedWindow,
 }
 impl ObserveScopeKind {
     pub const ALL: [Self; 4] = [Self::Window, Self::Menu, Self::Subtree, Self::Region];
@@ -330,6 +353,8 @@ impl ObserveScopeKind {
             Self::Menu => "menu",
             Self::Subtree => "subtree",
             Self::Region => "region",
+            Self::Descendants => "descendants",
+            Self::NamedWindow => "named_window",
         }
     }
 }
@@ -338,6 +363,14 @@ pub enum ObserveScope {
     Window,
     Menu,
     Subtree(ElementId),
+    /// Excludes the root. The binding must pin the original named parent
+    /// and revalidate native ancestry before dispatch, even after paging.
+    Descendants(ElementId),
+    /// Retain the complete native title and recheck it at dispatch.
+    NamedWindow,
+    /// A private postcondition read. The provider must prove continuity
+    /// with the exact native root retained by the preceding verified press.
+    PressedWindow,
     Region(PixelRegion),
 }
 impl ObserveScope {
@@ -346,12 +379,14 @@ impl ObserveScope {
             Self::Window => ObserveScopeKind::Window,
             Self::Menu => ObserveScopeKind::Menu,
             Self::Subtree(_) => ObserveScopeKind::Subtree,
+            Self::Descendants(_) => ObserveScopeKind::Descendants,
+            Self::NamedWindow | Self::PressedWindow => ObserveScopeKind::NamedWindow,
             Self::Region(_) => ObserveScopeKind::Region,
         }
     }
     pub fn observation_kind(self) -> Option<ObservationKind> {
         match self {
-            Self::Subtree(_) => Some(ObservationKind::Semantic),
+            Self::Subtree(_) | Self::Descendants(_) => Some(ObservationKind::Semantic),
             Self::Region(_) => Some(ObservationKind::Pixels),
             _ => None,
         }
@@ -828,6 +863,14 @@ pub struct BackendObservationPage {
     pub discovery: DiscoveryPage,
 }
 
+/// An exact record-specific receipt that must still be absent after native
+/// input preparation. This is private to a single verified locator press.
+#[derive(Clone)]
+pub struct AbsentReceipt {
+    pub role: String,
+    pub name: String,
+}
+
 /// Statically selected capability groups; no generic tool escape.
 ///
 /// Implementations revalidate OS ownership and retain handles through completion.
@@ -836,6 +879,21 @@ pub struct BackendObservationPage {
 /// are nonblocking. Binding cleanup must be bounded and safe on any calling thread.
 pub trait Backend: Send + Sync {
     type Binding: Send;
+
+    /// Tighten one existing binding before a strict locator input. No I/O,
+    /// payload or new authority is permitted here. The provider must recheck
+    /// this budget at native admission, without shortening receipt/cleanup
+    /// timeouts. None allows one sample under the execution deadline.
+    fn bind_locator(
+        _binding: &mut Self::Binding,
+        _before: Option<std::time::Instant>,
+        _absent: Option<AbsentReceipt>,
+    ) -> Result<(), Error>
+    where
+        Self: Sized,
+    {
+        Err(Error::UnsupportedCapability)
+    }
 
     /// Whether this native owner can admit future work. This is a nonblocking
     /// lifecycle read, not a target validation or permission check. A false
@@ -869,8 +927,25 @@ pub trait Backend: Send + Sync {
     }
     fn stamp(&self) -> ProviderStamp;
     fn supports(&self, capability: Capability) -> bool;
+    /// A provider that exposes read-only multi-window discovery must keep
+    /// selector writes on one proven window throughout the original request.
+    fn single_window_selector_writes(&self) -> bool {
+        false
+    }
     fn uses_foreground_capture(&self) -> bool {
         false
+    }
+    /// Samples must validate the exact pixel binding's native content bounds
+    /// when supplied. Unknown visibility must never yield a sample.
+    fn visual_sample(
+        &self,
+        _target: &WindowTarget,
+        _semantic: Option<&Self::Binding>,
+        _pixels: Option<&Self::Binding>,
+        _elements: &[ElementId],
+        _call: &CallContext<'_>,
+    ) -> Result<VisualSample, Error> {
+        Err(Error::UnsupportedCapability)
     }
     fn capture_foreground(
         &self,
@@ -991,6 +1066,17 @@ pub trait Backend: Send + Sync {
         }
         self.observe_page(target, query, call)
     }
+    /// Optional diagnostic names for two retained, otherwise identical
+    /// buttons. Never return a value field, handle, or another app's data.
+    fn group_hints(
+        &self,
+        _target: &WindowTarget,
+        _binding: &Self::Binding,
+        _elements: [ElementId; 2],
+        _call: &CallContext<'_>,
+    ) -> Result<Option<[String; 2]>, Error> {
+        Ok(None)
+    }
     fn read_text(
         &self,
         _target: &WindowTarget,
@@ -1015,6 +1101,15 @@ pub trait Backend: Send + Sync {
         element: ElementId,
         call: &CallContext<'_>,
     ) -> ActionOutcome;
+    /// A private frame comparison must fail on the first unstable sample.
+    /// A provider's ordinary capture may retry and cannot substitute here.
+    fn capture_for_frame(
+        &self,
+        _target: &WindowTarget,
+        _call: &CallContext<'_>,
+    ) -> Result<BackendObservation<Self::Binding>, Error> {
+        Err(Error::UnsupportedCapability)
+    }
     fn capture(
         &self,
         _target: &WindowTarget,

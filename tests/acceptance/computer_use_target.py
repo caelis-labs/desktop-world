@@ -8,7 +8,7 @@ import time
 import traceback
 
 from app_client import AppClient, artifact_identity
-from computer_use_benchmark import BenchmarkReport, CoreCases, fixture_module, load_targets
+from computer_use_benchmark import BenchmarkReport, CoreCases, fixture_module, load_targets, settle_and_close
 
 
 def target_status(detail):
@@ -55,7 +55,8 @@ def run_target(args):
         target_manifest_sha256=hashlib.sha256((Path(__file__).parents[1] / 'fixtures/computer-use-app/scenarios.json').read_bytes()).hexdigest())
     identity['helper_files_sha256'] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted(Path(__file__).parent.glob('computer_use_*.py'))}
-    for name in ('app_client.py', 'chrome_isolation.py'):
+    for name in ('app_client.py', 'chrome_isolation.py', 'execution_evidence.py', 'input_impact.py',
+                 'input_impact_audit.py', 'standard_agent_probe.py'):
         identity['helper_files_sha256'][name] = hashlib.sha256(
             (Path(__file__).parent / name).read_bytes()).hexdigest()
     identity['chrome_observer_source_sha256'] = hashlib.sha256(
@@ -107,25 +108,13 @@ def run_target(args):
         # A lifecycle target can replace the client after a deliberate EOF. Keep
         # the replacement and the original attempt's close evidence independent.
         active_client = cases.client if cases is not None else client
-        fixture_cleanup = transport = None
-        try:
-            fixture_cleanup = fixture.close()
-        except Exception as error:
-            fixture_cleanup = {'passed': False, 'error': str(error)}
-        try:
-            if active_client is not None:
-                transport = active_client.close()
-        except Exception as error:
-            transport = {'error': str(error)}
-        transport_passed = (transport is not None and transport.get('returncode') == 0
-            and not transport.get('forced') and transport.get('native_workers_reaped') is True)
-        report.data['cleanup'] = {'fixture': fixture_cleanup, 'mcp': transport,
-            'passed': fixture_cleanup['passed'] and transport_passed}
+        report.data['cleanup'] = settle_and_close(active_client, fixture)
         clients = [item for item in (client, active_client) if item is not None]
         if client is active_client:
             clients = clients[:1]
         report.data['tool_errors'] = [row for item in clients for row in item.metrics if row['is_error']]
         report.data['clean_run'] = report.data['cleanup']['passed'] and not report.data['tool_errors']
+        report.check_journals(fixture)
         selected = next(row for row in report.data['cases'] if row['id'] == args.scenario)
         expected = selected.get('detail', {}).get('expected_tool_errors', [])
         report.data['expected_tool_errors'] = expected

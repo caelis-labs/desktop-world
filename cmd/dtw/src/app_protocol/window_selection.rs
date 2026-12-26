@@ -90,7 +90,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                     message: "No matching window appeared within the read deadline".into(),
                 });
             }
-            std::thread::sleep(
+            crate::runtime::probe_delay(
                 Duration::from_millis(50).min(until.saturating_duration_since(Instant::now())),
             );
         }

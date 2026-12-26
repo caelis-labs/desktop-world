@@ -74,12 +74,13 @@ struct Session {
     sequence: u64,
     deadline: Instant,
     local: bool,
+    passive_reads: bool,
 }
 thread_local! { static ACTIVE: RefCell<Option<Session>> = const { RefCell::new(None) }; }
 
 pub(super) struct Scope;
 impl Scope {
-    pub fn new(local: bool, budget: Duration) -> Self {
+    pub fn new(local: bool, budget: Duration, passive_reads: bool) -> Self {
         ACTIVE.with(|slot| {
             debug_assert!(
                 slot.borrow().is_none(),
@@ -90,6 +91,7 @@ impl Scope {
                 sequence: 0,
                 deadline: Instant::now() + budget,
                 local,
+                passive_reads,
             }));
         });
         Self
@@ -178,14 +180,26 @@ fn reply(bytes: &[u8], request_id: &Value) -> Result<Value, Value> {
 }
 
 fn prove(request: Value) -> Value {
+    prove_with_spawn(request, crate::backends::worker_image::spawn)
+}
+
+fn prove_with_spawn(
+    request: Value,
+    spawn: impl FnOnce(&[&str], &[(&str, String)]) -> Result<Worker, TransportError>,
+) -> Value {
     if request["operation"] != "prove_associated_surface" {
         return unavailable("Invalid association proof operation");
     }
-    let local = ACTIVE.with(|slot| slot.borrow().as_ref().map(|session| session.local));
-    match local {
+    let owner = ACTIVE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|session| (session.local, session.passive_reads))
+    });
+    match owner {
         None => return unavailable("Association proof has no native request owner"),
-        Some(true) => return super::worker::native(&request, true),
-        Some(false) => {}
+        Some((_, true)) => return unavailable("Passive reads cannot sample associated surfaces"),
+        Some((true, false)) => return super::worker::native(&request, true),
+        Some((false, false)) => {}
     }
     ACTIVE.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -218,8 +232,12 @@ fn prove(request: Value) -> Value {
         let request_id = request["request_id"].clone();
         session.owner.request(
             || {
-                crate::backends::spawn_current_worker(&["--dtw-scene-worker"])
-                    .map_err(transport_error)
+                // Only a non-passive dispatch can reach this child.
+                spawn(
+                    &["--dtw-scene-worker"],
+                    &[(super::PASSIVE_READS_ENV, "0".to_owned())],
+                )
+                .map_err(transport_error)
             },
             |child| {
                 let bytes = child
@@ -256,6 +274,31 @@ pub(super) extern "C" fn free(reply: *mut c_char) {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn proof_child_cannot_be_started_under_a_passive_read_limit() {
+        for passive in [false, true, false] {
+            let _scope = Scope::new(false, Duration::from_secs(2), passive);
+            let mut launch = None;
+            let deadline = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 2_000;
+            let result = prove_with_spawn(
+                json!({"operation":"prove_associated_surface","deadline_unix_ms":deadline}),
+                |args, env| {
+                    assert_eq!(args, ["--dtw-scene-worker"]);
+                    assert_eq!(env.len(), 1);
+                    assert_eq!(env[0].0, super::super::PASSIVE_READS_ENV);
+                    launch = Some(env[0].1.clone());
+                    Err(TransportError::spawn(std::io::Error::other("test stub")))
+                },
+            );
+            assert_eq!(launch.as_deref(), if passive { None } else { Some("0") });
+            assert_eq!(result["error"], "association_unavailable");
+        }
+    }
 
     #[test]
     fn proof_child_is_lazy_reused_and_reaped_before_local_handover() {

@@ -10,6 +10,6 @@ sudo apt-get install -y --no-install-recommends \
   -o Acquire::Retries=3 \
   -o Dir::Cache::archives="$cache_dir" \
   xvfb x11-utils x11-xserver-utils openbox tk \
-  libx11-dev dbus-bin dbus-daemon libglib2.0-bin at-spi2-core python3-gi gir1.2-gtk-3.0
+  gcc libc6-dev libx11-dev dbus-bin dbus-daemon libglib2.0-bin at-spi2-core python3-gi gir1.2-gtk-3.0
 sudo rm -rf "$cache_dir/lock" "$cache_dir/partial"
 sudo chown -R "$(id -u):$(id -g)" "$cache_dir"
