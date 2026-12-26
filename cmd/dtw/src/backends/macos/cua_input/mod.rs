@@ -20,6 +20,8 @@ struct Request {
     native_modal: bool,
     #[serde(default)]
     directed_chrome_hover: bool,
+    #[serde(default)]
+    frame_check: bool,
     operation: String,
     pid: i32,
     window_id: u32,
@@ -75,8 +77,24 @@ pub(super) fn pointer_available(needs_focus_record: bool) -> bool {
     skylight::pointer_available(needs_focus_record)
 }
 impl Request {
+    fn prime_pointer_focus(&self) -> bool {
+        // Even an app-local key record can replace a checked control. A
+        // framed click is admitted only with its existing receiver proved.
+        !self.frame_check
+            && pointer_needs_focus_record(
+                &self.operation,
+                &self.button,
+                &self.input_framework,
+                self.directed_chrome_hover,
+            )
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.pid > 0 && self.window_id != 0, "invalid input target");
+        anyhow::ensure!(
+            !self.frame_check || self.operation == "click",
+            "a private frame can only admit a click"
+        );
         anyhow::ensure!(
             [self.screen_x, self.screen_y, self.window_x, self.window_y]
                 .iter()
@@ -312,7 +330,7 @@ pub fn call(json: &str, context: *mut c_void, validate: Validate) -> Value {
         if request.keyboard() {
             skylight::prime_window_key(request.pid, request.window_id)?;
             control::arm_keyboard(request.window_id);
-        } else if needs_focus_record {
+        } else if request.prime_pointer_focus() {
             anyhow::ensure!(
                 skylight::activate_without_raise_with(request.pid, request.window_id, false),
                 "background focus preparation failed"
@@ -332,6 +350,7 @@ pub fn call(json: &str, context: *mut c_void, validate: Validate) -> Value {
                     request.window_id,
                     request.count as usize,
                     &[],
+                    request.frame_check,
                 )?
             }
             "click" if request.button == "left" => mouse::click_at_xy_generic(
@@ -343,6 +362,7 @@ pub fn call(json: &str, context: *mut c_void, validate: Validate) -> Value {
                 request.window_id,
                 request.count as usize,
                 &[],
+                request.frame_check,
             )?,
             "click" => mouse::click_at_xy_button(
                 request.pid,
@@ -358,6 +378,7 @@ pub fn call(json: &str, context: *mut c_void, validate: Validate) -> Value {
                     core_graphics::event::CGMouseButton::Right
                 },
                 &[],
+                request.frame_check,
             )?,
             "move" | "drag" => mouse::pointer_path(
                 request.pid,
@@ -500,6 +521,23 @@ impl Drop for AutoreleasePool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_checked_click_skips_the_local_activation_record() {
+        let mut request: Request = serde_json::from_value(serde_json::json!({
+            "operation":"click","input_framework":"appkit","pid":7,
+            "window_id":8,"deadline_unix_ms":1234
+        }))
+        .unwrap();
+        request.validate().unwrap();
+        assert!(request.prime_pointer_focus());
+        request.frame_check = true;
+        request.validate().unwrap();
+        assert!(!request.prime_pointer_focus());
+        request.operation = "keypress".into();
+        request.keys = vec!["A".into()];
+        assert!(request.validate().is_err());
+    }
 
     #[test]
     fn pointer_focus_records_are_limited_to_routes_that_need_them() {

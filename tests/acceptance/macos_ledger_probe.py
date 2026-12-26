@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Owned AppKit G01–G07 controls and G08/G11 process limits using the public stdio apps/exec contract.
+"""Owned AppKit G01–G07 controls using the public stdio apps/exec contract.
 
-Build with --features next-native, then pass --dtw and a fresh --output.
+Pass --dtw and a fresh --output.
 The supervisor alone arranges the reorder and reads the independent journal.
-Use --case disabled separately for an ordinary build without next-native.
 G07 requires an explicit --case frame* on a single unrotated display. Keep the
 fixture visible. The G07 transcript includes cropped PNGs of this fixture.
 Repeated runs alternate a fresh client with a client warmed by a read-only
 semantic observation. The fixture process and fixture data are always fresh.
-DTW_ACCEPTANCE_RUN_ID opts into the private acceptance-trace build's counters.
+DTW_ACCEPTANCE_RUN_ID opts into private runtime counters.
 This is deterministic native evidence, not a model or desktop-witness trial.
 """
 import argparse
@@ -34,16 +33,10 @@ CASES = {
     'lost': 'G04', 'disconnect': 'G04', 'verified': 'G04',
     'stale': 'G05', 'animation': 'G05', 'replaced': 'G05', 'windows': 'G06', 'same_title': 'G06',
 }
-LIMITS = {
-    'observe_only': ('--observe-only',),
-    'no_foreground': ('--no-foreground',),
-    'intersection': ('--observe-only', '--no-foreground'),
-}
-CASES.update({'observe_only': 'G11', 'no_foreground': 'G08', 'intersection': 'G11'})
 FRAMES = ('frame', 'frame_stale', 'frame_patch', 'frame_moved', 'frame_overlay', 'frame_foreign')
 CHANGES = {'frame_patch', 'frame_moved', 'frame_overlay'}
-NO_WRITE = {'unscoped', 'missing', 'duplicate', 'duplicate_page', 'stale', 'same_title', 'windows', 'disabled',
-            'frame_stale', 'frame_foreign', *CHANGES, *LIMITS}
+NO_WRITE = {'unscoped', 'missing', 'duplicate', 'duplicate_page', 'stale', 'same_title', 'windows',
+            'frame_stale', 'frame_foreign', *CHANGES}
 REGION = {'x': 0.5, 'y': 0.25, 'width': 0.5, 'height': 0.5}
 SUMMARY = 'Résumé 已复核 🙂'
 CONFIRMED = 'Confirmed · 137'
@@ -318,7 +311,7 @@ class Trial:
 
     def connect(self):
         directory = self.root / f"mcp-{len(self.report['transports']) + 1}"
-        self.client = AppClient(self.binary, directory, mcp_args=LIMITS.get(self.mode, ()))
+        self.client = AppClient(self.binary, directory)
 
     def close(self, *, disconnected=False):
         if not self.client:
@@ -413,16 +406,6 @@ class Trial:
                          error=None if mode == 'frame' else 'stale_scene', image=None if mode == 'frame' else False)
             if mode == 'frame':
                 wait_until(lambda: self.fixture.state()['writes'] == [137])
-        elif mode in LIMITS:
-            # The runtime must carry the same launch restriction through each
-            # request, including prepared writes and a successful passive read.
-            status = 'foreground_required' if mode == 'no_foreground' else 'observation_only'
-            for source in (f'await {REVIEW}.click()', 'await app.focus()'):
-                self.execute(source, error=status, stage='target')
-            result = self.execute(f"return (await {REVIEW}.waitFor({{state:'attached',timeout:0}})).element.name")
-            require(result.get('result') == 'Reviewed' and not result.get('effects'), result)
-        elif mode == 'disabled':
-            self.execute(f'await {REVIEW}.click();', error='unsupported_capability')
         elif mode == 'unscoped':
             data = self.execute(f"await {locator('button', 'Reviewed')}.click();", error='selector_ambiguous')
             candidates = data['failure']['diagnostics']['selector']['candidates']
@@ -530,7 +513,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dtw', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--case', action='append', choices=[*CASES, 'disabled', *FRAMES])
+    parser.add_argument('--case', action='append', choices=[*CASES, *FRAMES])
     parser.add_argument('--repeat', type=int, default=1)
     args = parser.parse_args()
     require(sys.platform == 'darwin' and 1 <= args.repeat <= 100, 'Requires macOS and 1–100 fresh trials')

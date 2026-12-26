@@ -39,39 +39,35 @@ They do not automate an existing user's browser document.
 
 The optional `--scoped-refusal-only` run verifies the capability boundary on
 one disposable WinForms process. It uses the real Increment and Message
-controls, requesting `within` and `inWindow` for click and setValue. On
-the default Windows build each attempt must return
-`unsupported_capability` at the window stage, with exactly one
-`not_dispatched`, no focus preparation, unchanged independently published state
-and no input or mutation events through shutdown. Success establishes only
-these refusals. Grouped UIA writes, document identity, mixed DPI and
-physical-input interruption each require independent native acceptance.
+controls with `within` and `inWindow`. A zero-timeout click inside the
+missing group must return `wait_timeout` at the `within` stage. A grouped
+setValue and both named-window actions must return `unsupported_capability`
+at the window stage. Each case requires exactly one `not_dispatched`, no
+focus preparation, unchanged independent state and no input or mutation
+events through shutdown.
 
-### Owned grouped-button experiment
+### Owned grouped-button checks
 
-From this directory in a source checkout, compare the default executable
-and a separate build compiled with `--features next-windows-uia`. Keep both
-folders private. The fixture requires the .NET Framework compiler, creates
-its own controls and writes a local event journal. No browser is involved.
-The `--compile-only --output <directory>` CI run builds the fixture,
-leaves the executable and compiler logs, and produces no GUI report.
+From this directory in a source checkout, run all checks on the same
+executable. Use fresh private directories. The fixture requires the .NET
+Framework compiler, creates its own controls and writes a local event
+journal. The `--compile-only --output <directory>` CI run builds the fixture
+and leaves the executable and compiler logs without running a GUI trial.
 
 ```powershell
-python -X utf8 .\ledger_probe.py --dtw '<default>\dtw.exe' --repeat 10 `
-  --output '<new-ledger-refusal-directory>'
 python -X utf8 .\ledger_probe.py --dtw '<candidate>\dtw.exe' --repeat 10 `
-  --next-windows-uia --output '<new-ledger-candidate-directory>'
+  --output '<new-ledger-directory>'
 python -X utf8 .\ledger_probe.py --dtw '<candidate>\dtw.exe' --repeat 10 `
-  --next-windows-uia --rebind-during-read --output '<new-in-flight-directory>'
-python -X utf8 .\capture_preparation_probe.py --dtw '<default>\dtw.exe' `
-  --check-limits --output '<new-occlusion-directory>'
+  --rebind-during-read --output '<new-in-flight-directory>'
+python -X utf8 .\capture_preparation_probe.py --dtw '<candidate>\dtw.exe' `
+  --output '<new-occlusion-directory>'
 ```
 
-The default must refuse the constrained click. The candidate tests unscoped
-ambiguity, the unique group, duplicate and missing groups, a missing child
-with a matching neighbor, a disabled control and a reordered list. Each
-trial checks the original control handles and the final state after quit.
-Reorder rebinds the original controls before a new lookup.
+The main ledger run tests unscoped ambiguity, the unique group, duplicate
+and missing groups, a missing child with a matching neighbor, a disabled
+control and a reordered list. Each trial checks the original control handles
+and the final state after quit. Reorder rebinds the original controls before
+a new lookup.
 
 The separate `--rebind-during-read` control exchanges 137 and 139 on the
 fourth armed button name read. This is the final UIA proof on the tested
@@ -79,9 +75,13 @@ WinForms provider. A different provider may make a different number of
 reads. Require the recorded rebind, `scope_changed` at the target stage,
 one `not_dispatched` and zero writes. A missing injection cannot pass.
 
-`--check-limits` checks both restricted MCP launches with the owned cover
-in front. Require an explicit preparation refusal and no PNG or foreground
-change, then run the ordinary capture and masked-pixel controls.
+With the owned cover in front, `capture_preparation_probe.py` first reads
+the background window using UIA. The windows share a title but hold different
+seed text. The probe requires the original document's text and controls, no
+PNG or input effects, fresh fixture publications and the same foreground
+owner at both endpoints. This check cannot exclude a transient focus change.
+The same connection then requests a capture and checks foreground preparation,
+masked cover pixels and rejection of stale input.
 
 Each mode alternates ten fresh fixtures, starting cold. The supervisor
 observes the original groups and buttons before arranging any change. For
@@ -90,7 +90,7 @@ first `exec` is the tested action. For a warm start the action follows those
 two reads on the same connection. The runner stops on a failure and retains
 the partial report. Unrun cases remain gaps.
 
-The experimental route requires a retained UIA group and button whose
+The grouped button route requires a retained UIA group and button whose
 native HWND captions exactly match their UIA names. Missing or divergent
 captions fail closed. After the last potentially blocking UIA checks it rechecks
 the foreground root, owner PID, generations of all three handles, enabled

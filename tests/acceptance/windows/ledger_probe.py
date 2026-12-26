@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Owned D07 WinForms Ledger, source checkout only. Requires an unlocked Windows desktop.
 
-Pass --dtw and a fresh --output. Ordinary builds must explicitly refuse the
-guarded click. Add --next-windows-uia only for that experimental build.
+Pass --dtw and a fresh --output. The same binary must resolve the unique
+grouped button and refuse ambiguous or unproven targets.
 The supervisor arranges the rebind and scores the append-only application log.
 All DTW observations and actions use the public apps/exec client.
 """
@@ -23,7 +23,6 @@ from windows.transport import read
 
 
 REFUSALS = {
-    'unsupported': ('unsupported_capability', 'window'),
     'unscoped': ('selector_ambiguous', None),
     'duplicate': ('selector_ambiguous', 'within'),
     'missing': ('selector_not_found', 'within'),
@@ -31,7 +30,7 @@ REFUSALS = {
     'disabled': ('selector_not_ready', 'target'),
     'rebind': ('scope_changed', 'target'),
 }
-EXPERIMENTAL = ('unscoped', 'normal', 'duplicate', 'missing', 'neighbor', 'disabled', 'reorder')
+MODES = ('unscoped', 'normal', 'duplicate', 'missing', 'neighbor', 'disabled', 'reorder')
 
 
 def action(mode):
@@ -69,8 +68,7 @@ def check_roles(mode, groups, buttons):
     # provider's actual role even when its spelling differs from "group".
     expected = [f'Ledger {137 if mode == "duplicate" and key == 138 else key}' for key in range(134, 141)]
     require(Counter(row['name'] for row in groups) == Counter(expected), groups)
-    if mode != 'unsupported':
-        require(all(row['role'] == 'group' for row in groups), groups)
+    require(all(row['role'] == 'group' for row in groups), groups)
     labels = ['Reviewed'] * 7
     if mode == 'neighbor':
         labels[3] = 'Pending'
@@ -102,7 +100,7 @@ def check_rows(mode, snapshot, initial, *, reordered=False, committed=False):
 
 
 def check_journal(mode, initial, final, events):
-    require(mode in EXPERIMENTAL or mode in ('unsupported', 'rebind'), mode)
+    require(mode in MODES or mode == 'rebind', mode)
     require(natural(initial['pid']) and initial['pid'] and initial['sequence'] == 1
             and initial['closed'] is False and final['closed'] is True and final['publication'] > initial['publication']
             and len(events) == final['sequence'], 'Incomplete fixture evidence')
@@ -264,16 +262,13 @@ def main():
     operation.add_argument('--compile-only', action='store_true', help='build the fixture without running any GUI')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--installed-package', type=Path)
-    parser.add_argument('--next-windows-uia', action='store_true')
     parser.add_argument('--rebind-during-read', action='store_true',
-                        help='Only run the experimental fourth button name read rebind control')
+                        help='Only run the rebind control on the fourth button name read')
     parser.add_argument('--repeat', type=int, default=1, help='trials per mode, alternating cold and warm')
     args = parser.parse_args()
-    if args.rebind_during_read and not args.next_windows_uia:
-        parser.error('--rebind-during-read requires --next-windows-uia')
     output = args.output.resolve()
     if args.compile_only:
-        if args.next_windows_uia or args.installed_package or args.repeat != 1:
+        if args.rebind_during_read or args.installed_package or args.repeat != 1:
             parser.error('live trial options cannot be used with --compile-only')
         output.mkdir(parents=True, exist_ok=False)
         compile_fixture(output)
@@ -281,9 +276,7 @@ def main():
     require(os.name == 'nt' and args.repeat >= 1, 'Windows desktop and a positive repeat count required')
     output.mkdir(parents=True, exist_ok=False)
     binary = args.dtw.resolve()
-    modes = EXPERIMENTAL if args.next_windows_uia else ('unsupported',)
-    if args.rebind_during_read:
-        modes = ('rebind',)
+    modes = ('rebind',) if args.rebind_during_read else MODES
     report = {'artifact': artifact_identity(binary, args.installed_package), 'passed': False,
               'scope': 'Owned WinForms button locator only. Rebind on the fourth armed name read.'
                        if args.rebind_during_read else 'Owned WinForms button locator only. Reorder before lookup.',

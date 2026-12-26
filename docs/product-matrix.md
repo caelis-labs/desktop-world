@@ -2,11 +2,12 @@
 
 此页描述当前源码能力；已发行版本以对应 [Release](https://github.com/caelis-labs/desktop-world/releases) 的资产和说明为准。构建、原生测试、真实 Agent 任务和最终安装包验收是不同证据，不相互替代。当前开发分支的实机条件与结果见 [PR #107 Windows 验收](windows-pr107-acceptance-2026-11-05.md)、[Windows 修复验收](windows-fixes-acceptance-2026-11-03.md) 和 [macOS 连续操作验收](macos-usability-acceptance-2026-11-04.md)。DSH 输入问题的[定向回归](dsh-v035-input-regression-2026-11-05.md)与完整 Cordis 插件的[56 项待测方案](dsh-cordis-acceptance-plan-2026-11-05.md)另列；不能把后者视为已通过。
 
-限定父组和窗口、新回执、带保护的图像点击目前只进入[独立验证构建](next-validation.md)。没有启用相应 provider 的平台会拒绝这些调用。下表和发行包 Skill 继续描述已发布范围。观察与前台限制的行为见[候选接口说明](next-api.md)。
+同一平台使用一份构建和一个 `dtw mcp` 入口。优先使用能证明接收者的后台路线。需要聚焦或移动指针时，先验证对应输入条件。具体约束见[随包 API](../skills/dtw/API.md#locators)，实测范围见[验收记录](next-acceptance.md)。
 
 | 能力 | 当前支持 | 限制 |
 | --- | --- | --- |
 | Agent 接入 | 标准本地 stdio MCP + Skill；Caelis、DSH、agy、OpenCode、Pi、Grok Build；`apps` + `exec({app, source})`，脚本方法见[随包 API](../skills/dtw/API.md#methods) | 新增三宿主仅有 [macOS 基本安装/GUI 验收](agent-install-acceptance-2026-11-17.md)；Harness 自行负责审批；远程传输尚未接入 |
+| 限定操作与回执 | macOS 可限定祖先和窗口、等待、单次点击并核验回执出现，支持带保护的帧点击。Windows 支持 WinForms 精确命名组内的精确按钮点击。Linux X11 可在两个符合条件的 GTK 窗口间只读匹配 | 证据不足或平台不支持时拒绝，保留全部约束。界面变化与持久化分别核验 |
 | 方法发现与结果 | `apps` 检索应用及运行状态；API 文档随 Skill；已知 selector、键盘及默认滚动按需准备接收者，无需每段脚本先 look；`exec` 返回界面增量、必要动作证据和按需截图；print 可选 | 显式 ID 需已有观察，坐标需已返回的 capture；未知效果不能自动重放 |
 | 应用与窗口 | 稳定平台 app ID；同 app 多实例窗口聚合、精确 owner 引用；macOS/Windows 发现安装目标、按需启动并正常 quit | Windows 读取 Start Menu、App Paths、AppsFolder，以 exe 路径或已证明的 `win:<AUMID>` 定位；跳过/不可读来源明确标记覆盖不足；Linux 发现运行窗口和受限 XDG 条目，并可启动匹配条目 |
 | 基本视觉操作 | `capture()` 默认返回 PNG，可限制尺寸或按比例裁剪。macOS 合成已证明归属的窗口。Windows 按前台窗口的 DWM 可见边框裁剪桌面合成画面，并在输入前验证该点实际命中的窗口 | Windows 截图包含窗口范围内的可见分层弹窗，其他进程覆盖的区域和显示器之间的空隙显示为透明。焦点切走后会拒绝旧坐标，自动回读保持当前焦点 |
@@ -22,7 +23,7 @@
 | 浏览器 | 原生窗口、AX/UIA 与像素路线，支持复杂网页通用交互 | DOM、CDP、profile、exact-tab provider 未接入 |
 | macOS 共享桌面 | 默认后台优先，同一进程实例按脚本协调写入，点击确认编辑框聚焦后自动核对紧接的文本输入 | 应用自身可能置前。其他桌面工具和用户操作仍可能干扰。[策略与实测](macos-cua-optimization-2026-12-12.md) |
 | 锁屏 | macOS 检测到锁定或会话不可用时暂停新操作，输入期间自动短暂延后空闲息屏 | 空闲和只读期间不保持唤醒。未公开锁屏标志有兼容性限制，不支持锁屏内操控或解锁 |
-| Linux X11 | 运行发现、部分 XDG 安装发现及启动、窗口元数据、无遮挡截图、前台输入。可证明单窗口时使用 AT-SPI 检查控件、分页读取文本、按下按钮和设置纯文本 | 要求本机 X11、EWMH、XRes 1.2、XInput 2、XTest。语义能力还要求匹配本机 AT-SPI 总线和工具包。Wayland、XWayland、语义菜单／区域／子树、密码文本、正常应用退出仍不可用 |
+| Linux X11 | 运行发现、部分 XDG 安装发现及启动、窗口元数据、无遮挡截图、前台输入。单窗可用 AT-SPI 检查控件、分页读取文本、按下按钮和设置纯文本。双窗仅支持可核实的 GTK 只读匹配 | 要求本机 X11、EWMH、XRes 1.2、XInput 2、XTest。语义能力还要求匹配本机 AT-SPI 总线和工具包。Wayland、XWayland、语义菜单／区域／子树、密码文本、正常应用退出仍不可用 |
 | 安装与构包 | macOS arm64、Windows x64、Linux x86_64、Linux arm64；单可执行文件、Skill、MCP 示例与来源/校验清单 | macOS 最低构建目标 14.2 不等于所有旧系统已验收；全新权限环境、其他架构独立验证 |
 
 定位器、菜单、元素滚动与鼠标手势的候选实机结果见[定向验收](app-locator-native-actions-acceptance.md)。

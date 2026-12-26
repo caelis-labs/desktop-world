@@ -156,19 +156,18 @@ impl<B: Backend + 'static> Coordinator<B> {
         let mut attempts = 0;
         let mut last_waiting = None;
         let result = (|| {
-            // Validation builds opt into the bounded action and predicate
-            // contract separately from provider-specific ancestry evidence.
-            let general = cfg!(any(test, all(target_os = "macos", feature = "next-native")));
-            let winforms = cfg!(all(windows, feature = "next-windows-uia"))
-                && matches!(request.command, Command::PressSelected { .. })
-                && request.within.as_ref().and_then(|p| p.role.as_deref()) == Some("group")
-                && request.title.is_none()
-                && request.verify.is_none()
-                && selector.role.as_deref() == Some("button")
-                && selector.name.is_some()
-                && selector.exact;
-            if !general && !winforms {
-                return Err(wire::core_error(&Error::UnsupportedCapability));
+            match B::locator_actions() {
+                LocatorActions::Scoped => {}
+                LocatorActions::GroupButton
+                    if matches!(request.command, Command::PressSelected { .. })
+                        && request.within.as_ref().and_then(|p| p.role.as_deref())
+                            == Some("group")
+                        && request.title.is_none()
+                        && request.verify.is_none()
+                        && selector.role.as_deref() == Some("button")
+                        && selector.name.is_some()
+                        && selector.exact => {}
+                _ => return Err(wire::core_error(&Error::UnsupportedCapability)),
             }
             if (request.within.is_some()
                 && !self

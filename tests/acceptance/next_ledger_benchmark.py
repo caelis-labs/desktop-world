@@ -310,7 +310,7 @@ def main():
     (root / 'plan.json').write_text(json.dumps(plan, indent=2) + '\n')
     report = dict(plan, scope=__doc__, payload_measurement=PAYLOAD_MEASUREMENT, startup_us={}, cleanup={},
                   timing='monotonic host RPC, nearest-rank warm p50 and p95, startup and cleanup separate',
-                  gaps=[], business=None, features_disabled=None)
+                  gaps=[], business=None)
     compiled = root / 'Ledger'
     fixture = Fixture(root / 'fixture')
     rows = {p: [] for p in paths}

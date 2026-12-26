@@ -49,12 +49,26 @@ impl SceneState {
 
     // Never allow a JS intermediate result or an earlier image in the same
     // execution to grant a match. Only the returned PNG can publish a token.
-    pub(in crate::app_protocol) fn publish_frame(&mut self, image: Option<&Value>) {
-        if let Some(frame) = self.frame.as_mut().filter(|f| !f.published) {
-            if image.is_some_and(|info| info["frame"] == frame.token) {
+    pub(in crate::app_protocol) fn publish_frame(&mut self, image: Option<&mut Value>) {
+        if let Some(frame) = self.frame.as_mut() {
+            if image
+                .as_deref()
+                .is_some_and(|info| info["frame"] == frame.token)
+            {
                 frame.published = true;
-            } else {
+                return;
+            }
+            if !frame.published {
                 self.frame = None;
+            }
+        }
+        // A later operation can retire a pending token even when the user
+        // explicitly requested the PNG. Do not advertise the retired match.
+        if let Some(info) = image.and_then(Value::as_object_mut) {
+            if info.remove("frame").is_some() {
+                info.remove("hit_regions");
+                info.remove("regions_omitted");
+                info.insert("alignment".into(), json!("unknown"));
             }
         }
     }
@@ -89,7 +103,7 @@ impl<B: Backend + 'static> Coordinator<B> {
         nodes: &[Value],
         deadline: Instant,
     ) -> Result<Before, Error> {
-        if !cfg!(any(test, feature = "next-native")) || self.runtime.uses_foreground_capture() {
+        if self.runtime.uses_foreground_capture() {
             return Err(Error::UnsupportedCapability);
         }
         let [row] = visible else {

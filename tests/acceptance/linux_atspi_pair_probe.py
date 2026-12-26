@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """D08 GTK 3 siblings in a new private Xvfb and accessibility bus.
 
-Use --binary <next-native dtw> --output <new directory>. Use --disabled for
-an ordinary build. --repeat N selects N total independent trials, alternating
-cold and warm, starting cold. Both initialize MCP and discover the running
+Use --binary <dtw> --output <new directory>. The --repeat N option selects
+N independent trials, alternating cold and warm, starting cold.
+Both initialize MCP and discover the running
 fixture with apps. Only warm does one preceding read-only exec on the same MCP.
 There is no OS cache flush, inherited desktop, real KDE, or Wayland coverage.
 """
@@ -117,17 +117,24 @@ def check_state(state, pid, phase):
         require(state[field] == [0, 0] and all(type(value) is int for value in state[field]), state)
 
 
-def check_document(result, index):
+def check_document(result, index, window_ids=None):
     windows = result['windows']
-    require(len(windows) == 2 and {w['title'] for w in windows} == set(TITLES)
+    require(len(windows) == len({w['id'] for w in windows}) == 2
+            and {w['title'] for w in windows} == set(TITLES)
             and all(w['visible'] is True for w in windows) and windows[0]['title'] == TITLES[index], result)
+    if window_ids is not None:
+        # The fixture changes titles, never recreates either window during
+        # paired reads. Both public identities must stay bound to their own document.
+        current = {w['title']: w['id'] for w in windows}
+        require(not window_ids or current == window_ids, 'Document identities changed during paired reads')
+        window_ids.update(current)
     require(result['semantics']['complete'] is True
             and result['semantics']['window_id'] == windows[0]['id'], result)
     elements = result['elements']
     require(all(row['actions'] == [] and row['id'].startswith(windows[0]['id'] + '.') for row in elements), elements)
     buttons = [e['id'] for e in elements if e['role'] == 'button' and e['name'] == 'Reviewed']
     fields = [e['id'] for e in elements if e['role'] == 'text_field' and e['name'] == 'Summary']
-    require(len(buttons) == len(fields) == 1, elements)
+    require(len(buttons) == len(fields) == 1 and buttons != fields, elements)
     page = result['page']
     require(page['text'] == VALUES[index] and page['offset'] == 0 and page['next_offset'] is None
             and page['unit'] == 'utf16' and page['total_length'] == len(VALUES[index].encode('utf-16-le')) // 2, page)
@@ -235,7 +242,7 @@ def private_display(owned, env, log):
     return roots
 
 
-def acceptance(binary, output, root, disabled, warm):
+def acceptance(binary, output, root, warm):
     env = os.environ.copy()
     owned = x11.Children()
     logs = []
@@ -300,7 +307,7 @@ def acceptance(binary, output, root, disabled, warm):
 
         phase('two')
         client = x11.connect(binary, env, owned, log, output, 'pair')
-        x11.emit('session', start='warm' if warm else 'cold', disabled=disabled,
+        x11.emit('session', start='warm' if warm else 'cold',
                  display=env['DISPLAY'], xvfb_pid=owned.owned[0].pid, fixture_pid=child.pid,
                  mcp_pid=client.p.pid, app=str(executable),
                  dbus=hashlib.sha256(env['DBUS_SESSION_BUS_ADDRESS'].encode()).hexdigest(),
@@ -315,47 +322,42 @@ def acceptance(binary, output, root, disabled, warm):
             check_outcome(data, error, denied)
             return data
 
+        window_ids = {}
+
         def read(index):
             result = execute(read_script(index))['result']
-            return check_document(result, index)
+            return check_document(result, index, window_ids)
 
         def rejected_pair(name):
             view = execute(PAIR_LOOK)['view']
             check_refusal(view, name)
 
         if warm:
-            if disabled:
-                rejected_pair('two')
-            else:
-                read(0)
+            read(0)
             witness('two')
         x11.emit('start', first_exec=client.serial + 1)
 
-        if disabled:
-            rejected_pair('two')
-        else:
-            first, _ = read(0)
-            second, button = read(1)
-            require(first.split('.')[0] != second.split('.')[0], 'Both reads resolved to one window')
-            # Suppress the ordinary automatic visual follow-up for a rejected
-            # press by explicitly obtaining an interactive-only semantic view.
-            execute(click_script(button), 'element_not_pressable', True)
-            witness('two')
-            retained, _ = read(0)
-            phase('renamed')
-            execute(stale_script(retained), 'stale_observation')
-            for name in ('duplicate', 'crossed'):
-                phase(name)
-                rejected_pair(name)
-            phase('restored')
-            for source in PAIR_WRITES:
-                execute(source, 'unsupported_capability', True)
-            retained, _ = read(0)
-            phase('single')
-            execute(edit_script(retained),
-                    'unsupported_capability', True)
-            current = execute(SINGLE_LOOK)['view']
-            check_single(current)
+        first, _ = read(0)
+        second, button = read(1)
+        require(first.split('.')[0] != second.split('.')[0], 'Both reads resolved to one window')
+        # Suppress the ordinary automatic visual follow-up for a rejected
+        # press by explicitly obtaining an interactive-only semantic view.
+        execute(click_script(button), 'element_not_pressable', True)
+        witness('two')
+        retained, _ = read(0)
+        phase('renamed')
+        execute(stale_script(retained), 'stale_observation')
+        for name in ('duplicate', 'crossed'):
+            phase(name)
+            rejected_pair(name)
+        phase('restored')
+        for source in PAIR_WRITES:
+            execute(source, 'unsupported_capability', True)
+        retained, _ = read(0)
+        phase('single')
+        execute(edit_script(retained), 'unsupported_capability', True)
+        current = execute(SINGLE_LOOK)['view']
+        check_single(current)
     finally:
         # EOF and a fresh witness are also attempted on the first failure.
         # A timeout before this block cannot turn an incomplete trial green.
@@ -374,7 +376,7 @@ def acceptance(binary, output, root, disabled, warm):
                     handle.close()
 
 
-def audit_trial(output, start, disabled, seen):
+def audit_trial(output, start, seen):
     """Recheck per-process evidence after the private D-Bus session exits."""
     events = [json.loads(line) for line in (output / 'events.jsonl').read_text().splitlines()]
 
@@ -386,8 +388,7 @@ def audit_trial(output, start, disabled, seen):
     first, = rows('start')
     exit_row, = rows('mcp_exit')
     cleanup, = rows('cleanup')
-    require(session['start'] == start and session['disabled'] is disabled
-            and session['display'] == display['display'], session)
+    require(session['start'] == start and session['display'] == display['display'], session)
     # Xvfb's -displayfd proves this server bound its own display. A display
     # number can be reused after teardown. Never use that number as identity.
     for key in ('dbus', 'atspi', 'app'):
@@ -407,7 +408,7 @@ def audit_trial(output, start, disabled, seen):
             and exit_row['label'] == 'pair', cleanup)
     warm = start == 'warm'
     discovery, *calls = rows('mcp')
-    require(discovery['tool'] == 'apps' and len(calls) == (1 if disabled else 10 + len(PAIR_WRITES)) + int(warm)
+    require(discovery['tool'] == 'apps' and len(calls) == 10 + len(PAIR_WRITES) + int(warm)
             and all(c['tool'] == 'exec' and c['args']['app'] == session['app'] and not c['images']
                     and c['call_id'] == discovery['call_id'] + i + 1 for i, c in enumerate(calls))
             and first['first_exec'] == calls[int(warm)]['call_id'], 'Incomplete or unexpected MCP sequence')
@@ -437,42 +438,37 @@ def audit_trial(output, start, disabled, seen):
         check_outcome(data, error, denied)
         return data
 
-    def read(index):
-        return check_document(execute(read_script(index))['result'], index)
+    window_ids = {}
 
-    def initial_read():
-        if disabled:
-            check_refusal(execute(PAIR_LOOK)['view'], 'two')
-            return None
-        return read(0)[0]
+    def read(index):
+        return check_document(execute(read_script(index))['result'], index, window_ids)
 
     witness('two')
     take('mcp')
     if warm:
-        initial_read()
+        read(0)
         witness('two')
     take('start')
-    left = initial_read()
-    if not disabled:
-        right, button = read(1)
-        require(left.split('.')[0] != right.split('.')[0], 'Read the same window twice')
-        execute(click_script(button), 'element_not_pressable', True)
-        witness('two')
-        retained, _ = read(0)
-        witness('renamed')
-        execute(stale_script(retained), 'stale_observation')
-        for name in ('duplicate', 'crossed'):
-            witness(name)
-            check_refusal(execute(PAIR_LOOK)['view'], name)
-        witness('restored')
-        for source in PAIR_WRITES:
-            execute(source, 'unsupported_capability', True)
-        retained, _ = read(0)
-        witness('single')
-        execute(edit_script(retained), 'unsupported_capability', True)
-        check_single(execute(SINGLE_LOOK)['view'])
+    left, _ = read(0)
+    right, button = read(1)
+    require(left.split('.')[0] != right.split('.')[0], 'Read the same window twice')
+    execute(click_script(button), 'element_not_pressable', True)
+    witness('two')
+    retained, _ = read(0)
+    witness('renamed')
+    execute(stale_script(retained), 'stale_observation')
+    for name in ('duplicate', 'crossed'):
+        witness(name)
+        check_refusal(execute(PAIR_LOOK)['view'], name)
+    witness('restored')
+    for source in PAIR_WRITES:
+        execute(source, 'unsupported_capability', True)
+    retained, _ = read(0)
+    witness('single')
+    execute(edit_script(retained), 'unsupported_capability', True)
+    check_single(execute(SINGLE_LOOK)['view'])
     take('mcp_exit')
-    witness('two' if disabled else 'single')
+    witness('single')
     take('cleanup')
     require(next(timeline, None) is None, 'Unexpected events after cleanup')
     samples = rows('gtk')
@@ -488,7 +484,7 @@ def audit_trial(output, start, disabled, seen):
                 gtk_samples=len(samples), keymap_sha256=digest, successful_writes=0)
 
 
-def private_trial(binary, output, disabled, start):
+def private_trial(binary, output, start):
     with tempfile.TemporaryDirectory(prefix='dtw-pair-') as directory:
         root = Path(directory)
         (root / 'runtime').mkdir(mode=0o700)
@@ -503,22 +499,20 @@ def private_trial(binary, output, disabled, start):
                    GSETTINGS_BACKEND='memory', GIO_USE_VFS='local', QT_QPA_PLATFORM='xcb', KWIN_COMPOSE='N')
         command = ['dbus-run-session', '--', sys.executable, str(Path(__file__).resolve()),
                    '--private', directory, '--binary', str(binary), '--output', str(output)]
-        if disabled:
-            command.append('--disabled')
         if start == 'warm':
             command.append('--warm')
         with (output / 'events.jsonl').open('x') as events, (output / 'session.log').open('x') as errors:
             return subprocess.run(command, env=env, stdout=events, stderr=errors, timeout=180).returncode
 
 
-def run_trials(binary, output, repeat, disabled):
+def run_trials(binary, output, repeat):
     require(type(repeat) is int and repeat > 0, '--repeat must be a positive integer')
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-    x11.emit('candidate', sha256=digest, disabled=disabled)
+    x11.emit('candidate', sha256=digest)
     trials = [dict(trial=i + 1, start='warm' if i % 2 else 'cold', status='pending',
                    directory='.' if repeat == 1 else f'trial-{i + 1:04d}') for i in range(repeat)]
-    summary = dict(sha256=digest, scope='scripted private Xvfb only', disabled=disabled, total=repeat,
+    summary = dict(sha256=digest, scope='scripted private Xvfb only', total=repeat,
                    starts='After initialize, tools/list and apps: cold = first exec; '
                           'warm = one preceding identical read-only exec on the same MCP.',
                    trials=trials)
@@ -541,9 +535,10 @@ def run_trials(binary, output, repeat, disabled):
             if repeat > 1:
                 path.mkdir(mode=0o700)
             require(hashlib.sha256(binary.read_bytes()).hexdigest() == digest, 'Candidate changed')
-            trial['exit'] = private_trial(binary, path, disabled, trial['start'])
+            trial['exit'] = private_trial(binary, path, trial['start'])
             require(trial['exit'] == 0, 'Private session failed; see session.log and events.jsonl')
-            trial.update(audit_trial(path, trial['start'], disabled, seen))
+            require(hashlib.sha256(binary.read_bytes()).hexdigest() == digest, 'Candidate changed during trial')
+            trial.update(audit_trial(path, trial['start'], seen))
             trial['status'] = 'passed'
         except Exception as error:
             trial.update(status='failed', error=f'{type(error).__name__}: {error}')
@@ -554,7 +549,7 @@ def run_trials(binary, output, repeat, disabled):
     if summary['passed'] != repeat:
         x11.emit('failed', passed=summary['passed'], total=repeat)
         return 1
-    x11.emit('pass', scope='private Xvfb only', pair_reads=not disabled, successful_writes=0,
+    x11.emit('pass', scope='private Xvfb only', pair_reads=True, successful_writes=0,
              cold=summary['cold'], warm=summary['warm'])
     return 0
 
@@ -563,7 +558,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path)
     parser.add_argument('--output', type=Path)
-    parser.add_argument('--disabled', action='store_true')
     parser.add_argument('--repeat', type=int, default=1, help='total alternating trials, starting cold (default 1)')
     parser.add_argument('--fixture', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--ready-fd', type=int, help=argparse.SUPPRESS)
@@ -589,9 +583,9 @@ def main():
 
         signal.signal(signal.SIGALRM, timeout)
         signal.alarm(120)
-        acceptance(binary, output, args.private, args.disabled, args.warm)
+        acceptance(binary, output, args.private, args.warm)
         return 0
-    return run_trials(binary, output, args.repeat, args.disabled)
+    return run_trials(binary, output, args.repeat)
 
 
 if __name__ == '__main__':

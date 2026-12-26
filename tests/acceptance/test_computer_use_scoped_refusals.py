@@ -10,15 +10,16 @@ import linux_atspi_probe as gtk
 from windows import app_protocol_probe as win
 
 
-def receipt(index):
-    return ({'execution_id': 'e' + str(index), 'error': {'code': 'unsupported_capability'},
-             'failure': {'code': 'unsupported_capability', 'diagnostics': {'stage': 'window'},
+def receipt(index, code='unsupported_capability', stage='window'):
+    return ({'execution_id': 'e' + str(index), 'error': {'code': code},
+             'failure': {'code': code, 'diagnostics': {'stage': stage},
                          'dispatch': 'not_dispatched'},
              'effects': {'dispatch': {'not_dispatched': 1}}}, {'isError': True})
 
 
-def run(execute, observe=lambda: {'writes': 0}):
-    return scoped_refusals(execute, observe, button='Increment', editor='Message', title='DTW owned')
+def run(execute, observe=lambda: {'writes': 0}, platform='linux'):
+    return scoped_refusals(execute, observe, platform=platform, button='Increment',
+                           editor='Message', title='DTW owned')
 
 
 class ScopedRefusalTests(unittest.TestCase):
@@ -28,7 +29,7 @@ class ScopedRefusalTests(unittest.TestCase):
             sources.append(source)
             return receipt(len(sources))
         result = run(execute)
-        self.assertFalse(result['supported'])
+        self.assertTrue(result['unchanged'])
         self.assertEqual(len(result['attempts']), 4)
         self.assertEqual(len(set(sources)), 4)
         for guard in ('"within"', '"inWindow"'):
@@ -40,6 +41,22 @@ class ScopedRefusalTests(unittest.TestCase):
             self.assertIn('Message', selected[1])
             self.assertIn('.setValue(', selected[1])
 
+    def test_only_windows_grouped_click_must_reach_the_missing_group(self):
+        def responses():
+            return [receipt(1, 'wait_timeout', 'within'), receipt(2), receipt(3), receipt(4)]
+
+        execute = Mock(side_effect=responses())
+        attempts = run(execute, platform='windows')['attempts']
+        self.assertEqual([(row['code'], row['stage']) for row in attempts],
+                         [('wait_timeout', 'within')] + [('unsupported_capability', 'window')] * 3)
+        self.assertIn('Missing owned group', execute.call_args_list[0].args[0])
+        self.assertIn('click({timeout:0})', execute.call_args_list[0].args[0])
+        with self.assertRaises(AssertionError):
+            run(Mock(side_effect=responses()), platform='linux')
+        for wrong in (receipt(1), receipt(1, 'wait_timeout', 'window'), receipt(1, 'selector_not_found', 'within')):
+            with self.subTest(wrong=wrong), self.assertRaises(AssertionError):
+                run(Mock(return_value=wrong), platform='windows')
+
     def test_unproven_receipt_or_hidden_side_effect_stops_before_next_attempt(self):
         for change in [
                 lambda d, r: r.update(isError=False), lambda d, r: d.update(execution_id=''),
@@ -50,6 +67,11 @@ class ScopedRefusalTests(unittest.TestCase):
                 lambda d, r: d.update(view={'image': {}}),
                 lambda d, r: d['failure']['diagnostics'].update(stage='target'),
                 lambda d, r: d['effects'].update(interrupted=True),
+                lambda d, r: d.update(execution_unsettled=True),
+                lambda d, r: d.update(payload_expired=True),
+                lambda d, r: d['effects'].update(issues_omitted=True),
+                lambda d, r: d['effects'].update(issues=[{'code': 'other', 'dispatch': 'unknown'}]),
+                lambda d, r: d['failure']['diagnostics'].update(focus_preparation=True),
                 lambda d, r: d['effects'].update(focus_preparation={'attempted': 1}),
                 lambda d, r: d['effects']['dispatch'].update(not_dispatched=True),
                 lambda d, r: d['effects']['dispatch'].update(unknown=1),
@@ -72,23 +94,22 @@ class ScopedRefusalTests(unittest.TestCase):
             run(execute)
         self.assertEqual(execute.call_count, 2)
 
-    def test_gtk_pair_expectation_is_not_inferred_from_actual_behavior(self):
+    def test_gtk_pair_requires_both_windows_and_one_read_only_target(self):
         windows = [{'id': 'w1', 'visible': True, 'title': 'DTW owned AT-SPI fixture'},
                    {'id': 'w2', 'visible': True, 'title': 'DTW owned AT-SPI peer'}]
-        default = dict(windows=windows, elements=[],
+        missing = dict(windows=windows, elements=[],
                        semantics=dict(complete=False, reason='atspi_window_unproven'))
         observed = dict(windows=windows, semantics=dict(complete=True, window_id='w1'),
                         elements=[dict(id='w1.e1', actions=[], role='button', name='Increment fixture'),
                                   dict(id='w1.e2', actions=[], role='text_field', name='Fixture entry')])
-        self.assertEqual(gtk.check_peer(default, False), 'atspi_window_unproven')
-        self.assertEqual(gtk.check_peer(observed, True), 'paired_read_only')
-        for view, expected in [(default, True), (observed, False)]:
+        self.assertEqual(gtk.check_peer(observed), 'paired_read_only')
+        for view in (missing, dict(observed, windows=[windows[0], dict(windows[1], id='w1')])):
             with self.assertRaises(AssertionError):
-                gtk.check_peer(view, expected)
+                gtk.check_peer(view)
         for change in (dict(actions=['press']), dict(id='w2.e1'), dict(name='Other')):
             with self.subTest(change=change), self.assertRaises(AssertionError):
                 gtk.check_peer(dict(observed, elements=[dict(observed['elements'][0], **change),
-                                                        observed['elements'][1]]), True)
+                                                        observed['elements'][1]]))
 
     def test_gtk_peer_must_have_fresh_unchanged_state(self):
         child = Mock(pid=11)

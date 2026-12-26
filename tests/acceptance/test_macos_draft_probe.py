@@ -172,10 +172,9 @@ class DraftTests(unittest.TestCase):
                 return dict(returncode=0, forced=[])
             app.close = close
 
-        def client(binary, output, *, mcp_args):
+        def client(binary, output):
             output.mkdir()
             purpose = output.name
-            self.assertEqual(mcp_args, ('--observe-only',) if purpose == 'note' else ())
             frames = [dict(direction='request', message=dict(method=m)) for m in
                       ('initialize', 'notifications/initialized', 'tools/list')]
             transport = SimpleNamespace(serial=2, decode=Mcp.decode)

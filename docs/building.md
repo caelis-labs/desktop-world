@@ -3,9 +3,9 @@
 The source tree contains the rewrite only. Its supported slices and remaining work
 are recorded in the [product matrix](product-matrix.md).
 
-The [Next validation guide](next-validation.md) covers the opt-in provider
-builds, owned native fixtures, local package pairing and the evidence needed
-for release. Keep those builds separate from distribution artifacts.
+Build once per target. Use the same executable for `dtw mcp`, [native
+validation](next-validation.md) and package staging. The bundled Skill
+describes the operations available on each provider.
 
 ## Fast development checks
 

@@ -24,13 +24,14 @@ def json_tool_params(name, arguments):
     return {'name': name, 'arguments': arguments, '_meta': {'dev.caelis.dtw/output': 'json'}}
 
 
-def scoped_refusals(execute, observe, *, button, editor, title):
-    """Exercise platforms without named-window or descendant locator support.
+def scoped_refusals(execute, observe, *, platform, button, editor, title):
+    """Require the platform's exact refusal for each guarded operation.
 
     The names deliberately match real controls. Dropping the guard could
     otherwise silently turn a refused operation into a successful broad write.
     Each original outcome must be explicit and independently effect-free.
     """
+    require(platform in ('linux', 'windows'), 'Unsupported refusal fixture')
     baseline = observe()
     require(isinstance(baseline, dict) and baseline, 'Missing independent fixture baseline')
     attempts = []
@@ -39,6 +40,10 @@ def scoped_refusals(execute, observe, *, button, editor, title):
         for role, name, operation in [('button', button, 'click({timeout:0})'),
                                       ('text_field', editor, 'setValue("unexpected 中文", {timeout:0})')]:
             selector = {'name': name, 'exact': True, scope: options}
+            # WinForms supports the exact grouped button path. A missing
+            # parent with a zero read budget must fail in that lookup.
+            grouped_button = platform == 'windows' and scope == 'within' and role == 'button'
+            code, stage = ('wait_timeout', 'within') if grouped_button else ('unsupported_capability', 'window')
             source = f'await app.getByRole({json.dumps(role)}, {json.dumps(selector)}).{operation};'
             data, response = execute(source)
             after = observe()
@@ -48,19 +53,24 @@ def scoped_refusals(execute, observe, *, button, editor, title):
                     and all(row['execution_id'] != execution for row in attempts), data)
             failure = data.get('failure', {})
             require(response.get('isError') is True
-                    and data.get('error', {}).get('code') == failure.get('code') == 'unsupported_capability'
+                    and data.get('error', {}).get('code') == failure.get('code') == code
                     and failure.get('dispatch') == 'not_dispatched'
-                    and failure.get('diagnostics', {}).get('stage') == 'window', data)
+                    and failure.get('diagnostics', {}).get('stage') == stage
+                    and not failure['diagnostics'].get('focus_preparation'), data)
             effects = data.get('effects', {})
             dispatch = effects.get('dispatch')
             require(dispatch == {'not_dispatched': 1} and type(dispatch['not_dispatched']) is int
                     and not effects.get('focus_preparation') and not effects.get('interrupted')
+                    and not effects.get('issues_omitted')
+                    and all(issue.get('dispatch') == 'not_dispatched' and issue.get('code') == code
+                            for issue in effects.get('issues', []))
+                    and not data.get('execution_unsettled') and not data.get('payload_expired')
                     and not data.get('shutdown_error') and not data.get('shutdown_errors')
                     and 'image' not in data.get('view', {})
                     and not any(b.get('type') == 'image' for b in response.get('content', [])), data)
             attempts.append({'scope': scope, 'role': role, 'execution_id': execution,
-                             'code': failure['code'], 'dispatch': dispatch})
-    return {'supported': False, 'unchanged': True, 'attempts': attempts}
+                             'code': failure['code'], 'stage': stage, 'dispatch': dispatch})
+    return {'unchanged': True, 'attempts': attempts}
 
 
 def package_layout(package):
@@ -101,7 +111,7 @@ def artifact_identity(binary, package=None):
 
 
 class AppClient:
-    def __init__(self, binary, output, *, mcp_args=()):
+    def __init__(self, binary, output):
         self.output = Path(output)
         self.metrics = []
         self.output.mkdir(parents=True, exist_ok=True)
@@ -109,11 +119,11 @@ class AppClient:
         try:
             if os.name == 'nt':
                 from windows.transport import Mcp
-                self.transport = Mcp(binary, self.output / 'mcp', options=mcp_args)
+                self.transport = Mcp(binary, self.output / 'mcp')
             else:
                 from standard_agent_probe import Mcp
                 self.output.mkdir(parents=True, exist_ok=True)
-                self.transport = Mcp(binary, self.output, mcp_args=mcp_args)
+                self.transport = Mcp(binary, self.output)
                 self.transport.rpc('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {},
                     'clientInfo': {'name': 'dtw-app-protocol-acceptance', 'version': '1'}})
                 self.transport.notify('notifications/initialized')

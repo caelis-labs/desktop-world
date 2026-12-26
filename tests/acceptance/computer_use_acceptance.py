@@ -92,13 +92,9 @@ def main():
                              'and post one harmless key to the witness itself. Required for P02 to pass.')
     mode.add_argument('--input-self-check-preflight', action='store_true',
                       help='Only activate the owned witness and observe readiness. No cursor warp, test key or probe.')
-    parser.add_argument('--no-foreground', action='store_true',
-                        help='Launch every audited DTW transport with --no-foreground')
     args = parser.parse_args()
     if not args.input_self_check_preflight and not args.dtw:
         parser.error('--dtw is required for a benchmark or target')
-    if args.no_foreground and args.fixture_foreground:
-        parser.error('--fixture-foreground establishes a separate diagnostic condition')
     if sys.platform != 'darwin':
         parser.error('Native and cursor acceptance currently require macOS')
     output = args.output.resolve()
@@ -133,7 +129,7 @@ def main():
                     command += ['--background-failure', str(args.background_failure.resolve())]
         cursor = run_audit(output / 'cursor', command, observer=observer, focus_observer=focus_observer,
                            fixture_class=module.ComputerUseFixture, self_check=args.input_self_check,
-                           foreground_allowed=not args.no_foreground)
+                           candidate=args.dtw.resolve(strict=True))
         benchmark = module.read_json(probe_output / 'report.json')
         if benchmark is None:
             benchmark = report

@@ -173,17 +173,13 @@ def refusal_state(path, child, *, multiple):
     return current
 
 
-def check_peer(view, pair_reads):
-    """A caller must name the expected build before seeing its response."""
+def check_peer(view):
+    """The named member of a proven pair exposes a read-only view."""
     windows = view["windows"]
     titles = {"DTW owned AT-SPI fixture", "DTW owned AT-SPI peer"}
-    require(len(windows) == 2 and {w["title"] for w in windows} == titles
+    require(len(windows) == len({w["id"] for w in windows}) == 2 and {w["title"] for w in windows} == titles
             and all(w["visible"] is True for w in windows), view)
     scope = view["semantics"]
-    if not pair_reads:
-        require(not view["elements"] and scope["complete"] is False
-                and scope["reason"] == "atspi_window_unproven", view)
-        return "atspi_window_unproven"
     owner = windows[0]
     require(owner["title"] == "DTW owned AT-SPI fixture" and scope["complete"] is True
             and scope["window_id"] == owner["id"], view)
@@ -194,7 +190,7 @@ def check_peer(view, pair_reads):
     return "paired_read_only"
 
 
-def acceptance(binary, output, root, *, refusals=False, pair_reads=False):
+def acceptance(binary, output, root, *, refusals=False):
     env = os.environ.copy()
     owned = x11.Children()
     logs = []
@@ -267,12 +263,9 @@ def acceptance(binary, output, root, *, refusals=False, pair_reads=False):
             return client.tool("exec", {"app": str(executable), "source": source}, **kwargs)["structuredContent"]
 
         def check_windows():
-            if pair_reads:
-                view = execute('const v = await app.wait({title:"DTW owned AT-SPI fixture",timeout_ms:4000});'
-                               'return {windows:v.windows,semantics:v.semantics,elements:v.elements};')["result"]
-            else:
-                view = execute("await app.look({full:true,interactive:true});")["view"]
-            return check_peer(view, pair_reads)
+            view = execute('const v = await app.wait({title:"DTW owned AT-SPI fixture",timeout_ms:4000});'
+                           'return {windows:v.windows,semantics:v.semantics,elements:v.elements};')["result"]
+            return check_peer(view)
 
         view = execute("await app.look({full:true});")["view"]
         if view["semantics"]["complete"] is not True:
@@ -299,7 +292,7 @@ def acceptance(binary, output, root, *, refusals=False, pair_reads=False):
                          "two managed GTK windows")
                     check_windows()
                 proof = scoped_refusals(reject, lambda: refusal_state(state, process, multiple=multiple),
-                                        button="Increment fixture", editor="Fixture entry",
+                                        platform="linux", button="Increment fixture", editor="Fixture entry",
                                         title="DTW owned AT-SPI fixture")
                 require(subprocess.check_output(["xmodmap", "-pke"], env=env) == original_map,
                         "Keyboard mapping changed during guarded refusal")
@@ -386,8 +379,6 @@ def main():
     parser.add_argument("--private", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--next-native", action="store_true",
-                        help="Require the candidate's read-only X11 and AT-SPI pair binding")
     parser.add_argument("--scoped-refusal-only", action="store_true",
                         help="Check named-window and group locator refusals on one and two owned GTK windows")
     args = parser.parse_args()
@@ -402,7 +393,7 @@ def main():
                 or "DISPLAY" in os.environ or "WAYLAND_DISPLAY" in os.environ
                 or not os.environ.get("DBUS_SESSION_BUS_ADDRESS")):
             parser.error("private mode requires the isolated launcher")
-        acceptance(binary, output, args.private, refusals=args.scoped_refusal_only, pair_reads=args.next_native)
+        acceptance(binary, output, args.private, refusals=args.scoped_refusal_only)
         return 0
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     with binary.open("rb") as stream:
@@ -419,8 +410,7 @@ def main():
                    GSETTINGS_BACKEND="memory", GIO_USE_VFS="local", QT_QPA_PLATFORM="xcb", KWIN_COMPOSE="N")
         return subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
                                "--private", directory, "--binary", str(binary), "--output", str(output),
-                               *(["--scoped-refusal-only"] if args.scoped_refusal_only else []),
-                               *(["--next-native"] if args.next_native else [])],
+                               *(["--scoped-refusal-only"] if args.scoped_refusal_only else [])],
                               env=env, timeout=120).returncode
 
 

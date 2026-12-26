@@ -3,7 +3,6 @@
 use super::input;
 mod gestures;
 mod lifecycle;
-#[cfg(feature = "next-windows-uia")]
 mod locator;
 use crate::backends::input_sequence::{self, Step};
 use crate::image_wire::{foreground_frame, foreground_json};
@@ -435,7 +434,6 @@ fn child_element_incarnation(
 struct ObservedElement {
     element: IUIAutomationElement,
     incarnation: Option<(HWND, u64)>,
-    #[cfg(feature = "next-windows-uia")]
     locator_name: Option<String>,
 }
 impl ObservedElement {
@@ -455,7 +453,6 @@ struct Query {
     target: WindowTarget,
     root: IUIAutomationElement,
     scope_root: IUIAutomationElement,
-    #[cfg(feature = "next-windows-uia")]
     parent: Option<ObservedElement>,
     menu_scope: bool,
     frontier: Vec<(IUIAutomationElement, u32)>,
@@ -979,7 +976,6 @@ impl Store {
             let root = unsafe { uia.ElementFromHandle(window) }.map_err(uia_read_failure)?;
             let scope = &r["query"]["scope"];
             let mut first = root.clone();
-            #[cfg(feature = "next-windows-uia")]
             let mut parent = None;
             let mut region = None;
             let mut capture_bounds = None;
@@ -987,7 +983,6 @@ impl Store {
             match scope["kind"].as_str().unwrap_or("window") {
                 "window" => (),
                 "menu" => (),
-                #[cfg(feature = "next-windows-uia")]
                 "descendants" => {
                     let old = self
                         .queries
@@ -1087,7 +1082,6 @@ impl Store {
                 target: target.clone(),
                 frontier: vec![(first.clone(), 0)],
                 scope_root: first,
-                #[cfg(feature = "next-windows-uia")]
                 parent,
                 menu_scope: scope["kind"] == "menu",
                 root,
@@ -1123,7 +1117,6 @@ impl Store {
         owned(&uia, &q.scope_root, &q.root, until).map_err(retained_error)?;
         let current_root = unsafe { uia.ElementFromHandle(window) }.map_err(failed)?;
         owned(&uia, &q.scope_root, &current_root, until).map_err(retained_error)?;
-        #[cfg(feature = "next-windows-uia")]
         if let Some(parent) = &q.parent {
             locator::group(&uia, parent, window, target.app.pid, &current_root, until)?;
         }
@@ -1283,7 +1276,6 @@ impl Store {
                 ObservedElement {
                     element,
                     incarnation,
-                    #[cfg(feature = "next-windows-uia")]
                     locator_name: if matches!(row["role"].as_str(), Some("group" | "button"))
                         && row["name_incomplete"] != true
                     {
@@ -2168,11 +2160,7 @@ impl Store {
                 let observed = q.element(number(r, "element")?, window)?;
                 let element = observed.element.clone();
                 let uia = self.uia()?;
-                #[cfg(feature = "next-windows-uia")]
                 let strict = q.parent.is_some() || r.get("_locator_before_us").is_some();
-                #[cfg(not(feature = "next-windows-uia"))]
-                let strict = false;
-                #[cfg(feature = "next-windows-uia")]
                 let preparation_scope = if strict {
                     let scope = locator::prove(&uia, &q, observed, window, r, until)?;
                     unsafe {
@@ -2197,7 +2185,6 @@ impl Store {
                 check(until)?;
                 let receiver = keyboard_window(window, target.app.pid)?;
                 let mut cursor = super::cursor::Emitter::new(&r["cursor_feedback"], &target);
-                #[cfg(feature = "next-windows-uia")]
                 if let Some(scope) = preparation_scope {
                     scope.confirm(r, until)?;
                 }
@@ -2296,7 +2283,6 @@ impl Store {
                     self.semantic_checks(&target, window, &uia, &element, &q, until)?;
                     // Scope proof calls into the provider. Complete it before
                     // acquiring the mutation guard needed by input cleanup.
-                    #[cfg(feature = "next-windows-uia")]
                     let invoke_scope = if strict {
                         Some(locator::prove(&uia, &q, observed, window, r, until)?)
                     } else {
@@ -2304,7 +2290,6 @@ impl Store {
                     };
                     self.input_boundary(&target, window, until)?;
                     let _mutation = input::mutation(until)?;
-                    #[cfg(feature = "next-windows-uia")]
                     if let Some(scope) = invoke_scope {
                         scope.before_invoke(r, until)?;
                     }
@@ -2468,7 +2453,6 @@ pub(super) fn role(id: UIA_CONTROLTYPE_ID) -> &'static str {
         50023 => "tree",
         50024 => "tree_item",
         50025 => "custom",
-        #[cfg(feature = "next-windows-uia")]
         50026 => "group",
         50028 => "data_grid",
         50029 => "data_item",

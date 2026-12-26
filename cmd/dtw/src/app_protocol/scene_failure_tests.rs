@@ -21,9 +21,6 @@ impl Factory for SceneCatalog {
     }
 }
 fn scene_agent() -> (Arc<Server<SceneCatalog>>, PagedBackend) {
-    scene_agent_with_limit(Impact::Standard)
-}
-fn scene_agent_with_limit(limit: Impact) -> (Arc<Server<SceneCatalog>>, PagedBackend) {
     let (_, backend) = setup();
     backend.base.0.model.lock().unwrap().inventory = Some(test_inventory(vec![WindowInfo {
         target: WindowTarget {
@@ -35,10 +32,7 @@ fn scene_agent_with_limit(limit: Impact) -> (Arc<Server<SceneCatalog>>, PagedBac
         visible: true,
         scene: WindowLayout::new([0., 0., 20., 10.], 0),
     }]));
-    (
-        Server::limited(SceneCatalog(backend.clone()), limit),
-        backend,
-    )
+    (Server::new(SceneCatalog(backend.clone())), backend)
 }
 fn scene_exec(server: &Arc<Server<SceneCatalog>>, source: &str) -> Reply {
     match server.begin(
@@ -406,10 +400,9 @@ fn occluded() -> Error {
 }
 
 fn foreground_scene(
-    impact: Impact,
     errors: impl IntoIterator<Item = Error>,
 ) -> (Arc<Server<SceneCatalog>>, PagedBackend) {
-    let (server, backend) = scene_agent_with_limit(impact);
+    let (server, backend) = scene_agent();
     {
         let mut model = backend.base.0.model.lock().unwrap();
         model.foreground_capture_masked = Some(false);
@@ -419,29 +412,8 @@ fn foreground_scene(
 }
 
 #[test]
-fn guarded_scene_capture_exposes_focus_denial_to_the_host() {
-    for (limit, code) in [
-        (Impact::ObserveOnly, "observation_only"),
-        (Impact::NoForeground, "foreground_required"),
-    ] {
-        let (server, backend) = foreground_scene(limit, [occluded()]);
-        let reply = scene_exec(&server, "await app.capture(); return 'done';");
-        assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 1);
-        assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 0);
-        let result = crate::app_protocol::projection::execution(reply);
-        assert!(result.is_error && result.image.is_none(), "{}", result.data);
-        assert_eq!(result.data["error"]["code"], code);
-        assert_eq!(result.data["failure"]["code"], code);
-        assert_eq!(
-            result.data["failure"]["diagnostics"]["stage"],
-            "prepare_focus"
-        );
-    }
-}
-
-#[test]
 fn guarded_scene_capture_stops_after_uncertain_focus() {
-    let (server, backend) = foreground_scene(Impact::Standard, [occluded(), occluded()]);
+    let (server, backend) = foreground_scene([occluded(), occluded()]);
     backend.base.0.model.lock().unwrap().outcome = ActionOutcome::unknown(Error::TargetChanged);
     let reply = scene_exec(&server, "await app.capture();");
     assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 1);
@@ -462,8 +434,7 @@ fn guarded_scene_capture_never_refocuses_after_a_failed_fresh_read() {
         (Error::TargetChanged, "target_changed"),
         (occluded(), "windows_capture_occluded"),
     ] {
-        let (server, backend) =
-            foreground_scene(Impact::Standard, [occluded(), failure, occluded()]);
+        let (server, backend) = foreground_scene([occluded(), failure, occluded()]);
         let reply = scene_exec(&server, "await app.capture();");
         assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 1);
         assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 2);
@@ -482,18 +453,16 @@ fn guarded_scene_capture_never_refocuses_after_a_failed_fresh_read() {
 
 #[test]
 fn guarded_scene_capture_retries_a_pure_transient_read_once() {
-    for limit in [Impact::Standard, Impact::ObserveOnly, Impact::NoForeground] {
-        let (server, backend) = foreground_scene(limit, [Error::TargetChanged]);
-        let reply = scene_exec(&server, "await app.capture();");
-        assert!(!reply.is_error && reply.image.is_some(), "{}", reply.data);
-        assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 2);
-        assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 0);
-    }
+    let (server, backend) = foreground_scene([Error::TargetChanged]);
+    let reply = scene_exec(&server, "await app.capture();");
+    assert!(!reply.is_error && reply.image.is_some(), "{}", reply.data);
+    assert_eq!(backend.base.0.captures.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.base.0.actions.load(Ordering::SeqCst), 0);
 }
 
 #[test]
 fn guarded_scene_capture_keeps_the_next_calls_pure_read_retry() {
-    let (server, backend) = foreground_scene(Impact::Standard, [occluded()]);
+    let (server, backend) = foreground_scene([occluded()]);
     backend.base.0.model.lock().unwrap().capture_error_at = Some((3, Error::TargetChanged));
     let reply = scene_exec(&server, "await app.capture(); await app.capture();");
     assert!(!reply.is_error && reply.image.is_some(), "{}", reply.data);
@@ -506,7 +475,7 @@ fn guarded_scene_capture_keeps_the_next_calls_pure_read_retry() {
 
 #[test]
 fn confirmed_already_focused_window_allows_the_fresh_capture() {
-    let (server, backend) = foreground_scene(Impact::Standard, [occluded()]);
+    let (server, backend) = foreground_scene([occluded()]);
     {
         let mut model = backend.base.0.model.lock().unwrap();
         model.outcome = ActionOutcome {

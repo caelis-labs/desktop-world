@@ -7,7 +7,7 @@ DTW — app-scoped desktop operations
 
 Usage:
   dtw app catalog
-  dtw mcp [--observe-only] [--no-foreground]
+  dtw mcp
   dtw package import|bind|activate|unbind|status|gc [--store <absolute-directory>]
   dtw setup resume|prepare|confirm [--store <absolute-directory>]
   dtw --help

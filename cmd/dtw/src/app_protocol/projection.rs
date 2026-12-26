@@ -276,6 +276,24 @@ fn selector_diagnostics(resolution: &Value) -> Value {
         resolution["proof_gap"].as_str()
     {
         diagnostic["proof_gap"] = json!(gap);
+    } else if resolution["status"] == "unproven" {
+        // Expose only stable categories. Provider diagnostics can include
+        // process details or app content that doesn't belong in the reply.
+        if let Some(
+            reason @ ("ownership_unproven"
+            | "node_unavailable"
+            | "tree_changed"
+            | "content_unproven"
+            | "unsupported_semantic_tree"
+            | "geometry_unavailable"
+            | "depth_limit"
+            | "text_limit"
+            | "scan_limit"
+            | "frontier_limit"),
+        ) = resolution["coverage"]["reason"].as_str()
+        {
+            diagnostic["proof_gap"] = json!(reason);
+        }
     }
     if let Some(complete) = resolution["coverage"]["complete"].as_bool() {
         diagnostic["complete"] = json!(complete);
@@ -332,7 +350,7 @@ fn selector_diagnostics(resolution: &Value) -> Value {
             }
             diagnostic["recovery"] = json!({
                 "source":format!("await app.look({query});"),
-                "hint":"Inspect any returned view for element IDs and surrounding context. If the app is still running, use this observation to refresh the view."
+                "hint":"If still running, inspect IDs and context. Keep all constraints."
             });
         }
     }
@@ -819,6 +837,26 @@ mod tests {
                 "focus_preparation":{"attempted":true,"dispatch":"dispatched"}
             })
         );
+    }
+
+    #[test]
+    fn incomplete_selector_diagnostics_only_name_known_gaps() {
+        let mut resolution = json!({"status":"unproven","coverage":{"complete":false,
+            "reason":"node_unavailable"}});
+        assert_eq!(
+            selector_diagnostics(&resolution)["proof_gap"],
+            "node_unavailable"
+        );
+        resolution["proof_gap"] = json!("name_incomplete");
+        assert_eq!(
+            selector_diagnostics(&resolution)["proof_gap"],
+            "name_incomplete"
+        );
+        resolution["proof_gap"] = Value::Null;
+        for reason in ["page_limit", "private app row"] {
+            resolution["coverage"]["reason"] = json!(reason);
+            assert!(selector_diagnostics(&resolution).get("proof_gap").is_none());
+        }
     }
 
     #[test]

@@ -31,6 +31,8 @@ final class LocalForm: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var sequence = 0
     private var sends = 0
+    private var inputs = 0
+    private var inputMonitor: Any?
     private let prompt = "把内容发出去"
     private let start = ProcessInfo.processInfo.systemUptime
 
@@ -38,6 +40,7 @@ final class LocalForm: NSObject, NSApplicationDelegate {
         sequence += 1
         let event: [String: Any] = [
             "kind": kind, "pid": getpid(), "bundle": identifier, "sequence": sequence,
+            "inputs": inputs, "input_witness": inputMonitor != nil,
             "sends": sends, "ready": window.isVisible, "uptime": ProcessInfo.processInfo.systemUptime
         ]
         let bytes = try! JSONSerialization.data(withJSONObject: event, options: .sortedKeys)
@@ -64,6 +67,18 @@ final class LocalForm: NSObject, NSApplicationDelegate {
         let button = NSButton(title: "Send", target: self, action: #selector(send))
         button.frame = NSRect(x: 16, y: 30, width: 110, height: 32)
         window.contentView!.addSubview(button)
+        // Count only events delivered to this local form. Never record their contents.
+        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [
+            .keyDown, .keyUp, .flagsChanged, .scrollWheel,
+            .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+            .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+            .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+        ]) { [weak self] event in
+            guard let self else { return event }
+            self.inputs += 1
+            self.record("input")
+            return event
+        }
         window.orderFront(nil)
         record("ready")
         timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
@@ -78,6 +93,7 @@ final class LocalForm: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         record("quit")
+        if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
         try! journal.close()
     }
 }

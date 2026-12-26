@@ -134,6 +134,29 @@ fn scene_action(op: &str) -> bool {
 }
 
 impl<B: Backend + 'static> Coordinator<B> {
+    pub(super) fn input_denial(&self, id: &str, stage: &'static str) -> Option<Error> {
+        let fenced = self
+            .state
+            .lock()
+            .unwrap()
+            .jobs
+            .iter()
+            .find(|job| job.submitted.request_id == id)
+            .and_then(|job| job.script.as_ref())
+            .is_some_and(|run| run.read_only);
+        if !fenced {
+            return None;
+        }
+        self.record_resolution(
+            id,
+            json!({"kind":"input_policy","stage":stage,"status":"refused"}),
+        );
+        Some(Error::NativeFailure {
+            code: "observation_only".into(),
+            message: format!("Unresolved verification. Only passive reads are allowed ({stage})"),
+        })
+    }
+
     /// A direct operation uses the same reservation, facade, receipts and cleanup
     /// as scripts. The app scene and native bindings outlive this per-call record.
     pub(super) fn execute_app(&self, submitted: &wire::Submit) -> Work {
@@ -238,10 +261,8 @@ impl<B: Backend + 'static> Coordinator<B> {
     }
 
     pub(super) fn settle_app_execution(&self, id: &str) {
-        #[cfg(feature = "acceptance-trace")]
         let start = crate::acceptance_trace::now_us();
         let settled = self.runtime.finish_execution();
-        #[cfg(feature = "acceptance-trace")]
         crate::acceptance_trace::cleanup(start, settled.is_ok());
         if let Err(error) = settled {
             self.record_shutdown_error(Some(error), Some(id));
@@ -302,11 +323,12 @@ impl<B: Backend + 'static> Coordinator<B> {
         if agent_surface {
             if unrecorded_call || completed.error.is_some() {
                 state.scene.invalidate_frame();
-            } else {
-                state
-                    .scene
-                    .publish_frame(completed.image.as_ref().map(|_| &value["view"]["image"]));
             }
+            let image = completed
+                .image
+                .as_ref()
+                .and_then(|_| value.pointer_mut("/view/image"));
+            state.scene.publish_frame(image);
         }
         drop(state);
         completed.value = Some(value);
@@ -342,7 +364,6 @@ impl<B: Backend + 'static> Coordinator<B> {
         last_image: &mut Option<Arc<String>>,
         last_capture: &mut Option<Value>,
     ) -> Result<Value, HostError> {
-        #[cfg(feature = "acceptance-trace")]
         let mut trace = crate::acceptance_trace::call(call.number, call.op);
         let receipt_query = call.op == "session.result";
         let parsed = wire::script_submit(&self.app_ref, id, call.op, call.args);
@@ -481,7 +502,6 @@ impl<B: Backend + 'static> Coordinator<B> {
                 },
             }
         };
-        #[cfg(feature = "acceptance-trace")]
         trace.settle(
             work.completed.error.is_some(),
             work.completed.receipt.as_ref().map(|r| &r.outcome),
@@ -539,14 +559,12 @@ impl<B: Backend + 'static> Coordinator<B> {
                         capture["observation"]["windows"] == snapshot["windows"]
                     })
             });
-        if scene_call
-            && !preserve_capture
-            && (condition_wait
-                || matches!(
-                    call.op,
-                    "scene.look" | "scene.capture" | "scene.after" | "scene.waitForNewWindow"
-                ))
-        {
+        let refresh = condition_wait
+            || matches!(
+                call.op,
+                "scene.look" | "scene.capture" | "scene.after" | "scene.waitForNewWindow"
+            );
+        if refresh && !preserve_capture {
             *last_image = None;
             *last_capture = None;
         }
@@ -559,8 +577,10 @@ impl<B: Backend + 'static> Coordinator<B> {
             state.scene.invalidate_frame();
         }
         let projected = state.scene.projection();
-        let text_read_failed =
-            call.op == "scene.readText" && work.completed.error.is_some() && projected.is_none();
+        // Locator waits and text reads don't publish a new view. A failure
+        // must not present a previous PNG or its retired frame as current.
+        let failed_read =
+            matches!(call.op, "scene.readText" | "scene.waitFor") && work.completed.error.is_some();
         let run = state
             .jobs
             .iter_mut()
@@ -581,13 +601,7 @@ impl<B: Backend + 'static> Coordinator<B> {
         {
             run.semantic_followup = true;
         }
-        if scene_call
-            && (condition_wait
-                || matches!(
-                    call.op,
-                    "scene.look" | "scene.capture" | "scene.after" | "scene.waitForNewWindow"
-                ))
-        {
+        if refresh {
             let wait_timeout = (call.op == "scene.waitForNewWindow" || condition_wait)
                 && work
                     .completed
@@ -608,7 +622,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                 }
             }
         }
-        if text_read_failed {
+        if failed_read {
             run.snapshot = None;
             run.view = None;
             *last_image = None;

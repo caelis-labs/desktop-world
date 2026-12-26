@@ -1,4 +1,4 @@
-//! Supervised test builds only. This sink never sees JS values, application
+//! Opt-in supervisor diagnostics. This sink never sees JS values, application
 //! content, native identifiers, filenames from a provider, or error messages.
 //! One MCP process owns one exclusive JSONL file. Each reserved execution runs
 //! on its coordinator thread. Its VM shares the sink for validation refusals.
@@ -64,6 +64,9 @@ fn sink() -> Option<&'static Sink> {
 
 #[cfg(unix)]
 pub(crate) fn now_us() -> u64 {
+    if sink().is_none() {
+        return 0;
+    }
     // CLOCK_UPTIME_RAW uses mach_absolute_time's epoch, as does Python
     // time.monotonic_ns() on Darwin. Do not mix this with wall time.
     #[cfg(target_os = "macos")]
@@ -254,6 +257,9 @@ pub(crate) fn cleanup(start: u64, success: bool) {
 }
 
 pub(crate) fn read<T>(name: &str, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    if sink().is_none() {
+        return f();
+    }
     let start = now_us();
     let result = f();
     with_trace(|t| {

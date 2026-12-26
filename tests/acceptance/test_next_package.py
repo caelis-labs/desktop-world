@@ -17,7 +17,8 @@ class StageTests(unittest.TestCase):
         self.binary = self.root / 'dummy'
         self.binary.write_bytes(b'not runnable\n')
         self.binary.chmod(0o700)
-        self.old = package.ROOT / package.SKILL
+        self.old = self.root / 'old-skill.md'
+        self.old.write_text('Previous integration instructions', encoding='utf-8')
         self.before = self.old.read_bytes()
         self.log = (self.root / 'stage.log').open('wb')
         self.addCleanup(self.log.close)
@@ -35,10 +36,8 @@ class StageTests(unittest.TestCase):
         self.assertNotEqual(measurement['incompatible_skill_sha256'], measurement['skill_sha256'])
         self.assertEqual(measurement['executable_sha256'], package.fingerprint(self.binary))
         self.assertEqual(self.before, self.old.read_bytes())
-        self.assertIn('Local validation only', (self.stage / package.SKILL).read_text())
-        for name, source in package.EXTRAS.items():
-            self.assertIn((package.ROOT / 'docs' / source).read_text(),
-                          (self.stage / 'skills/dtw' / name).read_text())
+        for key in package.BOUND[1:]:
+            self.assertEqual((package.ROOT / key).read_bytes(), (self.stage / key).read_bytes())
         with self.assertRaises(FileExistsError):
             package.assemble(self.root, self.binary, self.log, self.old)
 

@@ -22,8 +22,7 @@ impl<B: Backend + 'static> Coordinator<B> {
         deadline: Instant,
     ) -> Option<[String; 2]> {
         let [a, b] = rows else { return None };
-        if !cfg!(any(test, feature = "next-native"))
-            || a["role"] != "button"
+        if a["role"] != "button"
             || b["role"] != "button"
             || a["name"] != b["name"]
             || a["name"].as_str().is_none_or(str::is_empty)
@@ -454,7 +453,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                     selection_resolution_error(
                         &submitted.command,
                         "selector_ambiguous",
-                        &format!("The selector matches multiple elements. Inspect the returned view for element IDs and surrounding context, or refresh it with app.look({{full:true, scope:'{scope}'}}) while the app is running"),
+                        &format!("Multiple matches. Check IDs and context with app.look({{scope:'{scope}'}}) while the app is running"),
                         &progress,
                     ),
                 );
@@ -628,7 +627,7 @@ impl<B: Backend + 'static> Coordinator<B> {
                     (
                         "selector_unproven",
                         "unproven",
-                        "Discovery remained incomplete; uniqueness is unproven. Inspect the returned view for element IDs and surrounding context, or refresh it with app.look() while the app is running",
+                        "Incomplete discovery. Check IDs and context with app.look() while the app is running",
                     )
                 };
                 progress["status"] = json!(status);

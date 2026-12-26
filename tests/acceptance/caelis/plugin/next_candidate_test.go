@@ -52,8 +52,13 @@ func nextPair(t *testing.T, command, root, skills, pluginRoot string) (map[strin
 		}
 		digest := sha256.Sum256(body)
 		sum := hex.EncodeToString(digest[:])
-		if key == "bin/dtw" {
+		switch key {
+		case "bin/dtw":
 			out["executable_sha256"] = sum
+		case "skills/dtw/API.md":
+			out["api_sha256"] = sum
+		case "skills/dtw/PATTERNS.md":
+			out["patterns_sha256"] = sum
 		}
 		if key == "skills/dtw/SKILL.md" {
 			out["skill_sha256"] = expected[key]

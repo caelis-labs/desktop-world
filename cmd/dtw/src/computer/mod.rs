@@ -874,11 +874,27 @@ pub struct AbsentReceipt {
 /// Statically selected capability groups; no generic tool escape.
 ///
 /// Implementations revalidate OS ownership and retain handles through completion.
+/// Actions the provider can bind to a fresh, scoped native identity.
+/// Read access to descendants alone never grants a write capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocatorActions {
+    Unsupported,
+    GroupButton,
+    Scoped,
+}
+
 /// Native adapters isolate blocking APIs in supervised workers and poll the call
 /// context. Cancellation cannot undo dispatched input. `stamp` and `supports`
 /// are nonblocking. Binding cleanup must be bounded and safe on any calling thread.
 pub trait Backend: Send + Sync {
     type Binding: Send;
+
+    fn locator_actions() -> LocatorActions
+    where
+        Self: Sized,
+    {
+        LocatorActions::Unsupported
+    }
 
     /// Tighten one existing binding before a strict locator input. No I/O,
     /// payload or new authority is permitted here. The provider must recheck

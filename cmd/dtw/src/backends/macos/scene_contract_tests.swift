@@ -352,10 +352,11 @@ print("Physical display ownership controls passed; spanning and offscreen points
 private let physicalTarget = CGPoint(x: -500.5, y: 100.25)
 private func checkPhysicalPreparation(location: CGPoint?, warpResult: CGError = .success,
                                       associationResult: CGError = .success,
+                                      frameCheck: Bool = false,
                                       expected: Bool, calls: [String]) {
     var actual: [String] = []
     var changed = false
-    let result = dtwPreparePhysicalPointer(physicalTarget, changed: &changed, location: {
+    let result = dtwPreparePhysicalPointer(physicalTarget, changed: &changed, frameCheck: frameCheck, location: {
         actual.append("read"); return location
     }, warp: { point in
         actual.append("warp"); precondition(point == physicalTarget); return warpResult
@@ -368,6 +369,11 @@ private func checkPhysicalPreparation(location: CGPoint?, warpResult: CGError = 
                  (changed ? "unknown" : "not_dispatched"))
 }
 checkPhysicalPreparation(location: physicalTarget, expected: true, calls: ["read"])
+checkPhysicalPreparation(location: CGPoint(x: physicalTarget.x + 2, y: physicalTarget.y - 2),
+                         frameCheck: true, expected: true, calls: ["read"])
+checkPhysicalPreparation(location: CGPoint(x: physicalTarget.x, y: physicalTarget.y + 2.01),
+                         frameCheck: true, expected: false, calls: ["read"])
+checkPhysicalPreparation(location: nil, frameCheck: true, expected: false, calls: ["read"])
 checkPhysicalPreparation(location: CGPoint(x: physicalTarget.x, y: physicalTarget.y + 0.25),
                          expected: true, calls: ["read", "warp", "associate"])
 checkPhysicalPreparation(location: nil, expected: true, calls: ["read", "warp", "associate"])

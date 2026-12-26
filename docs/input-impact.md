@@ -4,12 +4,12 @@
 
 ## 运行条件
 
-在 macOS 14.2 或更新系统上使用独占测试桌面。先冻结带私有诊断功能的开发二进制，并记录源码、二进制散列及环境。普通构建不写这类 trace。
+在 macOS 14.2 或更新系统上使用独占测试桌面。先冻结与发行包一致的候选二进制，并记录源码、二进制散列及环境。默认关闭执行记录。监督者可为同一二进制启用私有诊断，诊断不改变输入路线或功能。
 
 单场景运行时可在校准前编译自有目标夹具，减少 Swift 编译对传感器采样的影响。下面给出 B03 的完整命令。使用与本次冻结源码匹配的夹具。报告会记录实际启动文件的 `fixture_binary_sha256`，用于复核。
 
 ```sh
-cargo build --manifest-path cmd/dtw/Cargo.toml --locked --release --features acceptance-trace
+cargo build --manifest-path cmd/dtw/Cargo.toml --locked --release
 build="$(mktemp -d)"
 xcrun swiftc -target "$(uname -m)-apple-macos14.2" -module-cache-path "$build/cache" \
   tests/fixtures/computer-use-app/macos/*.swift -framework AppKit -framework WebKit \
@@ -21,7 +21,7 @@ python3 tests/acceptance/computer_use_acceptance.py \
   --source-revision '<frozen-source-id>' --input-self-check
 ```
 
-使用新的输出目录。去掉 `--scenario B03` 和 `--fixture-binary` 可运行 core 和 P01–P03。单场景预编译仅影响目标夹具，见证者仍独立构建和启动。可用 `--no-foreground` 另做禁止前台的实验，每条被测 MCP 连接都会带上该限制。它不改变测试监督者自检的行为。受限模式下可能只得到产品明确拒绝，此时仍须分别检查业务结果和输入策略。前台夹具诊断与该模式分开运行。
+使用新的输出目录。去掉 `--scenario B03` 和 `--fixture-binary` 可运行 core 和 P01–P03。单场景预编译仅影响目标夹具，见证者仍独立构建和启动。所有试验都启动 `dtw mcp`，由平台优先使用后台路线。当前报告保留 `foreground_allowed: true`，以便和历史输入审计使用同一格式。旧报告可由 `input_impact.assess` 按采集时的策略复核。
 
 如需先判断能否校准，可单独运行预检。
 
@@ -53,7 +53,7 @@ python3 tests/acceptance/computer_use_acceptance.py \
 
 两只观察器在采样期间向 macOS 请求精确定时，允许系统正常休眠。调度请求无法保证覆盖率。每次读取继续记录起止时刻，报告保留超限的最大实测空档。即使自检成功，正测期存在超限空档也不能放行。可省略自检参数，在全新自有夹具上诊断调度和日志问题。此类运行没有经过校准，不能补齐上一次测量的空档。
 
-所有 P02 时间使用同机单调运行时间微秒。观察器在每次读取两侧打点。转移最早可发生在上次读取开始，最晚可发生在本次读取结束。只有整个变化区间都处于可证明的同一条路线内才予归因。合法前台位移可以停在终点，仍记为干扰。移走再移回保留两次变化。定向路线出现无法归因的位移、跨边界、缺日志、截断、无法证明的弹窗来源或未确认释放均不能通过。已证实的串键、接管后新增投递、未释放或越过前台限制属于失败。
+所有 P02 时间使用同机单调运行时间微秒。观察器在每次读取两侧打点。转移最早可发生在上次读取开始，最晚可发生在本次读取结束。只有整个变化区间都处于可证明的同一条路线内才予归因。合法前台位移可以停在终点，仍记为干扰。移走再移回保留两次变化。定向路线出现无法归因的位移、跨边界、缺日志、截断、无法证明的弹窗来源或未确认释放均不能通过。已证实的串键、接管后新增投递或未释放属于失败。复核历史禁止前台的报告时，前台投递也会判为失败。
 
 监督记录的 `continuous.cursor` 和 `continuous.focus` 覆盖从 `self_check.reset_us` 到 `measurement_end_us` 的连续区间，包含首个请求前、请求间和末个回执后的静默期。判定器对照每个请求的前后状态和变化区间。跨段移走再移回仍记为两次未归因变化，结果为 `unknown` 且 `no_observed_interference` 为 false。缺少整段记录、仅有空脚本或取样不完整时无法证明无干扰。若有明确的用户接管时间，后续新输入即使来自另一个请求或连接也会阻断验收。这一规则只处理已记录的接管证据，不能推断所有用户行为均可被观测。
 
@@ -63,39 +63,40 @@ python3 tests/acceptance/computer_use_acceptance.py \
 
 <a id="g08"></a>
 
-## G08 遮挡与禁止前台
+## G08 遮挡下的后台点击
 
-在独占的 macOS 测试桌面上，用同一个带 `next-native,acceptance-trace` 的程序运行两个新的试验。先运行上文的只读预检，并为两次试验复用预检目录的 `cursor-observer` 和 `focus-observer`。每个试验都启动自己的见证窗和单独的计数器。窗口服务中的进程、启动时间、窗口号和前后顺序须相符。见证窗必须在前，至少遮住目标 32 × 32 点，且不完全遮住它。
+使用同一发行候选程序，在独占的 macOS 测试桌面上运行一次试验。每次试验都启动新的见证窗和独立计数器。见证窗必须在前，至少遮住目标 32 × 32 点，且不完全遮住它。点击前后各检查三个新样本，要求目标进程、启动时间、窗口号和遮挡关系保持一致，目标仍未激活。
 
-默认命令执行一次计数器点击。受限命令对同一目标尝试同一操作，应在准备前得到 `foreground_required`。不带 `--input-self-check` 可做诊断，此时不会校准，业务仍可能改变前台。诊断遇到输入泄漏、覆盖缺口或清理错误会失败。即使命令退出码为 0，`diagnostic_completed` 也只表示诊断完成，不能用于放行。
+在普通连接上只发一次指定的按钮点击。实际派发必须走已验证的语义或定向后台路线，不能有焦点准备、前台或物理路线。还要求计数器在派发开始后到原始回执之间只增加一次，清理成功，全程观测不到干扰。增量与输入事件自带的 `frontmost_pid` 必须逐条匹配已绑定的见证进程。复核时在 `raw.default.overlap.event_focus` 中保存这些采样，不用前后状态覆盖事件瞬间的反证。只有业务成功或仅收到拒绝都不能通过。
 
-下例两次均启用主动校准。每次最多移一次真实指针并向该次见证窗投递一对 F19 按下和释放事件。仅在获准执行两次自检时运行。任何一次中止均保留原件，不得用另一轮自检替换。路径沿用[验证指南](next-validation.md)中的构建目录。
+探针默认使用新连接直接点击。矩阵的热态试次在探针参数中加 `--start warm`，先在同一连接对已运行的自有目标做一次只读语义观察。再次确认遮挡、目标身份和初始计数后才允许点击。复核会对照两次请求的脚本摘要、执行标识和时间顺序，并要求首个请求没有输入、图片或焦点准备。冷、热试次都只启动 `dtw mcp`。
+
+不带 `--input-self-check` 时仅做未校准诊断，业务仍可能改变前台。诊断遇到已观察到的干扰、覆盖缺口或清理错误会失败。即使命令退出码为 0，`diagnostic_completed` 也只表示诊断完成，不能用于放行。
+
+路径沿用[验证指南](next-validation.md)中的目录。先做预检，再检查 `can_calibrate` 和桌面独占条件。
 
 ```sh
 pre="$run_root/preflight"
 python3 "$accept/computer_use_acceptance.py" --output "$pre" --input-self-check-preflight
 ```
 
-确认预检报告中的 `can_calibrate` 为真，桌面仍满足独占条件。两次试验应分别检查结果。
+仅在获准主动校准时运行下例。它会移动一次真实指针，并向见证窗投递一对 F19 按下和释放事件。中止时保留原件，不能用新一轮替换。
 
 ```sh
 python3 "$accept/next_impact_probe.py" --dtw "$bin" --output "$run_root/g08-default" \
   --observer "$pre/cursor-observer" --focus-observer "$pre/focus-observer" --input-self-check
-python3 "$accept/next_impact_probe.py" --dtw "$bin" --output "$run_root/g08-restricted" \
-  --observer "$pre/cursor-observer" --focus-observer "$pre/focus-observer" --input-self-check --no-foreground
 ```
 
-以下步骤只读原始记录。它从原始采样、见证日志、MCP 帧、运行时记录和业务日志重建测量窗口，逐项比对监督报告。成功时在新私有目录写入 `audits.json`，其中两个同名对象对应[放行矩阵](next-matrix.md)的 `raw.default` 和 `raw.restricted`。这些材料含本机窗口和进程标识，不发给模型。
+以下步骤只读原始记录，从采样、见证日志、MCP 帧、运行时记录和业务日志重建测量窗口。复核成功后在新私有目录写入 `audits.json`，其 `default` 对象对应[放行矩阵](next-matrix.md)的 `raw.default`。这些材料含本机窗口和进程标识，不发给模型。
 
 ```sh
 python3 "$accept/next_impact_evidence.py" --dtw "$bin" \
-  --default "$run_root/g08-default" --restricted "$run_root/g08-restricted" \
-  --output "$run_root/g08-pair"
+  --default "$run_root/g08-default" --output "$run_root/g08-review"
 ```
 
 ## D01 复算
 
-每条被测连接在全新的 `execution-trace/events.jsonl` 写入测试 trace。启动器设置 `DTW_EXECUTION_TRACE_FILE` 的绝对路径及 `DTW_EXECUTION_RUN_ID`。私有父目录权限为 0700，文件不能已存在。诊断标识及文件路径不接收来自脚本的值。原始 MCP 帧、观察器输出和夹具日志仅供测试监督者使用，不提供给执行任务的 Agent。
+输入审计监督者向子进程提供 `DTW_ACCEPTANCE_RUN_ID`。共享的 Unix 启动器为每条连接分配全新的 `execution-trace/events.jsonl`，将绝对路径和运行标识分别传入 `DTW_EXECUTION_TRACE_FILE` 和 `DTW_EXECUTION_RUN_ID`。Windows 缺少等效的权限证明，不写该记录。私有父目录权限为 0700，文件不能已存在。诊断标识及文件路径不接收来自脚本的值。原始 MCP 帧、观察器输出和夹具日志仅供测试监督者使用，不提供给执行任务的 Agent。
 
 - 按运行、连接、执行 ID、递增序号和调用号核对 trace。每次执行都要有独立的清理记录和完整结束标记。写动作还须核对 JSON 模式下 `_meta` 中的执行 ID、效果摘要与实际回执。`script_host_calls` 只数真实跨桥调用，包括 `scene.after`。控制流里从未进入的分支不计数。同一原始回执只计一次，新执行 ID 各计一次。已知请求、连接或派发证据不一致时，重复回执不能用于复算。
 - `read` 是与脚本读取直接对应的首次原生读取。`refresh` 分别计入额外解析、翻页、复核及自动读回。按桥操作和原生读取类型分别汇总。内部焦点准备单独判定，不能冒充没有前台占用。

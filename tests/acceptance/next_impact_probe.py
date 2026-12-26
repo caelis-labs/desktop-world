@@ -18,7 +18,8 @@ from computer_use_focus import _wait
 from execution_evidence import check, natural, read_rows
 from input_impact_audit import run_audit
 from macos_ledger_probe import check_response
-from next_impact_evidence import check_overlap_evidence, collect_overlap, identity, journal_summary
+from next_impact_evidence import (CLICK, WARMUP, background_action, check_overlap_evidence,
+                                  collect_overlap, identity, journal_summary)
 
 
 def check_overlap(state, owner, since):
@@ -35,14 +36,13 @@ def check_overlap(state, owner, since):
     return pid, birth, window
 
 
-def check_trial(state, events, actor, restricted):
-    expected = int(not restricted)
+def check_trial(state, events, actor, owner):
     check(identity(state) == actor[:2] and len(state['windows']) == 1
             and state['windows'][0]['id'] == actor[2] and not state.get('write_error'),
             'target changed during trial')
     counter = state['native']['counter']
-    check(natural(counter) and counter == expected, 'unexpected business state')
-    journal_summary(events, actor, restricted)
+    check(natural(counter) and counter == 1, 'unexpected business state')
+    journal_summary(events, actor, owner)
     return counter
 
 
@@ -53,17 +53,20 @@ def read_owner(directory):
     return {key: state[key] for key in ('pid', 'process_birth', 'window_id')}
 
 
-def observe(fixture, witness, owner):
+def observe(fixture, witness, owner, expected):
     last = time.monotonic_ns() // 1000
+    actor = None
     for _ in range(3):
         def fresh():
             state = fixture.state()
             if state['environment'].get('sample_us', -1) > last:
                 return state
         state = _wait(fresh)
-        actor = check_overlap(state, owner, last)
+        current = check_overlap(state, owner, last)
+        check(actor is None or actor == current, 'target changed during overlap checks')
+        actor = current
         check(read_owner(witness) == owner and actor[0] == fixture.child.pid
-                and natural(state['native']['counter']) and state['native']['counter'] == 0, 'lost precondition')
+                and natural(state['native']['counter']) and state['native']['counter'] == expected, 'target state changed')
         last = state['environment']['sample_us']
     return actor, last
 
@@ -72,10 +75,9 @@ def save(path, report):
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
 
 
-def worker(root, binary, restricted, directory, fixture_type):
-    check(os.environ.get('DTW_ACCEPTANCE_NO_FOREGROUND') == str(int(restricted)), 'policy mismatch')
+def worker(root, binary, directory, fixture_type, start):
     root.mkdir(mode=0o700)
-    report = dict(passed=False, run_id=os.environ['DTW_ACCEPTANCE_RUN_ID'], restricted=restricted)
+    report = dict(passed=False, run_id=os.environ['DTW_ACCEPTANCE_RUN_ID'], start=start)
     fixture = fixture_type(root / 'fixture', 'g08-target')
     client = None
     try:
@@ -86,25 +88,27 @@ def worker(root, binary, restricted, directory, fixture_type):
             save(config, dict(json.loads(config.read_text()), impact_cover=owner))
             fixture.start()
             client = AppClient(binary, root / 'mcp')
-            actor, before = observe(fixture, directory, owner)
+            actor, before = observe(fixture, directory, owner, 0)
+            if start == 'warm':
+                data, response = client.execute(fixture.bundle, WARMUP, allow_error=True)
+                report['warmup_execution_id'] = data.get('execution_id')
+                check_response(data, response)
+                check(data['view'].get('elements') and not data.get('effects'), 'missing read-only warmup')
+                current, before = observe(fixture, directory, owner, 0)
+                check(current == actor, 'target changed during warmup')
             report.update(actor=actor, overlap_before_us=before)
-            data, response = client.execute(fixture.bundle,
-                "await app.click({selector:{role:'button',text:'Increment counter'}});", allow_error=True)
+            data, response = client.execute(fixture.bundle, CLICK, allow_error=True)
             report['execution_id'] = data.get('execution_id')
-            if restricted:
-                check_response(data, response, error='foreground_required', stage='target')
-                after, sample = observe(fixture, directory, owner)
-                check(after == actor and sample > before, 'target changed')
-                report['overlap_after_us'] = sample
-            else:
-                check_response(data, response, dispatched=1)
-                _wait(lambda: fixture.state()['native']['counter'] == 1)
+            check_response(data, response, dispatched=1)
+            _wait(lambda: fixture.state()['native']['counter'] == 1)
+            after, sample = observe(fixture, directory, owner, 1)
+            check(after == actor and sample > before, 'target changed')
+            report['overlap_after_us'] = sample
             state = fixture.state()
         finally:
             report['cleanup'] = settle_and_close(client, fixture)
         check(report['cleanup']['passed'] is True, 'incomplete cleanup')
-        report['counter_delta'] = check_trial(state, read_rows(fixture.output / 'native-events.jsonl'),
-                                              actor, restricted)
+        report['counter_delta'] = check_trial(state, read_rows(fixture.output / 'native-events.jsonl'), actor, owner)
         report['passed'] = True
     except Exception as error:
         report['error'] = str(error)
@@ -112,26 +116,29 @@ def worker(root, binary, restricted, directory, fixture_type):
     return report['passed']
 
 
-def check_diagnostic(audit, events, hold):
+def check_diagnostic(audit, events, probe):
     result = audit['assessment']
     check(result['status'] == 'unknown' and not audit['self_check'] and not result['violations']
+            and result['no_observed_interference'] is None
             and result['evidence_gaps'] == ['missing witness or self-check'], 'diagnostic audit has other gaps')
     check([row['kind'] for row in events] == ['launch', 'quit']
-            and all(identity(row) == identity(hold) and row['sequence'] == n
+            and all(identity(row) == identity(probe['witness']) and row['sequence'] == n
                     for n, row in enumerate(events, 1)), 'unrelated input to diagnostic witness')
+    background_action(audit['trace'], probe['execution_id'])
 
 
 def trial(args):
     root, binary = args.output.resolve(), args.dtw.resolve(strict=True)
-    calibrated, restricted = args.input_self_check, args.no_foreground
+    calibrated = args.input_self_check
     audit_dir = root / 'cursor'
     directory = audit_dir / 'witness' if calibrated else root / 'diagnostic-witness'
     fixture_type = fixture_module().ComputerUseFixture
     if args.worker:
-        return worker(audit_dir / 'probe', binary, restricted, directory, fixture_type)
+        return worker(audit_dir / 'probe', binary, directory, fixture_type, args.start)
 
     root.mkdir(mode=0o700, parents=True)
-    report = dict(scenario='G08', restricted=restricted, calibrated=False, status='failed', passed=False, **artifact_identity(binary))
+    report = dict(scenario='G08', start=args.start, calibrated=False, status='failed', passed=False,
+                  **artifact_identity(binary))
     command = [sys.executable, '-B', str(Path(__file__).resolve()), '--worker', *sys.argv[1:]]
     try:
         hold = None
@@ -147,7 +154,7 @@ def trial(args):
                 time.sleep(.3)
             audit = run_audit(audit_dir, command, observer=args.observer.resolve(strict=True),
                               focus_observer=args.focus_observer.resolve(strict=True), fixture_class=fixture_type,
-                              self_check=calibrated, foreground_allowed=not restricted)
+                              self_check=calibrated, candidate=binary)
         finally:
             if hold:
                 report['diagnostic_cleanup'] = hold.close()
@@ -157,17 +164,18 @@ def trial(args):
                       impact_status=result['status'], probe_returncode=audit['probe_returncode'],
                       no_observed_interference=result['no_observed_interference'])
         check(audit['probe_returncode'] == 0, 'no completed workload, inspect cursor/report.json')
+        check(audit['binary_sha256'] == report['binary_sha256'], 'candidate changed before the audit')
         probe = json.loads((audit_dir / 'probe/report.json').read_text())
         report.update(execution_id=probe['execution_id'], counter_delta=probe['counter_delta'])
         if calibrated:
-            check(result['passed'] and (not restricted or result['no_observed_interference'] is True),
+            check(result['passed'] and result['no_observed_interference'] is True,
                     'inconclusive or failed impact assessment')
             proof = collect_overlap(audit_dir / 'probe')
-            check_overlap_evidence(dict(audit, overlap=proof), restricted)
+            check_overlap_evidence(dict(audit, overlap=proof), args.start)
             save(root / 'overlap.json', proof)
             report.update(status='passed', passed=True)
         else:
-            check_diagnostic(audit, read_rows(directory / 'native-events.jsonl'), probe['witness'])
+            check_diagnostic(audit, read_rows(directory / 'native-events.jsonl'), probe)
             report.update(status='unknown', diagnostic_completed=True)
     except Exception as error:
         report['error'] = str(error)
@@ -180,7 +188,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ('dtw', 'output', 'observer', 'focus-observer'):
         parser.add_argument('--' + option, type=Path, required=True)
-    parser.add_argument('--no-foreground', action='store_true')
+    parser.add_argument('--start', choices=('cold', 'warm'), default='cold',
+                        help='warm observes the same running owned target once before its counter click')
     parser.add_argument('--input-self-check', action='store_true',
                         help='exclusive desktop only, moves the pointer once and sends F19 to the witness')
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)

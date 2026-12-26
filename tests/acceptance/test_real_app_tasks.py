@@ -1,6 +1,7 @@
 """Business oracles and failure accounting; no native apps or Agents launched."""
 import copy
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -34,6 +35,36 @@ class TaskEvidenceTests(unittest.TestCase):
         result = subprocess.run(command, input=payload, text=True, capture_output=True)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (7, payload, ''))
         self.assertEqual((self.root/'native-stderr.log').read_text(), 'native diagnostic')
+
+    def test_mcp_launcher_ignores_host_trace_variables_and_assigns_only_requested_counters(self):
+        child = self.root/'fake native.py'
+        child.write_text("import json, os\n"
+                         "keys = ('DTW_EXECUTION_RUN_ID', 'DTW_EXECUTION_TRACE_FILE', 'DTW_ACCEPTANCE_RUN_ID',"
+                         " 'DTW_AX_READINESS_TRACE', 'TEST_KEEP')\n"
+                         "print(json.dumps({k: os.environ[k] for k in keys if k in os.environ}))\n")
+        env = dict(os.environ, DTW_EXECUTION_RUN_ID='from-host', DTW_ACCEPTANCE_RUN_ID='other-session',
+                   DTW_EXECUTION_TRACE_FILE=str(self.root/'outside.jsonl'), TEST_KEEP='yes')
+
+        def inspect(command):
+            self.assertEqual(command[-1], 'mcp')
+            result = subprocess.run([*command[:-1], str(child)], env=env, text=True,
+                                    capture_output=True, check=True, timeout=10)
+            return json.loads(result.stdout)
+
+        expected = dict(DTW_AX_READINESS_TRACE='1', TEST_KEEP='yes')
+        self.assertEqual(inspect(tasks.recorded_mcp_command(self.root, sys.executable)), expected)
+        directory = self.root/'execution-traces'
+        self.assertFalse(directory.exists())
+        command = tasks.recorded_mcp_command(self.root, sys.executable, trace_run_id='requested')
+        paths = set()
+        for _ in range(2):
+            observed = inspect(command)
+            path = Path(observed.pop('DTW_EXECUTION_TRACE_FILE'))
+            self.assertEqual(observed, dict(expected, DTW_EXECUTION_RUN_ID='requested'))
+            self.assertEqual(path.parent, directory)
+            self.assertRegex(path.name, r'^[a-f0-9]{32}\.jsonl$')
+            paths.add(path)
+        self.assertEqual(len(paths), 2)
 
     def write_docx(self, path, paragraphs):
         with zipfile.ZipFile(path, 'w') as archive:

@@ -23,20 +23,11 @@ mod window_wait;
 
 // In the dependency-free Core and in normal builds this is a direct call.
 // Count actual provider entries, including failed reads, once per member.
-pub(crate) fn provider_read<T>(
-    _operation: &'static str,
-    read: impl FnOnce() -> Result<T, Error>,
-) -> Result<T, Error> {
-    #[cfg(feature = "acceptance-trace")]
-    return crate::acceptance_trace::read(_operation, read);
-    #[cfg(not(feature = "acceptance-trace"))]
-    read()
-}
+pub(crate) use crate::acceptance_trace::read as provider_read;
 
 /// Deliberate probe and settle pauses only. Native calls, VM waits for host
 /// replies and transport backpressure are accounted for separately.
 pub(crate) fn probe_delay(delay: Duration) {
-    #[cfg(feature = "acceptance-trace")]
     let _stage = crate::acceptance_trace::stage("wait");
     std::thread::sleep(delay);
 }
@@ -1328,13 +1319,11 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                 Err(Error::WrongProvider)
             }
         });
-        #[cfg(feature = "acceptance-trace")]
         let started = crate::acceptance_trace::now_us();
         let outcome = match ready {
             Ok(()) => self.backend.input(target, input, &call),
             Err(error) => ActionOutcome::rejected(error),
         };
-        #[cfg(feature = "acceptance-trace")]
         crate::acceptance_trace::dispatch(
             started,
             input.capability().as_str(),
@@ -1376,7 +1365,6 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                 Err(Error::WrongProvider)
             }
         });
-        #[cfg(feature = "acceptance-trace")]
         let started = crate::acceptance_trace::now_us();
         let outcome = match ready {
             Err(error) => ActionOutcome::rejected(error),
@@ -1418,7 +1406,6 @@ impl<B: Backend, C: Clock> Runtime<B, C> {
                 ),
             },
         };
-        #[cfg(feature = "acceptance-trace")]
         crate::acceptance_trace::dispatch(
             started,
             action.requirements().0.as_str(),

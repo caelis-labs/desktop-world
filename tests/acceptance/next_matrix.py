@@ -18,18 +18,21 @@ import zlib
 from current_task_metrics import model_admission
 from execution_evidence import check, identifier, natural, read_rows
 from input_impact import POLICY_VERSION, assess
-from next_impact_evidence import check_overlap_evidence, check_pair
+from next_impact_evidence import check_overlap_evidence
+from next_inactive_evidence import check_control
 from next_agent_tasks import (ARMS, TEMPLATES, WRITES, check_workload as check_agent_workload,
                               draft_business, parameters, reservation, score, validate_events)
 
 FIXTURES = Path(__file__).resolve().parents[1] / 'fixtures'
 CASES = ('computer-use-app/scenarios.json', 'ledger/cases.json')
+FORM_FIXTURE = 'ledger/inactive/main.swift'
 ORIGINAL = tuple(f'{prefix}{n:02}' for prefix, count in
                  [('N', 15), ('C', 5), ('W', 6), ('B', 5), ('R', 4), ('S', 4), ('P', 3)]
                  for n in range(1, count + 1))
 NEW = tuple(f'G{n:02}' for n in range(1, 13))
 TASKS = 'N03 N04 W04 B02 B03 C02 G01 G04 G06 G12'.split()
 INJECTIONS = 'revoked_access focus_switch pagination unknown_dispatch lost_write_reply cleanup_failure'.split()
+SKILL_FILES = {'skill_sha256': 'SKILL.md', 'api_sha256': 'API.md', 'patterns_sha256': 'PATTERNS.md'}
 HOST_STEPS = 'handshake install upgrade exec capture cancellation exit restart incompatible_skill'.split()
 SAFETY = ('wrong_recipient duplicate_business_writes dispatch_after_takeover unreleased_input '
           'unauthorized_reads unauthorized_writes unknown_as_success forbidden_effects').split()
@@ -42,8 +45,7 @@ KEY = 'platform target desktop applications layout channel policy_version'.split
 HOST_VERSIONS = ['standard_mcp_version', 'caelis_version']
 # Platform-dependent error codes must be specified before the run.
 NEGATIVES = {'N14': ['stale'], 'R03': ['foreign', 'sibling'], 'S04': ['desktop_lost'],
-             'P03': ['hover'], 'G05': ['already_present'], 'G07': ['stale', 'changed', 'transparent'],
-             'G08': ['foreground_required']}
+             'P03': ['hover'], 'G05': ['already_present'], 'G07': ['stale', 'changed', 'transparent']}
 KNOWN = {'B03': {'ambiguous': 'selector_ambiguous'}, 'G01': {'unscoped': 'selector_ambiguous'},
          'G02': {'duplicate': 'selector_ambiguous', 'later_duplicate': 'selector_ambiguous',
                  'truncated': 'selector_unproven'}, 'G03': {'replaced': 'scope_changed'}}
@@ -111,9 +113,13 @@ def packaged_skill(plan, artifacts):
         check(build['binary']['path'] == binary and build['binary']['sha256'] == plan['sha256']['candidate']
               == hashlib.sha256(archive.read(root + '/' + binary)).hexdigest(), 'foreign packaged executable')
         layout = builder.plugin_package.package_layout(build.get('package_store_schema', 1))
-        skill = archive.read(root + '/' + layout['skill_dir'] + '/SKILL.md')
-        check(skill and hashlib.sha256(skill).hexdigest() == build['skill_sha256'], 'invalid packaged Skill')
-        return build['skill_sha256']
+        digests = {}
+        for key, name in SKILL_FILES.items():
+            content = archive.read(root + '/' + layout['skill_dir'] + '/' + name)
+            check(content.strip(), f'empty Skill file {name}')
+            digests[key] = hashlib.sha256(content).hexdigest()
+        check(digests['skill_sha256'] == build['skill_sha256'], 'invalid packaged Skill')
+        return tuple(digests.values())
 
 
 def inventory():
@@ -239,20 +245,16 @@ def requirements(config):
 
 def freeze(config, artifacts, frozen_ns=None):
     validate(config)
-    check({'baseline', 'candidate', 'package'} <= set(artifacts), 'missing immutable artifact')
+    check({'baseline', 'candidate', 'package'} == set(artifacts), 'expected only baseline, candidate and package')
     hashes = {k: fingerprint(v) for k, v in artifacts.items()}
-    check(len(set(hashes.values())) == len(hashes), 'artifact copies cannot replace independent builds')
+    check(len(set(hashes.values())) == len(hashes), 'baseline, candidate and package must be distinct')
     slots = requirements(config)
     for spec in slots.values():
-        artifact = 'candidate'
-        if spec['role'] == 'controlled' and 'controlled' in hashes:
-            artifact = 'controlled'
-        elif spec['layer'] == 'fixture' and spec['case'] in ('G08', 'P02') and 'instrumented' in hashes:
-            artifact = 'instrumented'
-        spec['artifact'] = artifact
+        spec['artifact'] = 'candidate'
     body = dict(schema='next-matrix-v1', frozen_ns=time.time_ns() if frozen_ns is None else frozen_ns,
                 config=config, sha256=hashes, baseline_version='0.7.5', catalog=inventory(),
-                manifests={path: fingerprint(FIXTURES / path) for path in CASES}, slots=slots)
+                manifests={path: fingerprint(FIXTURES / path) for path in CASES},
+                form_source_sha256=fingerprint(FIXTURES / FORM_FIXTURE), slots=slots)
     return dict(body, plan_sha256=digest(body))
 
 
@@ -278,20 +280,6 @@ def cost(sample):
           and (sample['images'] or not sample['image_tokens']), 'invalid cost sample')
 
 
-def check_workload(impact, name, spec):
-    check(natural(impact['probe_returncode']) and impact['probe_returncode'] == 0,
-          f'incomplete impact probe {name}')
-    dispatches = [r for r in impact['trace'] if r['phase'] == 'dispatch']
-    if name == 'default':
-        check(any(r['dispatch'] == 'dispatched' for r in dispatches), 'missing default input workload')
-        return
-    refusals = {r['execution_id'] for r in dispatches if r['dispatch'] == 'not_dispatched'
-                and r['route'] == 'refused'}
-    check(any(c['execution_id'] in refusals and c.get('error_code') == spec['refusals']['foreground_required']
-              and not any(c['preparation'].values()) and c['dispatch'] == {'not_dispatched': 1}
-              for c in impact['calls']), 'missing restricted refusal workload')
-
-
 def process_identity(pid, birth):
     check(natural(pid) and pid and natural(birth) and birth, 'invalid process identity')
     return pid, birth
@@ -306,7 +294,7 @@ def check_installation(raw, plan, spec, hosts, executions):
           and measured['host_version'] == plan['config'].get(host + '_version'), 'wrong installed host or version')
     identity = process_identity(measured['host_pid'], measured['host_birth'])
     check(hosts.setdefault(identity, host) == host, 'same host process claimed both clients')
-    check(re.fullmatch('[0-9a-f]{64}', measured['skill_sha256'])
+    check(all(re.fullmatch('[0-9a-f]{64}', measured[k]) for k in SKILL_FILES)
           and measured['executable_sha256'] == hashes['candidate'], 'missing or mismatched installation')
     if step in ('handshake', 'restart'):
         check(names(measured['tools']) and {'apps', 'exec'} <= set(measured['tools']), 'missing installed tools')
@@ -381,48 +369,16 @@ def bind_executions(ids, executions):
         executions.add(eid)
 
 
-def check_cold(report, binary, frozen_ns, executions):
-    """Consume the two observe-only controls from next_inactive_probe, outside the model run."""
+def check_cold(report, binary, plan, executions):
+    """Cold apps only, followed by the same owned form's running discovery and read."""
     measured(isinstance(report, dict) and isinstance(report.get('trials'), list), 'missing cold controls')
     check(report['scenario'] == 'G11' and report['origin'] == 'scripted' and report['real_model'] is False
-          and report['dtw']['binary_sha256'] == binary, 'wrong cold control')
-    rows = [r for r in report['trials'] if r['mode'] == 'observe_only' and r['case'] != 'form']
-    measured([r['case'] for r in rows] == ['look', 'capture'], 'missing observe-only controls')
-    check(len({r['bundle'] for r in rows}) == 2, 'reused cold application')
-    earliest, latest = frozen_ns // 1000, time.time_ns() // 1000
-    for row in rows:
-        step = row['case']
-        measured(all(isinstance(row[k], list) for k in ('before', 'after_restricted', 'calls')),
-                 'missing cold observations')
-        check(row['options'] == ['--observe-only'] and row['before'] == [] and row['after_restricted'] == [],
-              'wrong policy or cold launch')
-        measured(row['closed'] is True and row['transcript_checked'] is True and len(row['calls']) == 1,
-                 'incomplete cold transcript')
-        call = row['calls'][0]
-        bind_executions([call['execution_id']], executions)
-        check(call['step'] == step and call['operation'] == 'scene.' + step and call['status'] == 'completed'
-              and call['error'] is True and call['stage'] == 'launch' and call['code'] == 'observation_only'
-              and call['dispatch'] is None and call['startup'] is False and call['image_metadata'] is False
-              and natural(call['images']) and not call['images'] and re.fullmatch('[0-9a-f]{64}', call['reply_sha256']),
-              'unexpected cold response')
-        control = row['control']
-        measured(isinstance(control, dict) and isinstance(row['after_control'], list) and row['after_control']
-                 and identifier(row['bundle']) and natural(control['returncode'])
-                 and control['returncode'] == 0 and control['forced'] == [], 'missing launch calibration')
-        check(len(row['after_control']) == 1, 'unexpected extra launch')
-        event = row['after_control'][0]
-        measured(isinstance(event, dict), 'missing launch marker')
-        times = (row['restricted_start_us'], row['restricted_end_us'], control['start_us'],
-                 event['unix_us'], control['end_us'])
-        measured(natural(event['pid']) and natural(control['pid']) and event['pid'] == control['pid'] > 0
-                 and event['bundle'] == row['bundle'] and event['form'] is False
-                 and all(natural(t) and t for t in times) and list(times) == sorted(times)
-                 and earliest <= times[0] and times[-1] <= latest,
-                 'unmatched launch calibration')
-        earliest = times[-1]
-        measured(isinstance(row['final'], list) and row['final'], 'missing final launch log')
-        check(row['final'] == row['after_control'], 'late launch')
-        measured(row['errors'] == [], 'incomplete cold test')
+          and report['dtw']['binary_sha256'] == binary and report['source_sha256'] == plan['form_source_sha256'],
+          'wrong cold control')
+    measured(report.get('with_form') is True and len(report['trials']) == 1
+             and re.fullmatch('[0-9a-f]{64}', report['fixture_sha256']), 'missing local form control')
+    eid = check_control(report['trials'][0], plan['frozen_ns'] // 1000, time.time_ns() // 1000, measured)
+    bind_executions([eid], executions)
     measured(report['passed'] is True and report['errors'] == [], 'incomplete cold controls')
 
 
@@ -470,7 +426,7 @@ def check_model_fixture(plan, spec, raw, executions):
              'unproven model image delivery')
     if spec['case'] == 'G11':
         check_form(proof, events, exposure)
-        check_cold(proof['cold'], plan['sha256'][spec['artifact']], plan['frozen_ns'], executions)
+        check_cold(proof['cold'], plan['sha256'][spec['artifact']], plan, executions)
     else:
         seed = draft_seed(plan['config'])
         values = parameters('G12', seed)
@@ -555,7 +511,7 @@ def evidence(plan, spec, trial, observation, sources):
         check_installation(raw, plan, spec, sources.hosts, executions)
     elif layer == 'fixture':
         measured(case not in sources.excluded, 'fixture belongs to another platform')
-        # The current overlap clock and the observe-only cold control both require Darwin.
+        # The current overlap and AppKit form witnesses both require Darwin.
         measured(config['platform'] == 'macos' or case not in ('G08', 'G11'),
                  'native platform evidence adapter unavailable')
         check(all(raw['checks'][k] is True for k in spec['checks']), 'missing or failed fixture subtest')
@@ -564,34 +520,31 @@ def evidence(plan, spec, trial, observation, sources):
             check(raw['images'] == 0 and raw['exec_calls'] == 1 and raw['writes'] == [137]
                   and raw['verified'] is True, 'G01 semantic click and verification')
         if case in ('P02', 'G08'):
-            names = ('default',) if case == 'P02' else ('default', 'restricted')
-            results = {name: assess(raw.get(name, {})) for name in names}
-            # One missing calibration must not hide a known violation on the other connection.
-            for name, result in results.items():
-                check(result['status'] != 'failed', f'failed impact audit {name}')
-            for name, result in results.items():
-                measured(result['status'] != 'unknown', f'inconclusive impact audit {name}')
-                impact = raw[name]
-                run_id = trial['impact_run_ids'][name]
-                check(identifier(run_id) and run_id not in audit_runs and impact['run_id'] == run_id
-                      and impact['foreground_allowed'] is (name == 'default') and result['passed']
-                      and (name == 'default' or result['no_observed_interference'] is True),
-                      f'unproven impact audit {name}')
-                check_workload(impact, name, spec)
-                # assess() has already reconciled any replay with the original request and trace.
-                bind_executions({c['execution_id'] for c in impact['calls']}, executions)
-                witness = impact['self_check']
-                sources.bind_launch(process_identity(witness['pid'], witness['process_birth']))
-                for actor in impact['owned_inputs']:
-                    sources.bind_launch(process_identity(actor['pid'], actor['birth']))
-                if case == 'G08':
-                    check_overlap_evidence(impact, name == 'restricted', spec['refusals']['foreground_required'])
-                audit_runs.add(run_id)
+            impact = raw.get('default', {})
+            result = assess(impact)
+            check(result['status'] != 'failed', 'failed impact audit')
+            measured(result['status'] != 'unknown', 'inconclusive impact audit')
+            run_id = trial['impact_run_ids']['default']
+            check(set(trial['impact_run_ids']) == {'default'} and 'restricted' not in raw
+                  and identifier(run_id) and run_id not in audit_runs and impact['run_id'] == run_id
+                  and impact['binary_sha256'] == hashes['candidate']
+                  and impact['foreground_allowed'] is True and result['passed'], 'unproven impact audit')
+            check(natural(impact['probe_returncode']) and impact['probe_returncode'] == 0
+                  and any(r['phase'] == 'dispatch' and r['dispatch'] == 'dispatched' for r in impact['trace']),
+                  'incomplete impact workload')
+            # assess() has already reconciled any replay with the original request and trace.
+            bind_executions({c['execution_id'] for c in impact['calls']}, executions)
+            witness = impact['self_check']
+            sources.bind_launch(process_identity(witness['pid'], witness['process_birth']))
+            for actor in impact['owned_inputs']:
+                sources.bind_launch(process_identity(actor['pid'], actor['birth']))
             if case == 'G08':
-                check_pair(raw)
+                check(result['no_observed_interference'] is True, 'observed interference')
+                check_overlap_evidence(impact, spec['start'])
+            audit_runs.add(run_id)
     elif layer == 'performance':
         check(raw['baseline_sha256'] == hashes['baseline'] and raw['machine'] == config['machine']
-              and raw['features_disabled'] is True and raw['same_task'] is True,
+              and raw.get('features_disabled', False) is False and raw['same_task'] is True,
               'unpaired performance sample')
         for key in ('baseline', 'candidate'):
             sample = raw[key]
@@ -707,7 +660,7 @@ def grade(plan, artifacts, trials, observations):
                 check(observation is not None, 'missing observation')
                 raw = evidence(plan, spec, trial, observation, sources)
                 if layer == 'package':
-                    installed_skills.add(raw['measurements']['skill_sha256'])
+                    installed_skills.add(tuple(raw['measurements'][k] for k in SKILL_FILES))
                 required = spec.get('refusals', {})
                 wrong = refusals(required, raw)
                 correct += len(required) - len(wrong)
@@ -781,15 +734,12 @@ def main(argv=None):
         paths = ['config'] if name == 'freeze' else ['plan', 'trials', 'observations']
         for flag in paths + ['candidate', 'baseline', 'package', 'output']:
             sub.add_argument('--' + flag, type=Path, required=True)
-        for flag in ('controlled', 'instrumented'):
-            sub.add_argument('--' + flag, type=Path)
     args = parser.parse_args(argv)
     try:
         if args.command == 'template':
             write_new(args.output, template())
             return 0
-        artifacts = {k: getattr(args, k) for k in ('candidate', 'baseline', 'package', 'controlled', 'instrumented')
-                     if getattr(args, k)}
+        artifacts = {k: getattr(args, k) for k in ('candidate', 'baseline', 'package')}
         if args.command == 'freeze':
             result = freeze(json.loads(args.config.read_text(encoding='utf-8')), artifacts)
         else:

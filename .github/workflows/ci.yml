@@ -122,11 +122,8 @@ jobs:
         run: python3 tests/ci/check_package_upgrade.py --dtw "$CARGO_TARGET_DIR/release/dtw" --output "$RUNNER_TEMP/dtw-package-store" --published-v0.6.1
       - name: Native and scene worker shutdown (no desktop access)
         run: python3 tests/ci/run_native_worker_tests.py "$CARGO_TARGET_DIR/release/dtw"
-      # Test only the library. Keep the ordinary binary for package checks.
-      - name: Scoped input, verification and frame controls (no GUI)
-        run: |
-          cargo test --release --locked --manifest-path cmd/dtw/Cargo.toml --lib --features next-native,acceptance-trace
-          cargo test --release --locked --manifest-path cmd/dtw/Cargo.toml --lib --features next-native,acceptance-trace -- --ignored repeat_ledger_
+      - name: Repeat scoped actions, verification and frame safety checks (no GUI)
+        run: cargo test --release --locked --manifest-path cmd/dtw/Cargo.toml --lib -- --ignored repeat_ledger_
 
   windows:
     name: Windows adapter contracts
@@ -156,8 +153,6 @@ jobs:
         run: |
           cargo test --release --locked --manifest-path cmd/dtw/Cargo.toml --lib --bins --tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify Windows UIA identity and deadline controls (no GUI)
-        run: cargo test --release --locked --manifest-path cmd/dtw/Cargo.toml --lib --features next-windows-uia,acceptance-trace backends::windows::native::locator::tests
       - name: Repository bootstrap with isolated Windows fixtures (no install)
         shell: pwsh
         run: |
@@ -213,8 +208,6 @@ jobs:
           key: linux-x86_64-runtime-release
       - name: Linux adapters, script, MCP and CLI contracts
         run: cargo test --release --locked --manifest-path cmd/dtw/Cargo.toml --lib --bins --tests
-      - name: Check the opt-in Linux observation path without replacing the default binary
-        run: cargo test --release --locked --manifest-path cmd/dtw/Cargo.toml --lib --features next-native,acceptance-trace
       - name: Headless MCP metadata and worker shutdown (no desktop)
         run: python3 scripts/check-linux-candidate.py --binary "$CARGO_TARGET_DIR/release/dtw" --output "$RUNNER_TEMP/dtw-linux-headless"
       - name: Managed packages and live MCP leases (no GUI)
@@ -248,7 +241,7 @@ jobs:
           /usr/bin/python3 tests/acceptance/linux_lifecycle_probe.py --binary "$dtw" \
             --artifacts "$evidence/lifecycle" | tee "$evidence/lifecycle.jsonl" || status=1
           exit "$status"
-      - name: Check default refusals and candidate read-only GTK siblings in private displays
+      - name: Check scoped refusals and read-only GTK siblings in private displays
         if: needs.plan.outputs.linux_gui == 'true'
         shell: bash
         run: |
@@ -257,15 +250,9 @@ jobs:
           mkdir -p "$evidence"
           dtw="$CARGO_TARGET_DIR/release/dtw"
           probes=tests/acceptance
-          /usr/bin/python3 "$probes/linux_atspi_pair_probe.py" --repeat 2 --disabled --binary "$dtw" \
-            --output "$evidence/pair-default" | tee "$evidence/pair-default.jsonl"
-          /usr/bin/python3 "$probes/linux_atspi_probe.py" --scoped-refusal-only --binary "$dtw" \
-            --output "$evidence/refusal-default" | tee "$evidence/refusal-default.jsonl"
-          # All default-binary probes have finished. This build is never packaged.
-          cargo build --release --locked --manifest-path cmd/dtw/Cargo.toml --features next-native,acceptance-trace
           /usr/bin/python3 "$probes/linux_atspi_pair_probe.py" --repeat 2 --binary "$dtw" \
             --output "$evidence/pair" | tee "$evidence/pair.jsonl"
-          /usr/bin/python3 "$probes/linux_atspi_probe.py" --next-native --scoped-refusal-only --binary "$dtw" \
+          /usr/bin/python3 "$probes/linux_atspi_probe.py" --scoped-refusal-only --binary "$dtw" \
             --output "$evidence/refusal" | tee "$evidence/refusal.jsonl"
       - name: Retain Linux CI diagnostics and GUI evidence
         if: always()

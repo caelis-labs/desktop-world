@@ -107,12 +107,10 @@ impl<B: Backend + 'static> Coordinator<B> {
         let session = self.session_metadata();
         let agent_surface = session["agent"] == true;
         let engine_cancel = cancel.clone();
-        #[cfg(feature = "acceptance-trace")]
         let attach_trace = crate::acceptance_trace::vm_trace();
         let thread = match std::thread::Builder::new()
             .name("dtw-app-script".into())
             .spawn(move || {
-                #[cfg(feature = "acceptance-trace")]
                 attach_trace();
                 engine::run_with_session(
                     &source,

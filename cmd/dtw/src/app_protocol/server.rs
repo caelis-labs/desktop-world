@@ -129,7 +129,6 @@ struct State<B: Backend> {
 }
 pub struct Server<F: Factory> {
     weak_self: Weak<Self>,
-    impact: super::Impact,
     session_id: String,
     #[cfg(test)]
     atomic_test_surface: AtomicBool,
@@ -203,11 +202,7 @@ impl<F: Factory> Server<F> {
         super::script_engine::watch_session(&self.session_id)
     }
     pub fn new(factory: F) -> Arc<Self> {
-        Self::limited(factory, super::Impact::Standard)
-    }
-    pub(super) fn limited(factory: F, impact: super::Impact) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
-            impact,
             weak_self: weak.clone(),
             #[cfg(test)]
             atomic_test_surface: AtomicBool::new(false),
@@ -639,14 +634,13 @@ impl<F: Factory> Server<F> {
                 Ok(backend) => backend,
                 Err(error) => return Reply::error(wire::core_error(&error)),
             };
-            let owner = match Coordinator::with_policy(
+            let owner = match Coordinator::with_application_target(
                 backend,
                 ApplicationTarget {
                     instances,
                     ..target
                 },
                 script_state,
-                self.impact,
             ) {
                 Ok(owner) => owner,
                 Err(error) => return Reply::error(wire::core_error(&error)),

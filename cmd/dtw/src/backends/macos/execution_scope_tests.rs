@@ -3,7 +3,6 @@ use super::*;
 
 fn backend(code: &str) -> NativeBackend {
     NativeBackend {
-        passive_reads: false,
         worker: Arc::new(
             Worker::spawn(std::path::Path::new("python3"), &["-u", "-c", code]).unwrap(),
         ),
@@ -61,8 +60,8 @@ fn input(need_foreground: bool) -> Value {
 }
 
 #[test]
-fn passive_supervisor_never_reserves_input_launches_or_prepares_focus() {
-    let mut backend = backend(
+fn passive_call_never_reserves_input_launches_or_prepares_focus() {
+    let backend = backend(
         r#"import json,sys
 for line in sys.stdin:
  r=json.loads(line)
@@ -71,7 +70,7 @@ for line in sys.stdin:
  print(json.dumps({'request_id':r['request_id'],'result':result}),flush=True)
 "#,
     );
-    backend.passive_reads = true;
+    let _guard = PassiveCall::enter();
     let poll = || Ok(Duration::from_secs(3));
     let call = CallContext { poll: &poll };
     for mut request in [input(false), input(true)] {
@@ -376,6 +375,51 @@ fn losing_the_preparation_reply_does_not_claim_a_key_payload_was_sent() {
         assert_eq!(calls, 1);
         assert!(backend.shutdown().is_err());
     }
+}
+
+#[test]
+fn frame_checked_click_never_accepts_a_new_foreground_plan() {
+    let backend = backend(CONTROL);
+    let poll = || Ok(Duration::from_secs(3));
+    let call = CallContext { poll: &poll };
+    let pixels = PixelBinding {
+        bounds: json!([0, 0, 100, 100]),
+        width: 200,
+        height: 200,
+        policy: CapturePolicy::FrameCheck,
+    };
+    let request = pixels
+        .click_request(
+            input(false)["target"].clone(),
+            PixelPoint { x: 80.5, y: 90.5 },
+            ClickOptions::default(),
+        )
+        .unwrap();
+    for dispatch in ["not_dispatched", "unknown", "dispatched"] {
+        let mut attempts = 0;
+        let result = backend.execution_input_rpc(request.clone(), &call, |sent| {
+            attempts += 1;
+            assert_eq!(sent["_frame_check"], true);
+            Ok(json!({"dispatch":dispatch,"evidence":"unverified",
+                "foreground_plan":{"reason":"native_pointer_key_window","visual":false}}))
+        });
+        assert_eq!(attempts, 1);
+        if dispatch == "not_dispatched" {
+            let reply = result.unwrap();
+            assert_eq!(reply["error"], "stale_scene");
+            assert_eq!(action_reply(&reply).dispatch, DispatchState::NotDispatched);
+        } else {
+            assert_eq!(result, Err((Error::InvalidObservation, true)));
+        }
+    }
+    assert!(!backend.foreground_active.load(Ordering::Acquire));
+    let stats = backend
+        .read_rpc(json!({"operation":"stats"}), &call)
+        .unwrap();
+    assert_eq!(stats["begins"], 0);
+    assert_eq!(stats["payloads"], 0);
+    backend.finish_execution().unwrap();
+    backend.shutdown().unwrap();
 }
 
 #[test]

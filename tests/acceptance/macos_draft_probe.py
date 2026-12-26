@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Scripted G12 on two disposable AppKit bundles, using only standard stdio exec.
 
-Use --dtw pointing at a next-native build and provide a fresh --output.
+Use --dtw pointing at the release binary and provide a fresh --output.
 The fixture inbox contains an approved synthetic PDF and a decoy. There is
 no network, system picker, model, real account or installed notes app.
 Raw transcripts, synthetic files and local intent database expire on exit.
@@ -269,8 +269,7 @@ class Workflow:
 
     @contextmanager
     def connection(self, purpose):
-        options = ('--observe-only',) if purpose == 'note' else ()
-        client = AppClient(self.binary, self.root / purpose, mcp_args=options)
+        client = AppClient(self.binary, self.root / purpose)
         self.client = client
         start = len(self.calls)
         completed = False

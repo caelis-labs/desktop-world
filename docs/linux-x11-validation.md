@@ -3,9 +3,10 @@
 DTW discovers running applications with an attributable X11 window and a subset
 of installed XDG desktop entries. It reads window metadata and unobstructed client
 pixels, and uses XTest for foreground focus, coordinate click, hover, same-window
-content drag, wheel steps and mapped keyboard input. With a proven single window,
-AT-SPI supports semantic inspection, UTF-16 text pages, native button activation
-and editable text replacement.
+content drag, wheel steps and mapped keyboard input. AT-SPI semantic reads and
+UTF-16 text pages work with one proven window or two uniquely paired windows.
+Native button activation and editable text replacement require one proven
+window. These semantic operations do not request XTest foreground input.
 
 The release matrix builds Linux x86_64 and arm64 natively on Ubuntu 24.04 with
 glibc 2.39. A local Fedora candidate records its own distro, libc and ELF
@@ -148,50 +149,41 @@ python3 tests/acceptance/linux_lifecycle_probe.py \
   --binary "$binary" --artifacts "$run/lifecycle" > "$run/lifecycle.jsonl"
 ```
 
-The separate `--scoped-refusal-only` experiment uses one GTK document and
-then opens a second owned document with identical button and editor names.
-In the default build the two-window observation must retain
-`atspi_window_unproven` with no eligible elements. On each layout, group and named-window click/setValue
+The separate `--scoped-refusal-only` run uses one GTK document and then
+opens a second owned document with identical button and editor names.
+The named original window must remain readable, with no actions exposed on
+the paired view. In each layout, group and named-window click and setValue
 must return `unsupported_capability` before preparation or delivery. The GTK
 loop publishes independent counters for changes to either editor, key events
-and clicks. A changed X11 keymap also fails this experiment. A pass records
-refusal on the private Xvfb instance. It leaves native grouped writes, real
-KDE layouts and physical input isolation unverified.
+and clicks. A changed X11 keymap also fails the run.
 
-Run the paired read experiment against **both** binaries. Set `candidate`
-to the isolated `next-native` build. Select the expected behavior before
-launching the probe. The opt-in GTK read must identify each sibling by its
-own title and geometry, expose no actions and reject ambiguous pairings.
+Use the same executable for the paired read check. Each sibling must match
+its own title and geometry, expose no actions and reject ambiguous pairings.
 Both roots must still correspond to the original X11 inventory. The proof
 compares both XIDs and lifetimes, the owning process instance, exact titles
 and client geometry. An internally consistent later pair cannot replace the
 original binding. The probe audits each request and its receipt, including
 the warm-up, readback and expected refusal. An unknown outcome fails the run.
 
-Try a plain button locator and a field locator while both windows are open.
-Both writes must stop before dispatch. A selector write on the experimental
-provider requires the same single window at the initial inventory and on
-both sides of each read. If one window goes away, a pending selector cannot
-switch to the remaining window. A fresh call after a new observation may
-use the single-window contract. The provider checks the original ancestry
-and the X11 inventory again after the metadata reads and before mutation.
-These checks do not make separate D-Bus and X11 calls atomic. Neither flag
-nor a successful read enables group or window scoped writes.
+The probe tries a plain button locator and a field locator while both windows
+are open. Both writes must stop before dispatch. A selector write requires the
+same single window at the initial inventory and on both sides of each read.
+If one window goes away, a pending selector cannot switch to the remaining
+window. A fresh call after a new observation may use the single-window contract.
+The provider checks the original ancestry and the X11 inventory again after
+the metadata reads and before mutation. Separate D-Bus and X11 calls are
+not atomic. Group and named-window writes remain unsupported.
 
 ```sh
-python3 tests/acceptance/linux_atspi_pair_probe.py --disabled --repeat 20 \
-  --binary "$binary" --output "$run/pair-default"
 python3 tests/acceptance/linux_atspi_pair_probe.py --repeat 20 \
-  --binary "$candidate" --output "$run/pair"
-python3 tests/acceptance/linux_atspi_probe.py --next-native --scoped-refusal-only \
-  --binary "$candidate" --output "$run/refusal-next"
+  --binary "$binary" --output "$run/pair"
 ```
 
 `--repeat` is the total count. Each trial gets a new Xvfb display, D-Bus
 session, GTK fixture and MCP connection. A warm trial makes an extra
 read-only query on its own connection after discovery. The OS cache is
 unchanged. Check `summary.json` for all twenty trials, ten of each start.
-Both builds must leave the editors, keymap and click counts unchanged.
+Every trial must leave the editors, keymap and click counts unchanged.
 The two-trial CI check covers one of each start.
 
 The AT-SPI probe checks native reads, editable text readback and button events.

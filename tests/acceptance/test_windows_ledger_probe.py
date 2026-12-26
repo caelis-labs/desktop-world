@@ -3,10 +3,12 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from windows import ledger_probe as probe
+from windows.capture_preparation_probe import check_background_look
 
 
 def sample(mode):
@@ -57,6 +59,51 @@ def receipt(code=None, stage=None):
 
 
 class LedgerProbeTests(unittest.TestCase):
+    def test_occluded_look_requires_a_fresh_read_and_unchanged_foreground_owner(self):
+        def snapshot(label):
+            return dict(pid=1 if label == 'A' else 2, hwnd=label, sequence=1, foreground=label == 'B',
+                        text='Owned document ' + label, saved='', saves=0, increments=0, left_up=0, right_up=0,
+                        double_clicks=0, wheel_delta=0)
+
+        before = {label: snapshot(label) for label in ('A', 'B')}
+        after = {label: dict(row, sequence=2) for label, row in before.items()}
+        data = dict(app='A', status='completed', execution_id='read',
+                    result=dict(running=True, semantics=dict(complete=True),
+                                page=dict(text=before['A']['text'], offset=0, next_offset=None),
+                                elements=[dict(name='Increment', role='button'), dict(name='Message', role='text_field')]))
+        check_background_look('A', data, 0, before, after)
+        wrong = dict(data['result']['page'], text=before['B']['text'])
+        for change in [dict(effects={'focus_preparation': True}), dict(execution_unsettled=True),
+                       dict(app='B'), dict(view=dict(image={})), dict(result=dict(data['result'], elements=[])),
+                       dict(result=dict(data['result'], page=wrong))]:
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                check_background_look('A', dict(data, **change), 0, before, after)
+        with self.assertRaises(AssertionError):
+            check_background_look('A', data, 1, before, after)
+        for label in ('A', 'B'):
+            for change in (dict(sequence=1), dict(foreground=label == 'A'), dict(pid=99),
+                           dict(hwnd='new'), dict(increments=1)):
+                with self.subTest(label=label, change=change), self.assertRaises(AssertionError):
+                    shifted = dict(after)
+                    shifted[label] = dict(after[label], **change)
+                    check_background_look('A', data, 0, before, shifted)
+
+    def test_same_candidate_runs_all_group_controls_and_separate_provider_fault(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / 'dtw.exe'
+            binary.write_bytes(b'offline fixture')
+            for extra, modes in (([], probe.MODES), (['--rebind-during-read'], ('rebind',))):
+                output = root / modes[0]
+                argv = ['ledger_probe.py', '--dtw', str(binary), '--output', str(output), '--repeat', '2', *extra]
+                with patch.object(probe.sys, 'argv', argv), patch.object(probe, 'os', SimpleNamespace(name='nt')), \
+                        patch.object(probe, 'compile_fixture'), patch.object(probe, 'trial') as trial:
+                    probe.main()
+                calls = [(call.args[0], call.args[3], call.kwargs['warm']) for call in trial.call_args_list]
+                self.assertEqual(calls, [(binary.resolve(), mode, warm) for warm in (False, True) for mode in modes])
+                self.assertEqual(json.loads((output / 'report.json').read_text())['modes'], list(modes))
+        self.assertEqual(probe.MODES, ('unscoped', 'normal', 'duplicate', 'missing', 'neighbor', 'disabled', 'reorder'))
+
     def test_ci_compilation_has_no_client_or_fixture_start(self):
         with tempfile.TemporaryDirectory() as parent:
             root = Path(parent) / 'build'
@@ -72,13 +119,12 @@ class LedgerProbeTests(unittest.TestCase):
                     probe.main()
 
     def test_controls_must_have_actual_group_and_button_roles(self):
-        for mode in (*probe.EXPERIMENTAL, 'unsupported'):
+        for mode in (*probe.MODES, 'rebind'):
             with self.subTest(mode=mode):
                 probe.check_roles(mode, *roles(mode))
                 probe.check_journal(mode, *sample(mode))
         groups, buttons = roles('normal')
         groups[1]['role'] = 'unknown'
-        probe.check_roles('unsupported', groups, buttons)
         with self.assertRaises(AssertionError):
             probe.check_roles('normal', groups, buttons)
         for mode in ('disabled', 'duplicate', 'neighbor'):

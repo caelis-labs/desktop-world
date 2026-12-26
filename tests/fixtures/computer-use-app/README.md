@@ -52,7 +52,7 @@ python3 tests/fixtures/computer-use-app/run.py --web-only \
 
 ## 当前 MCP 自动基准
 
-先按 [P02 输入影响与执行计数](../../../docs/input-impact.md) 冻结带 `acceptance-trace` 的测试二进制。在独占测试桌面上显式运行自检，自检会激活独立见证窗口、移动一次真实指针并向见证者自身投递一枚测试键。
+先按 [P02 输入影响与执行计数](../../../docs/input-impact.md) 冻结唯一候选二进制及其 SHA-256。在独占测试桌面上显式运行自检，自检会激活独立见证窗口、移动一次真实指针并向见证者自身投递一枚测试键。
 
 ```sh
 python3 tests/acceptance/computer_use_acceptance.py \
@@ -80,7 +80,7 @@ python3 tests/acceptance/review_computer_use_capture.py \
 
 P03 使用一个独立的自有小窗口作为前台见证者，另开当前 MCP 连接操作后台目标。测试准备阶段只显式激活见证者，目标保持后台。它核对实际 UTF-16 全选范围、Unicode 替换、见证者零按键/修饰键事件，并连续采样前台 PID 与激活通知；失去见证前台条件就停止，不重新抢回前台。普通 AX 错误、未证明的快捷键、菜单/内容读取不完整不会触发焦点准备；hover 借用单独由脚本级生命周期验收覆盖。
 
-历史 [cursor_audit](../../acceptance/cursor_audit.py) 保留 `observed-pointer-borrow-v5` 的归位和独立性判据。新报告不自动沿用旧策略结论。复用已编译的观察器可传 `--observer`、`--overlay-observer` 和 `--focus-observer`；通用独立探针用法见 [构建文档](../../../docs/building.md#current-external-client-gui-probe)。采样必须保留实际间隙；前后台的两个端点不证明全程焦点稳定。P03 覆盖受控见证条件下的后台合约；R04 的更多应用/动作与并发用户键盘目的地仍是单独目标。
+历史 [cursor_audit](../../acceptance/cursor_audit.py) 保留 `observed-pointer-borrow-v5` 的归位和独立性判据。新报告不自动沿用旧策略结论。复用已编译的观察器可传 `--observer`、`--overlay-observer` 和 `--focus-observer`；通用独立探针用法见 [构建文档](../../../docs/building.md#external-client-gui-probes-and-historical-assertions)。采样必须保留实际间隙；前后台的两个端点不证明全程焦点稳定。P03 覆盖受控见证条件下的后台合约；R04 的更多应用/动作与并发用户键盘目的地仍是单独目标。
 
 上述直接客户端 runner 不证明 DSH 已加载同一插件或实际模型能完成任务。完整本地候选经 Cordis 接入 DSH 的宿主链路、自然语言任务、独立观察与待测矩阵见 [DSH 实机验收方案](../../../docs/dsh-cordis-acceptance-plan-2026-11-05.md)。方案不是已完成的验收结果。
 

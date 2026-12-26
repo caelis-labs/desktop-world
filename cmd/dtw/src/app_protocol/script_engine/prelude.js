@@ -159,12 +159,15 @@
       if (checked && typeof checked === "object" && descriptor(checked, "locator"))
         fail("Use app.getByRole for locator options", "invalid_arguments");
     }
-    // A locally rejected argument never starts a read and cannot settle a
-    // preceding action's readback. Clear dirty only at the host handoff.
-    if (agent && op !== "scene.waitFor" && !(op === "scene.wait" && typeof args.ms === "number")) dirty = sceneActions[op] === true;
     const action = agent && sceneActions[op] === true;
-    if (action) lastActionReceipt = null;
     const reply = parse(host(op, encoded, line));
+    // Only a call handed to the coordinator can request or settle readback.
+    // Preserve a preceding action across rejected arguments. Check the own
+    // property so a script cannot forge this marker on Object.prototype.
+    if (agent && !descriptor(reply, "argument_rejected")) {
+      if (op !== "scene.waitFor" && !(op === "scene.wait" && typeof args.ms === "number")) dirty = action;
+      if (action) lastActionReceipt = null;
+    }
     if (!reply.ok) {
       throw dtwError(`${op} failed: ${reply.error}`, reply.code, op, reply.call, line,
         descriptor(reply, "details")?.value ?? null);
@@ -250,7 +253,7 @@
     const getByRole = (...args) => {
       const role = args.length ? args[0] : undefined;
       if (args.length > 2 || !bounded(role, 64)) {
-        fail("getByRole requires a role and optional name and exact options", "invalid_arguments");
+        fail("Use getByRole(role, {name, exact, within, inWindow}) or getByRole(role)", "invalid_arguments");
       }
       const selector = args.length === 2 && args[1] !== undefined
         ? locatorOptions(args[1], "getByRole options", {name:true, exact:true, within:true, inWindow:true})

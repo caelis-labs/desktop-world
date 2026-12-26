@@ -3639,14 +3639,16 @@ private final class BackgroundInputValidation {
     let keyboard: Bool
     let context: RequestContext
     let window: AXUIElement?
+    let frameWindow: AXUIElement?
     let chromeHover: ChromeWebHover?
     let textTarget: NativeElement?
     private var children: [(element: AXUIElement, isWindow: Bool)] = []
 
     init(target: NativeTarget, deadlineMilliseconds: UInt64, keyboard: Bool,
          context: RequestContext, window: AXUIElement?, chromeHover: ChromeWebHover? = nil,
-         textTarget: NativeElement? = nil) {
+         textTarget: NativeElement? = nil, frameWindow: AXUIElement? = nil) {
         self.chromeHover = chromeHover
+        self.frameWindow = frameWindow
         self.textTarget = textTarget
         self.target = target; self.deadlineMilliseconds = deadlineMilliseconds
         self.keyboard = keyboard; self.context = context; self.window = window
@@ -5893,6 +5895,16 @@ private final class NativeStore: @unchecked Sendable {
         })
     }
 
+    // A private image comparison predates input. No foreground activation
+    // or app-local key-window preparation may replace its receiver.
+    private func requireFrameFocus(_ target: NativeTarget, _ window: AXUIElement,
+                                   _ context: RequestContext) throws {
+        guard try windowServerFrontmost(target.app.pid, context.deadline),
+              try focused(target, window, context.deadline) else {
+            throw failure("stale_scene", "The checked window must already be the focused receiver")
+        }
+    }
+
     private func ownsForegroundInput(_ scope: ForegroundInput, _ deadline: Deadline,
                                    traceStage: String) throws -> Bool {
         if scope.window == nil {
@@ -6549,7 +6561,8 @@ private final class NativeStore: @unchecked Sendable {
             }
             let visual = request["visual"] as? Bool == true
             let executionScoped = request["_execution_foreground"] as? Bool == true || executionScopeActive()
-            let allowActivation = !executionScoped && request["_allow_activation"] as? Bool != false
+            let allowActivation = !executionScoped && request["_frame_check"] as? Bool != true
+                && request["_allow_activation"] as? Bool != false
             let window: CandidateWindow? = visual ? nil : try establishFocus(target, context, changed: &changed,
                                                                            request: request, allowActivation: allowActivation)
             let surface = try window?.cg ?? establishVisualFocus(target, context,
@@ -7683,6 +7696,9 @@ private final class NativeStore: @unchecked Sendable {
             }
             var result = try scopedAXAction(kAXPressAction, element: hit.element, request: request,
                                             target: target, context: context) {
+                if request["_frame_check"] as? Bool == true {
+                    try self.requireFrameFocus(target, root, context)
+                }
                 let current = try self.validateSurface(target, context)
                 guard current.bounds == surface.bounds,
                       let live = try associatedClientRoot(current, app: target.app, context), client.matches(live) else {
@@ -7956,12 +7972,22 @@ private final class NativeStore: @unchecked Sendable {
                 let target = try NativeTarget(request["target"])
                 let surface = try validateSurface(target, context)
                 let window: CandidateWindow?
-                if request["visual"] as? Bool == true { window = nil }
+                if request["_frame_check"] as? Bool == true {
+                    guard request["_allow_activation"] as? Bool == false else {
+                        throw failure("stale_scene", "A checked image cannot authorize application activation")
+                    }
+                    let current = try validate(target, context, input: false)
+                    try requireFrameFocus(target, current.element, context)
+                    window = current
+                } else if request["visual"] as? Bool == true { window = nil }
                 else {
                     do { window = try validate(target, context) }
                     catch let error as NativeFailure where error.code == "semantic_window_unavailable" { window = nil }
                 }
                 let isMenu = try window.map { try axAttribute($0.element, kAXRoleAttribute, context.deadline) as? String == kAXMenuRole } ?? false
+                if isMenu && request["_frame_check"] as? Bool == true {
+                    throw failure("stale_scene", "A checked image cannot authorize a process-only menu click")
+                }
                 try requireExecutionForeground(request, target, context)
                 let executionScoped = request["_execution_foreground"] as? Bool == true || executionScopeActive()
                 try trackForegroundInput(target, isMenu ? nil : window?.element, context,
@@ -7982,6 +8008,9 @@ private final class NativeStore: @unchecked Sendable {
                     }
                     let current = try validateSurface(target, validation.context)
                     guard dtwAccessibilityGranted() else {throw failure("permission_required","Accessibility access is no longer granted")}
+                    if let frameWindow = validation.frameWindow {
+                        try requireFrameFocus(target, frameWindow, validation.context)
+                    }
                     if let admitted = validation.chromeHover {
                         guard let live = try chromeWebHover(target, point: admitted.point, context: validation.context),
                               live.focused, CFEqual(admitted.area, live.area) else {
@@ -8004,17 +8033,20 @@ private final class NativeStore: @unchecked Sendable {
                 backgroundValidation = nil
                 if !keyboard {
                     let current = try validateSurface(target, context)
-                    guard dtwAccessibilityGranted(request: true) else {
-                        let error = dtwPermissionError("accessibility")
+                    let checkedFrame = request["_frame_check"] as? Bool == true
+                    guard dtwAccessibilityGranted(request: !checkedFrame) else {
+                        let error = dtwPermissionError("accessibility", passive: checkedFrame)
                         throw failure("permission_required", error["message"] as! String, details:error["details"] as? [String:Any])
                     }
+                    let frameWindow = checkedFrame ? try validate(target, context, input: false) : nil
+                    if let frameWindow { try requireFrameFocus(target, frameWindow.element, context) }
                     // AX is optional for ordinary visual input. Only a proven
                     // native Open panel selects its separately verified route.
                     let framework = try inputFramework(target, context)
                     var openPanel = false
                     var pointerKeyWindow = false
                     var middleClickWindow: AXUIElement?
-                    if framework == "appkit", let window = try? validate(target, context, input: false) {
+                    if framework == "appkit", let window = frameWindow ?? (try? validate(target, context, input: false)) {
                         openPanel = nativeRemoteFilePanel(
                             role: (try? axAttribute(window.element, kAXRoleAttribute, context.deadline)) as? String,
                             identifier: (try? axAttribute(window.element, kAXIdentifierAttribute, context.deadline)) as? String)
@@ -8059,7 +8091,7 @@ private final class NativeStore: @unchecked Sendable {
                     if request["consume"] as? Bool == true {
                         backgroundValidation = BackgroundInputValidation(target:target, deadlineMilliseconds:milliseconds,
                             keyboard:false, context:context, window:middleClickWindow,
-                            chromeHover: hover.flatMap { $0.focused ? $0 : nil })
+                            chromeHover: hover.flatMap { $0.focused ? $0 : nil }, frameWindow: frameWindow?.element)
                     }
                     return ["target":target.json,"bounds":current.coordinates,"surface_owner":surfaceOwner(target),
                             "input_framework":framework,"native_open_panel":openPanel,

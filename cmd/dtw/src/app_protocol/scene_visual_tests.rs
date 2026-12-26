@@ -104,16 +104,72 @@ fn implicit_pixels_never_follow_a_guarded_refusal_even_after_an_explicit_capture
 }
 
 #[test]
-fn implicit_pixels_require_standard_policy_and_explicit_capture_remains_available() {
-    for limit in [Impact::Standard, Impact::ObserveOnly, Impact::NoForeground] {
-        let (_, catalog) = setup();
-        catalog.backend.0.model.lock().unwrap().semantic_elements = Some(vec![]);
-        let server = Server::limited(catalog.clone(), limit);
-        let expected = usize::from(limit == Impact::Standard);
-        let look = exec(&server, "empty", "await app.look();");
+fn rejected_action_arguments_never_start_an_implicit_capture() {
+    for action in [
+        "app.click({x:1,y:1,frame:'x',guard:'typo'})",
+        "app.getByRole('button',{within:{role:'group',name:'X'}}).click({verify:{role:'static_text',name:'ok',transition:'typo'}})",
+        "app.getByRole('text_field',{within:{role:'group',name:'X'}}).setValue('y',{timeout:-1})",
+    ] {
+        for catch in [false, true] {
+            let (server, catalog) = setup();
+            let token = published(&server);
+            let source = if catch {
+                format!("try {{ await {action} }} catch (e) {{ return e.code }}")
+            } else {
+                format!("await {action}")
+            };
+            let reply = exec(&server, "invalid", &source);
+            if catch {
+                assert_eq!(reply.data["value"]["result"], "invalid_arguments", "{action}");
+            } else {
+                assert_code(&reply, "invalid_arguments");
+            }
+            assert!(reply.image.is_none(), "{action}");
+            assert_eq!(catalog.backend.0.captures.load(Ordering::SeqCst), 1);
+            assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
+            assert_code(&exec(&server, "spent", &guarded(&token)), "stale_scene");
+        }
+    }
+}
+
+#[test]
+fn automatic_pixels_never_raise_an_occluded_window() {
+    let (server, catalog) = setup();
+    let backend = &catalog.backend.0;
+    {
+        let mut model = backend.model.lock().unwrap();
+        model.foreground_capture_masked = Some(false);
+        model.semantic_elements = Some(vec![]);
+        model.capture_errors.push_back(Error::NativeFailure {
+            code: "windows_capture_occluded".into(),
+            message: "Window covered".into(),
+        });
+    }
+    let reply = exec(&server, "covered", "await app.look();");
+    assert!(reply.image.is_none(), "{}", reply.data);
+    assert!(
+        reply.data.to_string().contains("windows_capture_occluded"),
+        "{}",
+        reply.data
+    );
+    assert_eq!(backend.captures.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.actions.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn useful_semantics_avoid_pixels_and_empty_views_can_still_capture() {
+    for empty in [false, true] {
+        let (server, catalog) = setup();
+        if empty {
+            catalog.backend.0.model.lock().unwrap().semantic_elements = Some(vec![]);
+        }
+        let look = exec(&server, "first", "await app.look();");
         assert!(!look.is_error, "{}", look.data);
-        assert_eq!(catalog.backend.0.captures.load(Ordering::SeqCst), expected);
-        assert_eq!(look.image.is_some(), expected == 1);
+        assert_eq!(
+            catalog.backend.0.captures.load(Ordering::SeqCst),
+            usize::from(empty)
+        );
+        assert_eq!(look.image.is_some(), empty);
         let explicit = exec(&server, "pixels", "await app.capture();");
         assert!(
             !explicit.is_error && explicit.image.is_some(),
@@ -122,7 +178,7 @@ fn implicit_pixels_require_standard_policy_and_explicit_capture_remains_availabl
         );
         assert_eq!(
             catalog.backend.0.captures.load(Ordering::SeqCst),
-            expected + 1
+            usize::from(empty) + 1
         );
         assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
     }
@@ -155,6 +211,59 @@ fn read_locator(server: &Arc<Server<Catalog>>, catalog: &Catalog) {
     );
     assert!(!reply.is_error && reply.image.is_none(), "{}", reply.data);
     assert!(catalog.backend.0.windows.load(Ordering::SeqCst) > before);
+}
+
+#[test]
+fn an_explicit_image_cannot_advertise_a_token_retired_later_in_the_script() {
+    for suffix in [
+        "try { await app.click({x:1,y:1,guard:'typo'}) } catch {}",
+        "try { await app.capture({boxes:undefined}) } catch {return 'caught'}",
+        "throw Error('stopped')",
+    ] {
+        let (server, catalog) = setup();
+        let reply = crate::app_protocol::projection::execution(exec(
+            &server,
+            "retired",
+            &format!("{CAPTURE}; {suffix}"),
+        ));
+        assert!(reply.image.is_some(), "{}", reply.data);
+        let info = reply
+            .data
+            .get("image")
+            .unwrap_or(&reply.data["view"]["image"]);
+        assert_eq!(info["alignment"], "unknown", "{suffix}: {}", reply.data);
+        for key in ["frame", "hit_regions", "regions_omitted"] {
+            assert!(info.get(key).is_none(), "{suffix}: {key}");
+        }
+        assert_eq!(catalog.backend.0.captures.load(Ordering::SeqCst), 1);
+        assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn failed_locator_wait_discards_the_pending_image_even_when_caught() {
+    for catch in [false, true] {
+        let (server, catalog) = setup();
+        catalog.backend.0.model.lock().unwrap().filtered_observation = true;
+        let wait =
+            "await app.getByRole('button',{name:'missing'}).waitFor({state:'attached',timeout:0})";
+        let source = if catch {
+            format!("{CAPTURE}; try {{ {wait} }} catch (e) {{ return e.code }}")
+        } else {
+            format!("{CAPTURE}; {wait}")
+        };
+        let reply = exec(&server, "expired", &source);
+        if catch {
+            assert_eq!(reply.data["value"]["result"], "wait_timeout");
+        } else {
+            assert_code(&reply, "wait_timeout");
+        }
+        assert!(reply.image.is_none());
+        assert!(reply.data["value"]["last_capture"].is_null());
+        assert!(reply.data["value"].get("view").is_none());
+        assert_eq!(catalog.backend.0.captures.load(Ordering::SeqCst), 1);
+        assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[test]

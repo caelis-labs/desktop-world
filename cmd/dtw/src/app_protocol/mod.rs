@@ -16,8 +16,6 @@ pub mod app_id;
 mod capture;
 mod description;
 mod element_text;
-mod impact;
-use impact::Impact;
 mod list_text;
 pub mod mcp;
 mod mcp_io;
@@ -264,7 +262,6 @@ pub(super) struct ScriptSession {
 pub struct Coordinator<B: Backend> {
     session: Mutex<Option<ScriptSession>>,
     runtime: Runtime<B>,
-    impact: Impact,
     coverage: &'static str,
     conditions: &'static [&'static str],
     app_name: String,
@@ -295,14 +292,7 @@ impl<B: Backend + 'static> Coordinator<B> {
         app_name: String,
         script_state: Arc<Mutex<Value>>,
     ) -> Result<Arc<Self>, Error> {
-        Self::with_target(
-            backend,
-            apps,
-            app_name,
-            script_state,
-            None,
-            Impact::Standard,
-        )
+        Self::with_target(backend, apps, app_name, script_state, None)
     }
 
     pub fn with_application_target(
@@ -310,22 +300,12 @@ impl<B: Backend + 'static> Coordinator<B> {
         target: ApplicationTarget,
         script_state: Arc<Mutex<Value>>,
     ) -> Result<Arc<Self>, Error> {
-        Self::with_policy(backend, target, script_state, Impact::Standard)
-    }
-
-    fn with_policy(
-        backend: B,
-        target: ApplicationTarget,
-        script_state: Arc<Mutex<Value>>,
-        impact: Impact,
-    ) -> Result<Arc<Self>, Error> {
         Self::with_target(
             backend,
             target.instances,
             target.name,
             script_state,
             Some(target.app_id),
-            impact,
         )
     }
 
@@ -335,7 +315,6 @@ impl<B: Backend + 'static> Coordinator<B> {
         app_name: String,
         script_state: Arc<Mutex<Value>>,
         app_id: Option<String>,
-        impact: Impact,
     ) -> Result<Arc<Self>, Error> {
         let app_ref = reference("app")?;
         let supported = Capability::ALL
@@ -352,7 +331,6 @@ impl<B: Backend + 'static> Coordinator<B> {
             .collect();
         let owner = Arc::new(Self {
             session: Mutex::new(None),
-            impact,
             runtime: match app_id {
                 Some(id) => Runtime::for_application(backend, id, apps, OBSERVATION_TTL)?,
                 None => Runtime::with_apps(backend, apps, OBSERVATION_TTL)?,
@@ -570,10 +548,8 @@ impl<B: Backend + 'static> Coordinator<B> {
         let launch = std::thread::Builder::new()
             .name("dtw-app-call".into())
             .spawn(move || {
-                #[cfg(feature = "acceptance-trace")]
                 crate::acceptance_trace::start(&submitted.request_id);
                 let result = catch_unwind(AssertUnwindSafe(|| owner.execute(&submitted)));
-                #[cfg(feature = "acceptance-trace")]
                 crate::acceptance_trace::finish(
                     result.is_ok(),
                     !result
@@ -1350,7 +1326,6 @@ impl<B: Backend + 'static> Coordinator<B> {
             if let Some(foreground) = frame.foreground {
                 value["image"]["foreground"] = crate::image_wire::foreground_json(foreground);
             }
-            #[cfg(feature = "acceptance-trace")]
             let _stage = crate::acceptance_trace::stage("encode");
             Some(Arc::new(
                 base64::engine::general_purpose::STANDARD.encode(frame.png),

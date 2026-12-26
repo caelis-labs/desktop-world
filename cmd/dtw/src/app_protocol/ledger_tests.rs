@@ -122,6 +122,9 @@ fn delivered() -> ActionOutcome {
 }
 impl Backend for Ledger {
     type Binding = Proof;
+    fn locator_actions() -> LocatorActions {
+        LocatorActions::Scoped
+    }
     fn bind_locator(
         binding: &mut Proof,
         before: Option<Instant>,
@@ -526,6 +529,33 @@ fn run(server: &Arc<Server<Ledger>>, id: &str, source: &str) -> Reply {
     };
     mcp_execution(reply)
 }
+#[test]
+fn bundled_review_example_reports_one_verified_write_without_a_repeated_view() {
+    let skill = include_str!("../../../../skills/dtw/SKILL.md").replace("\r\n", "\n");
+    let source = skill
+        .split("```javascript\n")
+        .skip(1)
+        .map(|block| block.split_once("```").unwrap().0)
+        .find(|block| block.contains("Ledger 137"))
+        .expect("the Skill must show a scoped, verified press");
+    let (server, ledger) = desk("normal");
+    let reply = run(&server, "skill-review", source);
+    assert_eq!(reply.data["result"], "satisfied", "{}", reply.data);
+    assert_eq!(reply.data["effects"]["dispatch"], json!({"dispatched":1}));
+    assert_eq!(
+        reply.data["effects"]["verifications"][0]["status"],
+        "satisfied"
+    );
+    assert!(reply.data.get("view").is_none());
+    assert_eq!(ledger.0.lock().unwrap().journal, [(1, 137)]);
+
+    let (server, ledger) = desk("old");
+    let reply = run(&server, "skill-existing", source);
+    assert_eq!(reply.data["failure"]["code"], "condition_already_true");
+    assert_eq!(reply.data["failure"]["dispatch"], "not_dispatched");
+    assert!(ledger.0.lock().unwrap().journal.is_empty());
+}
+
 #[test]
 fn explicit_titles_count_all_members_but_route_only_to_the_unique_owner() {
     for (mode, expected) in [
@@ -1279,66 +1309,40 @@ fn unresolved_verification_fences_all_writes_even_after_a_catch_finally_or_pendi
 }
 
 #[test]
-fn impact_flags_intersect_and_every_mutation_is_refused_before_native_admission() {
-    assert_eq!(Impact::parse(&[]).unwrap(), Impact::Standard);
-    assert_eq!(
-        Impact::parse(&["--no-foreground"]).unwrap(),
-        Impact::NoForeground
-    );
-    assert_eq!(
-        Impact::parse(&["--observe-only", "--no-foreground"]).unwrap(),
-        Impact::ObserveOnly
-    );
-    assert_eq!(
-        Impact::parse(&["--no-foreground", "--observe-only"]).unwrap(),
-        Impact::ObserveOnly
-    );
-    assert!(Impact::parse(&["--observe-only", "--ordinary"]).is_err());
-    for (limit, code) in [
-        (Impact::ObserveOnly, "observation_only"),
-        (Impact::NoForeground, "foreground_required"),
-    ] {
-        let (_, catalog) = agent();
-        let server = Server::limited(catalog.clone(), limit);
-        catalog.backend.0.model.lock().unwrap().filtered_observation = true;
-        success(&exec(
+fn all_mutations_are_fenced_before_native_admission_after_a_lost_receipt() {
+    for (index, action) in [
+        "app.click({selector:{role:'button'}})",
+        "app.click({x:5,y:8})",
+        "app.showMenu({target:'w1.e1'})",
+        "app.setValue({target:'w1.e1',value:'test'})",
+        "app.typeText('Hello')",
+        "app.move({x:1,y:1})",
+        "app.keypress('enter')",
+        "app.focus()",
+        "app.quit()",
+        "app.getByRole('button').click({timeout:0})",
+        "app.scroll({delta_y:1})",
+        "app.drag({path:[{x:5,y:8},{x:7,y:9}]})",
+        "app.getByRole('button',{within:{role:'group',name:'test'}}).click()",
+        "app.invokeMenu({path:['File','Open']})",
+        "app.selectOption({target:'w1.e1',option:'one'})",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (server, ledger) = desk("lost");
+        let result = run(
             &server,
-            "observe",
-            "await app.look();return await app.getByRole('button').waitFor({state:'attached',timeout:0})",
-        ));
-        for (i, source) in [
-            "app.click({selector:{role:'button'}})",
-            "app.click({x:5,y:8})",
-            "app.showMenu({target:'w1.e1'})",
-            "app.setValue({target:'w1.e1',value:'test'})",
-            "app.typeText('Hello')",
-            "app.move({x:1,y:1})",
-            "app.keypress('enter')",
-            "app.focus()",
-            "app.quit()",
-            "app.getByRole('button').click({timeout:0})",
-            "app.scroll({delta_y:1})",
-            "app.drag({path:[{x:5,y:8},{x:7,y:9}]})",
-            "app.getByRole('button',{within:{role:'group',name:'test'}}).click()",
-            "app.invokeMenu({path:['File','Open']})",
-            "app.selectOption({target:'w1.e1',option:'one'})",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let result = mcp_execution(exec(
-                &server,
-                &format!("action-{i}"),
-                &format!("await {source}"),
-            ));
-            assert_eq!(
-                result.data["failure"]["code"], code,
-                "{source}: {}",
-                result.data
-            );
-            assert_eq!(result.data["failure"]["dispatch"], "not_dispatched");
-        }
-        assert_eq!(catalog.backend.0.actions.load(Ordering::SeqCst), 0);
+            &format!("action-{index}"),
+            &format!("try{{await {REVIEW}.click({VERIFY})}}catch(e){{}} await {action}"),
+        );
+        assert_eq!(
+            result.data["failure"]["code"], "observation_only",
+            "{action}: {}",
+            result.data
+        );
+        assert_eq!(result.data["failure"]["dispatch"], "not_dispatched");
+        assert_eq!(ledger.0.lock().unwrap().journal, [(1, 137)]);
     }
 }
 
@@ -1407,7 +1411,7 @@ fn bridge_trace_joins_real_calls_deduplicates_requests_and_survives_vm_interrupt
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        if !enabled || !cfg!(feature = "acceptance-trace") {
+        if !enabled {
             assert!(!path.exists());
             continue;
         }

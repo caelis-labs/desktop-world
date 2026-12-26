@@ -510,15 +510,17 @@ fn host_call(
         );
     }
     used.fetch_add(1, Ordering::SeqCst);
-    if args.len() > JSON_LIMIT {
-        #[cfg(feature = "acceptance-trace")]
+    // A VM validation failure counts as a call but never reaches the
+    // coordinator. Keep this distinction private to the VM bridge. A
+    // provider may report the very same error code after doing work.
+    let reject_argument = |code: &str, message: String| {
         crate::acceptance_trace::rejected_argument(number, op);
-        return failure_reply(
-            Failure::new("exception", "host arguments exceed 64 KiB")
-                .code("argument_limit")
-                .at(op, line, number),
-            false,
-        );
+        json!({"ok":false,"argument_rejected":true,"error":bounded_message(message),
+               "code":code,"call":number})
+        .to_string()
+    };
+    if args.len() > JSON_LIMIT {
+        return reject_argument("argument_limit", "host arguments exceed 64 KiB".into());
     }
     let parsed = serde_json::from_str(args)
         .map_err(|_| "unsupported app operation or invalid exact arguments".to_owned())
@@ -530,18 +532,12 @@ fn host_call(
     let args: Value = match parsed {
         Ok(value) => value,
         Err(message) => {
-            #[cfg(feature = "acceptance-trace")]
-            crate::acceptance_trace::rejected_argument(number, op);
-            return failure_reply(
-                Failure::new("exception", message)
-                    .code(if op.starts_with("scene.") {
-                        "invalid_arguments"
-                    } else {
-                        "invalid_args"
-                    })
-                    .at(op, line, number),
-                false,
-            );
+            let code = if op.starts_with("scene.") {
+                "invalid_arguments"
+            } else {
+                "invalid_args"
+            };
+            return reject_argument(code, message);
         }
     };
     let (reply, receiver) = mpsc::sync_channel(1);

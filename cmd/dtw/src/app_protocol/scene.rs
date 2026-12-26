@@ -2185,16 +2185,14 @@ impl<B: Backend + 'static> Coordinator<B> {
         }
         semantic_windows.truncate(32);
         let state = self.state.lock().unwrap();
-        // Restricted sessions and unresolved writes require a separate,
-        // explicit capture. Never infer consent from missing semantics or a
-        // prior image, especially on providers that may focus for capture.
-        let implicit_pixels = self.impact == Impact::Standard
-            && state
-                .jobs
-                .iter()
-                .find(|job| job.submitted.request_id == id)
-                .and_then(|job| job.script.as_ref())
-                .is_some_and(|run| !run.read_only && !(after && run.semantic_followup));
+        // A failed verification or a strict action cannot silently authorize
+        // a screenshot. Explicit capture still goes through the focus fence.
+        let implicit_pixels = state
+            .jobs
+            .iter()
+            .find(|job| job.submitted.request_id == id)
+            .and_then(|job| job.script.as_ref())
+            .is_some_and(|run| !run.read_only && !(after && run.semantic_followup));
         let visual_followup = implicit_pixels && after && state.scene.pixels;
         let capture_options = if explicit_pixels {
             CaptureOptions {
@@ -3375,7 +3373,6 @@ impl Raster {
     }
 
     fn encode(&self) -> Result<String, Value> {
-        #[cfg(feature = "acceptance-trace")]
         let _stage = crate::acceptance_trace::stage("encode");
         let bounds = self.area;
         let transform = self.transform();

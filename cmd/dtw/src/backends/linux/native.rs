@@ -608,7 +608,7 @@ impl Store {
                                 .iter()
                                 .position(|id| *id == frame)
                                 .ok_or(Error::TargetChanged)?;
-                            if cfg!(feature = "next-native") && owned.len() == 2 {
+                            if owned.len() == 2 {
                                 // Missing optional AT-SPI evidence must not
                                 // hide an X11 window or admit a partial pair.
                                 if let Ok(client) =
@@ -631,13 +631,11 @@ impl Store {
                     if self.windows.len() > 512 {
                         return Err(failed("Retained window identity budget exhausted"));
                     }
-                    if cfg!(feature = "next-native") {
-                        self.atspi_inventory.retain(|pid, _| {
-                            self.windows.values().any(|target| target.app.pid == *pid)
-                        });
-                        if let Some(list) = atspi::Inventory::listed(&owned, paired) {
-                            self.atspi_inventory.insert(app.pid, list);
-                        }
+                    self.atspi_inventory.retain(|pid, _| {
+                        self.windows.values().any(|target| target.app.pid == *pid)
+                    });
+                    if let Some(list) = atspi::Inventory::listed(&owned, paired) {
+                        self.atspi_inventory.insert(app.pid, list);
                     }
                     Ok(json!({"windows":out}))
                 }

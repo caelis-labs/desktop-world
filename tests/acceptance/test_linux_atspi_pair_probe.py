@@ -33,14 +33,22 @@ class PairEvidence(unittest.TestCase):
         for section, key, value in [
             ('semantics', 'complete', False), ('semantics', 'window_id', 'w1'),
             ('page', 'text', VALUES[1]), ('page', 'next_offset', 5), ('page', 'unit', 'bytes'),
-            ('elements', 'id', 'w1.e1'), ('elements', 'actions', ['setValue']),
-            ('windows', 'visible', False), ('windows', 'title', TITLES[1]),
+            ('elements', 'id', 'w1.e1'), ('elements', 'id', 'w2.e2'), ('elements', 'actions', ['setValue']),
+            ('windows', 'visible', False), ('windows', 'title', TITLES[1]), ('windows', 'id', 'w1'),
         ]:
             data = sample()
             where = data[section][0] if isinstance(data[section], list) else data[section]
             where[key] = value
             with self.subTest(section=section, key=key), self.assertRaises(AssertionError):
                 check_document(data, 0)
+
+    def test_peer_identity_cannot_change_even_when_selected_row_is_valid(self):
+        bound = {}
+        check_document(sample(), 0, bound)
+        moved = sample()
+        moved['windows'][1]['id'] = 'w3'
+        with self.assertRaises(AssertionError):
+            check_document(moved, 0, bound)
 
     def test_witness_rejects_transient_sibling_effects_even_after_text_returns(self):
         state = dict(pid=100, phase='crossed', sequence=5, values=VALUES, accessible=TITLES[::-1],
@@ -57,11 +65,11 @@ class PairEvidence(unittest.TestCase):
                 check_state(dict(state, **{key: value}), 100, 'crossed')
 
 
-def trial_events(output, start, disabled, token):
+def trial_events(output, start, token):
     keyboard = b'private keyboard map'
     for name in ('keymap.before', 'keymap.after'):
         (output / name).write_bytes(keyboard)
-    session = dict(kind='session', start=start, disabled=disabled, display=':200',
+    session = dict(kind='session', start=start, display=':200',
                    xvfb_pid=10, fixture_pid=20, mcp_pid=30, app='gtk-' + token,
                    dbus='bus-' + token, atspi='a11y-' + token)
     events = [dict(kind='display', display=':200')]
@@ -95,45 +103,38 @@ def trial_events(output, start, disabled, token):
         call(probe.PAIR_LOOK, view=dict(windows=windows, elements=[],
                                         semantics=dict(complete=False, reason='atspi_window_unproven')))
 
-    def initial():
-        if disabled:
-            refused('two')
-        else:
-            call(probe.read_script(0), result=sample())
-
     if start == 'warm':
-        initial()
+        call(probe.read_script(0), result=sample())
         witness('two')
     events.append(dict(kind='start', first_exec=serial + 1))
-    initial()
-    if not disabled:
-        right = sample()
-        right['windows'].reverse()
-        right['semantics']['window_id'] = 'w1'
-        for row in right['elements']:
-            row['id'] = row['id'].replace('w2', 'w1')
-        right['page'].update(text=VALUES[1], total_length=len(VALUES[1].encode('utf-16-le')) // 2)
-        call(probe.read_script(1), result=right)
-        call(probe.click_script('w1.e2'), error='element_not_pressable', denied=True)
-        witness('two')
-        call(probe.read_script(0), result=sample())
-        witness('renamed')
-        call(probe.stale_script('w2.e1'), error='stale_observation')
-        for name in ('duplicate', 'crossed'):
-            witness(name)
-            refused(name)
-        witness('restored')
-        for source in probe.PAIR_WRITES:
-            call(source, error='unsupported_capability', denied=True)
-        call(probe.read_script(0), result=sample())
-        witness('single')
-        call(probe.edit_script('w2.e1'), error='unsupported_capability', denied=True)
-        single = sample()
-        single['windows'].pop()
-        single['elements'][0]['actions'].append('setValue')
-        call(probe.SINGLE_LOOK, view=single)
+    call(probe.read_script(0), result=sample())
+    right = sample()
+    right['windows'].reverse()
+    right['semantics']['window_id'] = 'w1'
+    for row in right['elements']:
+        row['id'] = row['id'].replace('w2', 'w1')
+    right['page'].update(text=VALUES[1], total_length=len(VALUES[1].encode('utf-16-le')) // 2)
+    call(probe.read_script(1), result=right)
+    call(probe.click_script('w1.e2'), error='element_not_pressable', denied=True)
+    witness('two')
+    call(probe.read_script(0), result=sample())
+    witness('renamed')
+    call(probe.stale_script('w2.e1'), error='stale_observation')
+    for name in ('duplicate', 'crossed'):
+        witness(name)
+        refused(name)
+    witness('restored')
+    for source in probe.PAIR_WRITES:
+        call(source, error='unsupported_capability', denied=True)
+    call(probe.read_script(0), result=sample())
+    witness('single')
+    call(probe.edit_script('w2.e1'), error='unsupported_capability', denied=True)
+    single = sample()
+    single['windows'].pop()
+    single['elements'][0]['actions'].append('setValue')
+    call(probe.SINGLE_LOOK, view=single)
     events.append(dict(kind='mcp_exit', label='pair', status=0))
-    witness('two' if disabled else 'single')
+    witness('single')
     events.append(dict(kind='cleanup', owned_leaders=[10, 20, 30], statuses=[0, -15, 0]))
     return events
 
@@ -160,12 +161,12 @@ class RepeatedTrials(unittest.TestCase):
     def test_full_denominator_saved_before_start_and_failures_are_never_retried(self):
         starts = []
 
-        def attempt(binary, path, disabled, start):
+        def attempt(binary, path, start):
             before = self.summary()
             self.assertEqual(before['total'], 5)
             self.assertEqual(before['trials'][len(starts)]['status'], 'pending')
             starts.append(start)
-            save_events(path, trial_events(path, start, disabled, path.name))
+            save_events(path, trial_events(path, start, path.name))
             if len(starts) == 2:
                 return 7
             if len(starts) == 3:
@@ -173,7 +174,7 @@ class RepeatedTrials(unittest.TestCase):
             return 0
 
         with patch.object(probe, 'private_trial', attempt):
-            self.assertEqual(probe.run_trials(self.binary, self.output, 5, False), 1)
+            self.assertEqual(probe.run_trials(self.binary, self.output, 5), 1)
         self.assertEqual(starts, ['cold', 'warm', 'cold', 'warm', 'cold'])
         report = self.summary()
         self.assertEqual(report['cold'], {'total': 3, 'passed': 2})
@@ -182,29 +183,39 @@ class RepeatedTrials(unittest.TestCase):
         self.assertIn('TimeoutExpired', report['trials'][2]['error'])
         self.assertEqual(len(list(self.output.glob('trial-*/events.jsonl'))), 5)
 
-    def test_default_layout_and_disabled_mode(self):
-        def attempt(binary, path, disabled, start):
-            self.assertEqual((path, disabled, start), (self.output, True, 'cold'))
-            save_events(path, trial_events(path, start, disabled, 'first'))
+    def test_default_layout_requires_a_complete_cold_trial(self):
+        def attempt(binary, path, start):
+            self.assertEqual((path, start), (self.output, 'cold'))
+            save_events(path, trial_events(path, start, 'first'))
             return 0
 
         with patch.object(probe, 'private_trial', attempt), patch('sys.stdout'):
-            self.assertEqual(probe.run_trials(self.binary, self.output, 1, True), 0)
+            self.assertEqual(probe.run_trials(self.binary, self.output, 1), 0)
         self.assertEqual(self.summary()['passed'], 1)
         self.assertEqual(self.summary()['warm']['total'], 0)
         with self.assertRaises(FileExistsError):
-            probe.run_trials(self.binary, self.output, 1, False)
+            probe.run_trials(self.binary, self.output, 1)
 
     def test_invalid_denominator_creates_no_evidence(self):
         for count in (0, -1, True):
             with self.assertRaises(AssertionError):
-                probe.run_trials(self.binary, self.output, count, False)
+                probe.run_trials(self.binary, self.output, count)
         self.assertFalse(self.output.exists())
 
+    def test_final_trial_cannot_pass_if_the_candidate_changes(self):
+        def attempt(binary, path, start):
+            save_events(path, trial_events(path, start, 'first'))
+            binary.write_bytes(b'changed')
+            return 0
+
+        with patch.object(probe, 'private_trial', attempt), patch('sys.stdout'):
+            self.assertEqual(probe.run_trials(self.binary, self.output, 1), 1)
+        self.assertIn('Candidate changed during trial', self.summary()['trials'][0]['error'])
+
     def test_offline_review_binds_every_read_refusal_and_phase_to_the_journal(self):
-        events = trial_events(self.root, 'warm', False, 'one')
+        events = trial_events(self.root, 'warm', 'one')
         save_events(self.root, events)
-        self.assertEqual(probe.audit_trial(self.root, 'warm', False, set())['first_exec'], 5)
+        self.assertEqual(probe.audit_trial(self.root, 'warm', set())['first_exec'], 5)
         for index, mutation in [
                 (1, lambda row: row['structured'].update(result=sample())),
                 (2, lambda row: row['args'].update(source=probe.click_script('w2.e2'))),
@@ -222,55 +233,55 @@ class RepeatedTrials(unittest.TestCase):
             mutation(calls[index])
             save_events(self.root, changed)
             with self.subTest(index=index), self.assertRaises(AssertionError):
-                probe.audit_trial(self.root, 'warm', False, set())
+                probe.audit_trial(self.root, 'warm', set())
         renamed = next(i for i, row in enumerate(events) if row.get('phase') == 'renamed')
         events[renamed], events[renamed + 1] = events[renamed + 1], events[renamed]
         save_events(self.root, events)
         with self.assertRaises(AssertionError):
-            probe.audit_trial(self.root, 'warm', False, set())
+            probe.audit_trial(self.root, 'warm', set())
 
     def test_every_measured_phase_must_prove_its_own_outcome(self):
-        for index in range(1, 12):
-            events = trial_events(self.root, 'cold', False, 'one')
+        for index in range(10 + len(probe.PAIR_WRITES)):
+            events = trial_events(self.root, 'cold', 'one')
             calls = [row for row in events if row.get('tool') == 'exec']
             calls[index]['structured'] = dict(calls[index]['structured'], effects={'dispatch': {'unknown': 1}})
             save_events(self.root, events)
             with self.subTest(index=index), self.assertRaises(AssertionError):
-                probe.audit_trial(self.root, 'cold', False, set())
+                probe.audit_trial(self.root, 'cold', set())
 
-    def test_warmup_and_measured_default_both_require_explicit_refusal(self):
+    def test_warmup_and_measured_read_both_require_correct_document(self):
         for index in (0, 1):
-            events = trial_events(self.root, 'warm', True, 'one')
+            events = trial_events(self.root, 'warm', 'one')
             calls = [row for row in events if row.get('tool') == 'exec']
-            calls[index]['structured']['view']['semantics']['reason'] = 'atspi_bus_unavailable'
+            calls[index]['structured']['result']['page']['text'] = VALUES[1]
             save_events(self.root, events)
             with self.subTest(index=index), self.assertRaises(AssertionError):
-                probe.audit_trial(self.root, 'warm', True, set())
+                probe.audit_trial(self.root, 'warm', set())
 
     def test_rejects_lost_or_reused_evidence(self):
-        events = trial_events(self.root, 'warm', True, 'one')
+        events = trial_events(self.root, 'warm', 'one')
         save_events(self.root, events)
         seen = set()
-        self.assertEqual(probe.audit_trial(self.root, 'warm', True, seen)['first_exec'], 5)
+        self.assertEqual(probe.audit_trial(self.root, 'warm', seen)['first_exec'], 5)
         with self.assertRaises(AssertionError):
-            probe.audit_trial(self.root, 'warm', True, seen)
+            probe.audit_trial(self.root, 'warm', seen)
         for kind, field, changed in [
                 ('gtk', 'keys', [0, 1]), ('gtk', 'sequence', 1), ('gtk', 'keymap_sha256', 'other'),
                 ('cleanup', 'statuses', [0, -15, 1]), ('cleanup', 'owned_leaders', [10, 20, 21]),
-                ('mcp_exit', 'status', 1), ('start', 'first_exec', 4), ('session', 'disabled', False),
+                ('mcp_exit', 'status', 1), ('start', 'first_exec', 4), ('session', 'start', 'cold'),
                 ('mcp', 'is_error', True), ('mcp', 'images', ['unknown'])]:
             mutated = copy.deepcopy(events)
             next(row for row in reversed(mutated) if row['kind'] == kind)[field] = changed
             save_events(self.root, mutated)
             with self.subTest(kind=kind, field=field), self.assertRaises(AssertionError):
-                probe.audit_trial(self.root, 'warm', True, set())
+                probe.audit_trial(self.root, 'warm', set())
         save_events(self.root, [row for row in events if row.get('call_id') != 4])
         with self.assertRaises(AssertionError):
-            probe.audit_trial(self.root, 'warm', True, set())
+            probe.audit_trial(self.root, 'warm', set())
         save_events(self.root, events)
         (self.root / 'keymap.after').write_bytes(b'changed')
         with self.assertRaises(AssertionError):
-            probe.audit_trial(self.root, 'warm', True, set())
+            probe.audit_trial(self.root, 'warm', set())
 
     def test_bus_launch_is_new_and_does_not_inherit_desktop(self):
         inherited = dict.fromkeys(['DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS',
@@ -280,13 +291,12 @@ class RepeatedTrials(unittest.TestCase):
             for start in ('cold', 'warm'):
                 output = self.root / start
                 output.mkdir()
-                self.assertEqual(probe.private_trial(self.binary, output, True, start), 0)
+                self.assertEqual(probe.private_trial(self.binary, output, start), 0)
         self.assertEqual(launch.call_count, 2)
         self.assertNotEqual(*(call.kwargs['env']['XDG_RUNTIME_DIR'] for call in launch.call_args_list))
         for i, call in enumerate(launch.call_args_list):
             command, = call.args
             self.assertEqual(command[:2], ['dbus-run-session', '--'])
-            self.assertIn('--disabled', command)
             self.assertEqual('--warm' in command, i == 1)
             self.assertTrue(set(inherited).isdisjoint(call.kwargs['env']))
 

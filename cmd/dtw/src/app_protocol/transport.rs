@@ -24,34 +24,15 @@ use std::{
 struct NativeFactory {
     catalog: Mutex<Option<Arc<NativeBackend>>>,
     #[cfg(target_os = "macos")]
-    passive_reads: bool,
-    #[cfg(target_os = "macos")]
     cursor: Arc<crate::backends::macos::CursorSession>,
     #[cfg(target_os = "windows")]
     cursor: Arc<crate::backends::windows::CursorSession>,
 }
 impl NativeFactory {
-    fn for_connection(_impact: super::Impact) -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            Self {
-                passive_reads: _impact != super::Impact::Standard,
-                ..Self::default()
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Self::default()
-        }
-    }
-
     fn reader(&self) -> Result<Arc<NativeBackend>, Error> {
         retire_unavailable_catalog(&self.catalog)?;
         let mut slot = self.catalog.lock().unwrap();
         if slot.is_none() {
-            #[cfg(target_os = "macos")]
-            let reader = NativeBackend::spawn_for_session(Default::default(), self.passive_reads)?;
-            #[cfg(not(target_os = "macos"))]
             let reader = NativeBackend::spawn()?;
             *slot = Some(Arc::new(reader));
         }
@@ -133,11 +114,7 @@ impl Factory for NativeFactory {
             .resolve_target(app_id, left.min(Duration::from_secs(8)))
     }
     fn connect(&self) -> Result<NativeBackend, Error> {
-        #[cfg(target_os = "macos")]
-        {
-            NativeBackend::spawn_for_session(self.cursor.clone(), self.passive_reads)
-        }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             NativeBackend::spawn_with_cursor(self.cursor.clone())
         }
@@ -201,16 +178,9 @@ pub fn run(args: &[String]) -> Result<(), WireError> {
             Ok(())
         }
         ["mcp"] => serve(Server::new(NativeFactory::default())),
-        ["mcp", flags @ ..] => {
-            let impact = super::Impact::parse(flags)?;
-            serve(Server::limited(
-                NativeFactory::for_connection(impact),
-                impact,
-            ))
-        }
         _ => Err(error(
             "invalid_arguments",
-            "Usage: dtw mcp [--observe-only] [--no-foreground] | dtw app catalog",
+            "Usage: dtw mcp | dtw app catalog",
         )),
     }
 }
@@ -383,26 +353,18 @@ mod tests {
 
     #[test]
     fn removed_input_modes_are_rejected_before_starting_the_service() {
-        for mode in ["auto", "background-only"] {
-            let args = ["mcp", "--input-policy", mode].map(str::to_owned);
-            assert_eq!(run(&args).unwrap_err().code, "invalid_arguments");
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn both_limited_connections_require_passive_macos_reads() {
-        use super::super::Impact;
-        assert!(!NativeFactory::default().passive_reads);
-        assert!(!NativeFactory::for_connection(Impact::Standard).passive_reads);
-        for flags in [
-            &["--observe-only"][..],
-            &["--no-foreground"][..],
-            &["--observe-only", "--no-foreground"][..],
+        for args in [
+            &["mcp", "--input-policy", "auto"][..],
+            &["mcp", "--input-policy", "background-only"],
+            &["mcp", "--observe-only"],
+            &["mcp", "--no-foreground"],
+            &["mcp", "--observe-only", "--no-foreground"],
+            &["mcp", "--unknown"],
         ] {
-            let factory = NativeFactory::for_connection(Impact::parse(flags).unwrap());
-            assert!(factory.passive_reads);
-            assert!(factory.catalog.lock().unwrap().is_none());
+            let args = args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+            let error = run(&args).unwrap_err();
+            assert_eq!(error.code, "invalid_arguments");
+            assert!(!error.message.contains("--"));
         }
     }
 }

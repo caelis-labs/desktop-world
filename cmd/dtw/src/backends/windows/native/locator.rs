@@ -1,4 +1,4 @@
-//! Opt-in WinForms proof. UIA discovery already proved exact uniqueness.
+//! Scoped WinForms button proof. UIA discovery already proved exact uniqueness.
 //! Keep the retained group and child HWND generations through preparation.
 //! A new traversal, a Toggle/Select fallback or a coordinate fallback here
 //! could authorize a different action than the one that was selected.

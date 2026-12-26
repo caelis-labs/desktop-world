@@ -12,7 +12,9 @@ import unittest
 import zipfile
 
 import next_matrix as matrix
-from test_computer_use_impact import Samples, evidence as impact_data, sensor_rows
+from next_inactive_evidence import READ_SHA256, SCOPE
+from next_impact_evidence import CLICK_SHA256, WARMUP_SHA256
+from test_computer_use_impact import Samples, evidence as impact_data, record_inputs, sensor_rows
 from test_next_agent_tasks import measurements, missed, raw_model
 
 
@@ -36,13 +38,16 @@ def executable(name):
     return header + struct.pack('<6I', 0x32, 24, 1, 0x000E0200, 0x000E0200, 0) + name.encode()
 
 
-def package(path, candidate, **overrides):
+def package(path, candidate, *, omit=None, **overrides):
     build = dict(package_store_schema=2, target='aarch64-apple-darwin', source=dict(commit='test source'),
                  binary=dict(path='bin/dtw', sha256=hashlib.sha256(candidate).hexdigest()),
                  skill_sha256=matrix.digest('installed'))
     build.update(overrides)
     contents = {'BUILD.json': json.dumps(build).encode(), 'bin/dtw': candidate,
-                'skills/dtw/SKILL.md': json.dumps('installed').encode()}
+                'skills/dtw/SKILL.md': json.dumps('installed').encode(),
+                'skills/dtw/API.md': b'API', 'skills/dtw/PATTERNS.md': b'Patterns'}
+    if omit:
+        del contents['skills/dtw/' + omit]
     contents['SHA256SUMS'] = ''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\n'
                                       for name, data in contents.items()).encode()
     with zipfile.ZipFile(path, 'w') as archive:
@@ -52,37 +57,54 @@ def package(path, candidate, **overrides):
             archive.writestr(entry, data)
 
 
-def impact(run_id, foreground):
+def impact(run_id):
     report = impact_data()
-    report.update(run_id=run_id, foreground_allowed=foreground)
-    if not foreground:
-        report['trace'][0].update(dispatch='not_dispatched', route='refused', target_verified=False,
-                                  receiver=None, release='not_needed')
-        report['trace'][1]['status'] = report['trace'][-1]['status'] = 'failed'
-        report['calls'][0].update(error_code='test_refusal', dispatch={'not_dispatched': 1})
+    report.update(run_id=run_id)
     for row in report['trace']:
         row.update(run_id=run_id, execution_id=run_id + '-e1')
     report['calls'][0]['execution_id'] = run_id + '-e1'
     return report
 
 
-def cold_controls(binary):
-    trials = []
-    now = time.time_ns() // 1000
-    for i, step in enumerate(('look', 'capture'), 1):
-        start = now - 20 + i * 6
-        bundle = 'fixture.' + step
-        call = dict(step=step, error=True, operation='scene.' + step, status='completed', stage='launch',
-                    code='observation_only', dispatch=None, startup=False, images=0, image_metadata=False,
-                    execution_id='cold-' + step, reply_sha256=matrix.digest(step))
-        control = dict(pid=i, start_us=start+2, end_us=start+4, returncode=0, forced=[])
-        event = dict(bundle=bundle, pid=i, form=False, unix_us=start+3)
-        trials.append(dict(mode='observe_only', options=['--observe-only'], case=step, bundle=bundle,
-                           calls=[call], errors=[], before=[], after_restricted=[], closed=True,
-                           transcript_checked=True, restricted_start_us=start, restricted_end_us=start+1, control=control,
-                           after_control=[event], final=[copy.deepcopy(event)]))
-    return dict(scenario='G11', origin='scripted', real_model=False, dtw=dict(binary_sha256=binary),
-                errors=[], passed=True, trials=trials)
+def add_warmup(audit):
+    read = copy.deepcopy(audit['calls'][0])
+    eid = audit['overlap']['warmup_execution_id'] = audit['run_id'] + '-warmup'
+    read.update(request_id=1, execution_id=eid, dispatch={}, start_us=8200, end_us=8900,
+                source_sha256=WARMUP_SHA256, request_sha256=matrix.digest(eid))
+    for name, rows in sensor_rows().items():
+        read[name] = Samples(rows, name).window(8200, 8900)
+    audit['calls'].insert(0, read)
+    call, cleanup, terminal = copy.deepcopy(audit['trace'][1:])
+    call.update(operation='scene.look', start_us=8300, end_us=8500)
+    cleanup.update(start_us=8600, end_us=8700)
+    terminal.update(start_us=8250, end_us=8800)
+    audit['trace'][:0] = [dict(r, seq=i, execution_id=eid) for i, r in enumerate((call, cleanup, terminal), 1)]
+
+
+def cold_controls(plan):
+    start = plan['frozen_ns'] // 1000 + 1
+    bundle = 'dev.caelis.dtw.owned-gui.' + 'a' * 32
+    common = dict(error=False, code=None, startup=False, images=0, image_metadata=False, dispatch=None)
+
+    def apps(running):
+        return dict(common, step='apps', execution_id=None, request=3, reply_sha256=matrix.digest(running),
+                    scope=SCOPE, query=bundle, state='running', next=None, matches=int(running),
+                    instances=int(running), app=bundle if running else None)
+
+    read = dict(common, step='read', request=4, reply_sha256=matrix.digest('read'), execution_id='form-read', bundle=bundle,
+                status='completed', source_sha256=READ_SHA256, prompt_count=1, send_count=1, enabled=True)
+    cold = dict(start_us=start, end_us=start+1, transcript_checked=True, closed=True, calls=[apps(False)])
+    running = dict(start_us=start+5, end_us=start+6, transcript_checked=True, closed=True, calls=[apps(True), read])
+    control = dict(pid=401, start_us=start+2, end_us=start+4, started=True, returncode=0, forced=[])
+    launch = dict(bundle=bundle, pid=401, form=True, unix_us=start+3)
+    events = [dict(bundle=bundle, pid=401, sequence=i, kind=k, ready=True, uptime=i, sends=0,
+                   input_witness=True, inputs=0) for i, k in enumerate(('ready', 'quit'), 1)]
+    trial = dict(bundle=bundle, before=[], after_discovery=[], after_control=[launch], final=[copy.deepcopy(launch)],
+                 cold=cold, running=running, control=control, errors=[], form_events=events, initial=events[0],
+                 final_state=events[-1])
+    return dict(scenario='G11', origin='scripted', real_model=False, with_form=True,
+                source_sha256=plan['form_source_sha256'], fixture_sha256=matrix.digest('fixture'),
+                dtw=dict(binary_sha256=plan['sha256']['candidate']), errors=[], passed=True, trials=[trial])
 
 
 def model_fixture(plan, spec, raw, uid):
@@ -104,7 +126,7 @@ def model_fixture(plan, spec, raw, uid):
         add('look')
         approved = dict(alias='target', field='note', value_sha256=matrix.digest('approved'))
         before = dict(note=matrix.digest(''), peer=matrix.digest('unchanged'))
-        proof = dict(cold=cold_controls(plan['sha256']['candidate']), approved=approved, before=before,
+        proof = dict(cold=cold_controls(plan), approved=approved, before=before,
                      edits=[dict(approved, execution_id=edit['execution_id'])], sends=[],
                      after=dict(before, note=approved['value_sha256']))
     else:
@@ -133,6 +155,8 @@ def installed(plan, spec, raw, uid):
                delivered_pixels=512 if step == 'capture' else 0, exec_calls=int(step in ('capture', 'exec')))
     proof = raw['measurements']
     proof.update(skill_sha256=matrix.digest('installed'), executable_sha256=plan['sha256']['candidate'],
+                 api_sha256=hashlib.sha256(b'API').hexdigest(),
+                 patterns_sha256=hashlib.sha256(b'Patterns').hexdigest(),
                  host=host, host_version=plan['config'][host + '_version'], host_pid=pid, host_birth=123)
     if step == 'handshake':
         proof.update(protocol_version='test', tools=['apps', 'exec'])
@@ -179,30 +203,29 @@ def synthetic(plan):
             if spec['case'] == 'G01':
                 raw.update(images=0, exec_calls=1, writes=[137], verified=True)
             if spec['case'] in ('P02', 'G08'):
-                raw['default'] = impact(uid + '-default', True)
+                raw['default'] = impact(uid + '-default')
+                raw['default']['binary_sha256'] = plan['sha256']['candidate']
                 if spec['case'] == 'P02':
                     audit = raw['default']
                     for row in [audit['self_check'], *audit['self_check']['keys']]:
                         row['process_birth'] = 701
                     audit['owned_inputs'][0]['birth'] = audit['calls'][0]['target_birth'] = 702
             if spec['case'] == 'G08':
-                raw['restricted'] = impact(uid + '-restricted', False)
-                for name in ('default', 'restricted'):
-                    audit = raw[name]
-                    restricted = name == 'restricted'
-                    offset = 2 * (spec['index'] - 1) + int(restricted)
-                    for row in [audit['self_check'], *audit['self_check']['keys']]:
-                        row['process_birth'] = 999 + offset
-                    audit['owned_inputs'][0]['birth'] = audit['calls'][0]['target_birth'] = 111 + offset
-                    proof = dict(passed=True, cleanup={'passed': True}, restricted=restricted,
-                                 run_id=audit['run_id'], execution_id=audit['calls'][0]['execution_id'],
-                                 witness=dict(pid=20, process_birth=999 + offset, window_id=15),
-                                 actor=[30, 111 + offset, 25], overlap_before_us=9200,
-                                 counter_delta=int(not restricted), primary_inputs=0,
-                                 increments=[] if restricted else [16000])
-                    if restricted:
-                        proof['overlap_after_us'] = 21000
-                    audit['overlap'] = proof
+                audit = raw['default']
+                audit['calls'][0].update(source_sha256=CLICK_SHA256, status='completed', is_error=False,
+                                         error_code=None, interrupted=False, mcp_image_count=0)
+                offset = spec['index'] - 1
+                for row in [audit['self_check'], *audit['self_check']['keys']]:
+                    row['process_birth'] = 999 + offset
+                audit['owned_inputs'][0]['birth'] = audit['calls'][0]['target_birth'] = 111 + offset
+                audit['overlap'] = dict(passed=True, cleanup={'passed': True}, run_id=audit['run_id'], start=spec['start'],
+                                        execution_id=audit['calls'][0]['execution_id'],
+                                        witness=dict(pid=20, process_birth=999 + offset, window_id=15),
+                                        actor=[30, 111 + offset, 25], overlap_before_us=9200, overlap_after_us=21000,
+                                        counter_delta=1, primary_inputs=0, increments=[16000],
+                                        event_focus=[dict(at_us=16000, kind='increment', frontmost_pid=20)])
+                if spec['start'] == 'warm':
+                    add_warmup(audit)
         if spec['role'] == 'real_model' or spec['layer'] == 'performance':
             raw.update({k: config[k] for k in ('host', 'tokenizer', 'output_format')})
         if spec['role'] == 'real_model':
@@ -226,7 +249,7 @@ def synthetic(plan):
             if not raw['images']:
                 raw['image_tokens'] = 0
         if spec['layer'] == 'performance':
-            raw.update(machine=config['machine'], features_disabled=True, same_task=True,
+            raw.update(machine=config['machine'], same_task=True,
                        baseline_sha256=plan['sha256']['baseline'], baseline=dict(costs, fixed_text_bytes=100),
                        candidate=dict(costs, fixed_text_bytes=105, elapsed_us=110))
         if spec['layer'] == 'injection':
@@ -238,7 +261,7 @@ def synthetic(plan):
         trials[slot] = dict(common, attempt=1, started_ns=plan['frozen_ns'] + n, status='passed',
                             observation_sha256=matrix.digest(observations[slot]))
         if 'default' in raw:
-            trials[slot]['impact_run_ids'] = {k: raw[k]['run_id'] for k in ('default', 'restricted') if k in raw}
+            trials[slot]['impact_run_ids'] = {'default': raw['default']['run_id']}
     return trials, observations
 
 
@@ -306,23 +329,33 @@ class GraderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'changed'):
             self.grade()
 
-    def test_optional_diagnostics_never_qualify_installed_package_or_reused_audit(self):
+    def test_one_candidate_for_every_slot_and_no_reused_audit(self):
         for name in ('controlled', 'instrumented'):
-            self.artifacts[name] = self.root / name
-            self.artifacts[name].write_bytes(executable(name))
-        self.prepare(configuration())
-        self.assertTrue(self.grade()['qualified'])
-        self.assertEqual(self.plan['slots']['injection/pagination/1']['artifact'], 'controlled')
-        self.assertEqual(self.plan['slots']['fixture/P02/1']['artifact'], 'instrumented')
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'only baseline'):
+                matrix.freeze(configuration(), dict(self.artifacts, **{name: self.root / name}))
+        self.assertEqual({s['artifact'] for s in self.plan['slots'].values()}, {'candidate'})
         previous, current = 'fixture/G08/1', 'fixture/G08/2'
         self.obs[current]['raw']['default'] = self.obs[previous]['raw']['default']
         self.trials[current]['impact_run_ids']['default'] = self.trials[previous]['impact_run_ids']['default']
         for row in self.obs, self.trials:
-            row['package/caelis/4']['binary_sha256'] = self.plan['sha256']['instrumented']
+            row['package/caelis/4']['binary_sha256'] = self.plan['sha256']['baseline']
         report = self.grade()
         self.assertEqual(report['layers']['fixture']['failed'], 1)
         self.assertEqual(report['layers']['package']['failed'], 1)
         self.assertFalse(report['qualified'])
+
+    def test_both_hosts_need_the_packaged_references(self):
+        for key, name in [('api_sha256', 'API.md'), ('patterns_sha256', 'PATTERNS.md')]:
+            with self.subTest(name=name):
+                package(self.artifacts['package'], executable('candidate'), omit=name)
+                self.prepare(configuration())
+                self.assertFalse(self.grade()['qualified'])
+                package(self.artifacts['package'], executable('candidate'))
+                self.prepare(configuration())
+                for slot, row in self.obs.items():
+                    if slot.startswith('package/'):
+                        row['raw']['measurements'][key] = matrix.digest('wrong file')
+                self.assertIn('installed Skill differs from the final package', self.grade()['gaps'])
 
     def test_external_metadata_cannot_override_real_package_or_architecture(self):
         self.prepare(dict(configuration(), target='x86_64-pc-windows-msvc'))
@@ -443,9 +476,9 @@ class GraderTests(unittest.TestCase):
             row['seq'] = i
         no_action['calls'][0]['dispatch'] = {}
         self.assertTrue(matrix.assess(no_action)['passed'])
-        self.obs['fixture/G08/4']['raw']['restricted']['calls'][0]['error_code'] = 'unrelated_refusal'
-        delivered = self.obs['fixture/G08/5']['raw']['restricted']
-        delivered.update(impact(delivered['run_id'], True), foreground_allowed=False)
+        self.obs['fixture/G08/4']['raw']['default']['calls'][0]['error_code'] = 'unrelated'
+        delivered = self.obs['fixture/G08/5']['raw']['default']
+        delivered['foreground_allowed'] = False
         self.assertTrue(matrix.assess(delivered)['passed'])
         report = self.grade()
         self.assertFalse(report['qualified'])
@@ -495,7 +528,6 @@ class GraderTests(unittest.TestCase):
     def test_exclusions_cannot_hide_missing_native_or_model_proofs(self):
         config = configuration()
         config['not_applicable'].update(dict.fromkeys(('P02', 'G08', 'G11'), 'unavailable'))
-        del config['refusal_codes']['G08']
         self.prepare(config)
         result = self.grade()
         self.assertFalse(result['qualified'])
@@ -545,31 +577,88 @@ class GraderTests(unittest.TestCase):
         self.assertEqual(result['fixture_denominator'], 53)
         self.assertEqual(result['autonomous'], matrix.rate(50, 50))
 
-    def test_g08_cannot_substitute_two_uncovered_calibrated_audits(self):
-        raw = self.obs['fixture/G08/1']['raw']
-        for arm in ('default', 'restricted'):
-            raw[arm].pop('overlap', None)
-            self.assertTrue(matrix.assess(raw[arm])['passed'])
+    def test_g08_cannot_substitute_an_uncovered_calibrated_audit(self):
+        audit = self.obs['fixture/G08/1']['raw']['default']
+        audit.pop('overlap')
+        self.assertTrue(matrix.assess(audit)['passed'])
         result = self.grade()
         self.assertFalse(result['qualified'])
         self.assertEqual(result['fixtures']['G08']['status'], 'inconclusive')
 
-    def test_g08_rejects_reused_witness_and_target_even_with_fresh_run_ids(self):
-        arm = self.obs['fixture/G08/1']['raw']['restricted']
-        for row in [arm['self_check'], *arm['self_check']['keys'], arm['overlap']['witness']]:
-            row['process_birth'] = 999
-        self.assertTrue(matrix.assess(arm)['passed'])
-        self.assertFalse(self.grade()['qualified'])
-        for row in [arm['self_check'], *arm['self_check']['keys'], arm['overlap']['witness']]:
-            row['process_birth'] = 1000
-        arm['calls'][0]['target_birth'] = arm['owned_inputs'][0]['birth'] = arm['overlap']['actor'][1] = 111
-        self.assertTrue(matrix.assess(arm)['passed'])
-        self.assertFalse(self.grade()['qualified'])
+    def test_g08_warm_slots_need_a_read_on_the_same_connection_before_overlap(self):
+        raw = self.obs['fixture/G08/2']['raw']
+        original = raw['default']
+        for change in (lambda r: r['overlap'].update(start='cold'),
+                       lambda r: r['overlap'].update(warmup_execution_id='other'),
+                       lambda r: r['overlap'].update(overlap_before_us=8500),
+                       lambda r: r['calls'][0].update(source_sha256=CLICK_SHA256),
+                       lambda r: r['calls'][0].update(mcp_image_count=1),
+                       lambda r: r['calls'][0].update(transcript='other'),
+                       lambda r: [row.update(connection='other') for row in [r['calls'][0], *r['trace'][:3]]],
+                       lambda r: r['trace'][0].update(operation='scene.capture')):
+            with self.subTest(line=change.__code__.co_firstlineno):
+                audit = raw['default'] = copy.deepcopy(original)
+                change(audit)
+                self.assertTrue(matrix.assess(audit)['passed'])
+                self.assertEqual(self.grade()['fixtures']['G08']['status'], 'failed')
+
+    def test_g08_requires_background_action_even_if_no_motion_detected(self):
+        audit = self.obs['fixture/G08/1']['raw']['default']
+        for route in ('physical', 'foreground'):
+            with self.subTest(route=route):
+                audit['trace'][0]['route'] = route
+                self.assertTrue(matrix.assess(audit)['passed'])
+                self.assertEqual(self.grade()['fixtures']['G08']['status'], 'failed')
+
+    def test_g08_accepts_only_one_recorded_pair_for_an_addressed_click(self):
+        audit = self.obs['fixture/G08/1']['raw']['default']
+        down = dict(at_us=12500, input_phase='button_down', button=3, window_record=False)
+        up = dict(at_us=16500, input_phase='button_up', button=3, window_record=False)
+        audit['trace'][0]['release'] = 'unknown'
+        record_inputs(audit, down, up)
+        audit['overlap']['primary_inputs'] = 2
+        focus = audit['overlap']['event_focus']
+        focus.insert(0, dict(kind='input', at_us=12500, frontmost_pid=20))
+        focus.append(dict(kind='input', at_us=16500, frontmost_pid=20))
+        self.assertEqual(self.grade()['fixtures']['G08']['status'], 'passed')
+        focus[0]['frontmost_pid'] = 30
+        self.assertEqual(self.grade()['fixtures']['G08']['status'], 'failed')
+        focus[0]['frontmost_pid'] = 20
+        record_inputs(audit, down, dict(up, at_us=13000), dict(down, at_us=13500), up)
+        focus[1:1] = [dict(kind='input', at_us=t, frontmost_pid=20) for t in (13000, 13500)]
+        audit['overlap']['primary_inputs'] = 4
+        self.assertTrue(matrix.assess(audit)['passed'])
+        self.assertEqual(self.grade()['fixtures']['G08']['status'], 'failed')
+
+    def test_g08_needs_frontmost_witness_at_the_actual_increment(self):
+        audit = self.obs['fixture/G08/1']['raw']['default']
+        proof = audit['overlap']
+        event, = proof.pop('event_focus')
+        self.assertEqual(self.grade()['fixtures']['G08']['status'], 'inconclusive')
+        for change in (dict(frontmost_pid=30), dict(frontmost_pid=99), dict(frontmost_pid=20.0),
+                       dict(at_us=16001), dict(kind='input')):
+            with self.subTest(change=change):
+                proof['event_focus'] = [dict(event, **change)]
+                self.assertTrue(matrix.assess(audit)['no_observed_interference'])
+                self.assertEqual(self.grade()['fixtures']['G08']['status'], 'failed')
+
+    def test_g08_cannot_mix_old_dual_probes_into_one_trial(self):
+        raw = self.obs['fixture/G08/1']['raw']
+        raw['restricted'] = copy.deepcopy(raw['default'])
+        self.assertEqual(self.grade()['fixtures']['G08']['status'], 'failed')
+        del raw['restricted']
+        self.trials['fixture/G08/1']['impact_run_ids']['restricted'] = 'other'
+        self.assertEqual(self.grade()['fixtures']['G08']['status'], 'failed')
+
+    def test_impact_measurements_must_come_from_the_same_candidate(self):
+        for case in ('P02', 'G08'):
+            self.obs[f'fixture/{case}/1']['raw']['default']['binary_sha256'] = self.plan['sha256']['baseline']
+        self.assertEqual(self.grade()['layers']['fixture']['failed'], 2)
 
     def test_g08_requires_the_same_witness_receiver_and_single_increment(self):
         raw = self.obs['fixture/G08/1']['raw']
         proof = raw['default']['overlap']
-        for change in [dict(counter_delta=True), dict(increments=[]), dict(increments=[9000]),
+        for change in [dict(counter_delta=True), dict(increments=[]), dict(increments=[9000]), dict(increments=[11500]),
                        dict(increments=[16000, 16100]), dict(primary_inputs=2), dict(actor=[20, 111, 25]),
                        dict(actor=[30, 111, 15]), dict(overlap_before_us=8001), dict(overlap_before_us=12000),
                        dict(witness=dict(proof['witness'], process_birth=17)), dict(execution_id='other')]:
@@ -599,16 +688,16 @@ class GraderTests(unittest.TestCase):
         self.assertFalse(result['qualified'])
 
     def test_reported_pass_without_sensor_calibration_is_inconclusive(self):
-        self.obs['fixture/G08/1']['raw']['restricted']['self_check'] = {}
+        self.obs['fixture/G08/1']['raw']['default']['self_check'] = {}
         result = self.grade()
         self.assertFalse(result['qualified'])
         self.assertEqual(result['fixtures']['G08']['status'], 'inconclusive')
 
-    def test_unknown_audit_does_not_mask_a_violation_in_the_other_probe(self):
+    def test_missing_calibration_does_not_mask_a_known_cleanup_failure(self):
         raw = self.obs['fixture/G08/1']['raw']
         raw['default']['self_check'] = {}
-        raw['restricted']['trace'][2]['status'] = 'failed'
-        self.assertEqual(matrix.assess(raw['restricted'])['status'], 'failed')
+        raw['default']['trace'][2]['status'] = 'failed'
+        self.assertEqual(matrix.assess(raw['default'])['status'], 'failed')
         self.assertEqual(self.grade()['fixtures']['G08']['status'], 'failed')
 
     def test_reuse_across_audit_runs_and_model_layers_blocks_credit(self):
@@ -665,23 +754,41 @@ class GraderTests(unittest.TestCase):
                 with self.subTest(case=case, line=change.__code__.co_firstlineno):
                     self.reject_fixture(case, change, 'inconclusive')
 
-    def test_cold_control_needs_refusals_and_an_independent_recorder(self):
-        def cold(r):
-            return r['measurements']['cold']['trials'][1]
+    def test_cold_control_needs_discovery_running_read_and_zero_input(self):
+        def trial(r):
+            return r['measurements']['cold']['trials'][0]
 
-        for change in (lambda r: cold(r)['calls'][0].update(images=1),
-                       lambda r: cold(r)['calls'][0].update(code='unrelated'),
-                       lambda r: cold(r)['calls'][0].update(execution_id='cold-look'),
-                       lambda r: cold(r).update(after_restricted=[{'pid': 50}]),
-                       lambda r: cold(r)['after_control'].append({'pid': 50}),
-                       lambda r: cold(r)['final'].append({'pid': 33}),
-                       lambda r: r['measurements']['cold']['dtw'].update(binary_sha256='stale')):
+        def cold(r):
+            return trial(r)['cold']['calls'][0]
+
+        def read(r):
+            return trial(r)['running']['calls'][1]
+
+        for change in (lambda r: cold(r).update(images=1), lambda r: cold(r).update(step='exec'),
+                       lambda r: cold(r).update(execution_id='cold-look'), lambda r: cold(r).update(matches=1),
+                       lambda r: read(r).update(enabled=False), lambda r: read(r).update(dispatch='unknown'),
+                       lambda r: read(r).update(bundle='other'),
+                       lambda r: read(r).update(reply_sha256=cold(r)['reply_sha256']),
+                       lambda r: read(r).update(source_sha256=matrix.digest('other')),
+                       lambda r: read(r).update(execution_id=r['adapter_events'][0]['execution_id']),
+                       lambda r: trial(r)['running']['calls'][0].update(query='other'),
+                       lambda r: trial(r)['running']['calls'][0].update(instances=2),
+                       lambda r: trial(r)['form_events'][1].update(inputs=1),
+                       lambda r: trial(r)['form_events'][1].update(sends=1),
+                       lambda r: trial(r)['form_events'][0].update(input_witness=False),
+                       lambda r: trial(r).update(after_discovery=[{'pid': 50}]),
+                       lambda r: trial(r)['after_control'].append({'pid': 50}),
+                       lambda r: trial(r)['final'].append({'pid': 33}),
+                       lambda r: r['measurements']['cold']['dtw'].update(binary_sha256='stale'),
+                       lambda r: r['measurements']['cold'].update(source_sha256='stale')):
             with self.subTest(line=change.__code__.co_firstlineno):
                 self.reject_fixture('G11', change)
-        for change in (lambda r: cold(r).update(after_control=[]), lambda r: cold(r).update(after_control=[None]),
-                       lambda r: cold(r)['control'].update(pid=77),
-                       lambda r: cold(r).update(control=None), lambda r: cold(r).update(restricted_start_us=1),
-                       lambda r: cold(r).update(restricted_end_us=100), lambda r: cold(r)['calls'][0].pop('execution_id')):
+        for change in (lambda r: trial(r).update(after_control=[]), lambda r: trial(r).update(after_control=[None]),
+                       lambda r: trial(r)['control'].update(pid=77),
+                       lambda r: trial(r).update(control=None), lambda r: trial(r)['cold'].update(start_us=1),
+                       lambda r: trial(r)['running'].update(start_us=1), lambda r: read(r).pop('execution_id'),
+                       lambda r: r['measurements']['cold'].update(with_form=False),
+                       lambda r: trial(r).pop('running'), lambda r: trial(r)['cold'].update(closed=False)):
             with self.subTest(line=change.__code__.co_firstlineno):
                 self.reject_fixture('G11', change, 'inconclusive')
 
@@ -772,7 +879,7 @@ class GraderTests(unittest.TestCase):
         self.assertEqual(result['layers']['fixture']['inconclusive'], 1)
 
     def test_status_cannot_replace_original_observer_or_trial(self):
-        self.obs['fixture/G08/1']['raw']['restricted']['self_check'] = {}
+        self.obs['fixture/G08/1']['raw']['default']['self_check'] = {}
         self.obs['fixture/G01/1']['raw']['images'] = 1
         self.obs['fixture/G04/1']['raw']['checks'].pop('lost_reply')
         self.obs['fixture/G06/1']['raw']['start'] = 'warm'
@@ -826,7 +933,7 @@ class GraderTests(unittest.TestCase):
         self.obs['performance/look/2']['raw']['order'] = 'baseline_first'
         self.obs['performance/look/3']['raw']['machine'] = 'another-machine'
         self.obs['performance/look/4']['raw']['baseline_sha256'] = 'stale'
-        self.obs['performance/look/5']['raw']['features_disabled'] = False
+        self.obs['performance/look/5']['raw']['features_disabled'] = True
         self.assertEqual(self.grade()['layers']['performance']['failed'], 5)
 
     def test_offline_cli_reports_empty_streams_and_never_replaces_files(self):

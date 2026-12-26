@@ -5,14 +5,10 @@ import ImageIO
 import UniformTypeIdentifiers
 import Darwin
 
-// Private worker launch state, fixed by the supervisor and inherited by
-// dedicated Scene proof children. A script cannot supply or override it.
-private let passiveWorker = ProcessInfo.processInfo.environment["DTW_NATIVE_PASSIVE_READS"] == "1"
 private let passiveKey = "dev.caelis.dtw.native.passive"
-var dtwPassiveReads: Bool { passiveWorker || Thread.current.threadDictionary[passiveKey] != nil }
+var dtwPassiveReads: Bool { Thread.current.threadDictionary[passiveKey] != nil }
 
-// Calls into the resident Swift worker are synchronous. The optional private
-// per-call bit can only tighten its immutable launch policy.
+// Keep nested helpers on the same synchronous call passive.
 func dtwWithReadLimit<T>(_ request: [String: Any], _ body: () -> T) -> T {
     guard request["_passive_read"] as? Bool == true, !dtwPassiveReads else { return body() }
     let state = Thread.current.threadDictionary
@@ -72,7 +68,7 @@ func dtwPermissionStatus() -> [String: Any] {
     var status: [String: Any] = ["accessibility": dtwAccessibilityGranted() ? "granted" : "required",
         "screen_recording": dtwScreenRecordingGranted() ? "granted" : "required",
         "guidance": dtwPassiveReads
-            ? "This connection only checks existing macOS access. Review the launching app in System Settings > Privacy & Security. Screen Recording changes may require restarting that host app."
+            ? "This read only checks existing macOS access. Review the launching app in System Settings > Privacy & Security. Screen Recording changes may require restarting that host app."
             : "On first use DTW requests missing macOS access. Grant the app named by macOS (often the launching Harness), not necessarily dtw. If no prompt appears, use System Settings > Privacy & Security. Screen Recording changes may require restarting that host app."]
     if let host = permissionHost() { status["host"] = host }
     return status
@@ -86,7 +82,7 @@ func dtwPermissionError(_ capability: String, passive: Bool = dtwPassiveReads,
         "restart_may_be_required": screen, "prompt_requested": !passive]
     if let host { details["host"] = host }
     let guidance = passive
-        ? "This connection does not request access. Review System Settings > Privacy & Security."
+        ? "This read does not request access. Review System Settings > Privacy & Security."
         : "A system permission request was made; if no prompt appears, open System Settings > Privacy & Security."
     return ["error": "permission_required", "details": details,
         "message": "macOS \(screen ? "Screen Recording" : "Accessibility") access is required. " + guidance + hint + (screen ? " After granting, restart the host if macOS requests it, reconnect DTW, then retry." : " After granting, refresh the window state before retrying.")]
@@ -605,10 +601,18 @@ func dtwClickSequence(count: Int, validateNext: () -> [String: Any]?,
 // re-association; a nearby or unreadable position still takes the proven path.
 // Callers keep their settle and dispatch checks regardless of this result.
 func dtwPreparePhysicalPointer(_ point: CGPoint, changed: inout Bool,
+                               frameCheck: Bool = false,
                                location: () -> CGPoint? = { CGEvent(source: nil)?.location },
                                warp: (CGPoint) -> CGError = CGWarpMouseCursorPosition,
                                associate: () -> CGError = { CGAssociateMouseAndMouseCursorPosition(1) }) -> Bool {
-    if location() == point { return true }
+    let current = location()
+    if frameCheck {
+        // A warp could change the control under the checked patch. Use
+        // the dispatch tolerance only for an already-positioned pointer.
+        guard let current else { return false }
+        return abs(current.x-point.x) <= 2 && abs(current.y-point.y) <= 2
+    }
+    if current == point { return true }
     // Even a reported warp failure does not prove the cursor was untouched.
     changed = true
     return warp(point) == .success && associate() == .success
@@ -677,10 +681,14 @@ private func click(_ request: [String:Any]) -> [String:Any] {
         result["pointer_moved"] = changed
         return result
     }
-    guard let positioned = dtwWithInputAdmission({ dtwPreparePhysicalPointer(point, changed: &changed) }) else {
+    let frameCheck = request["_frame_check"] as? Bool == true
+    guard let positioned = dtwWithInputAdmission({
+        dtwPreparePhysicalPointer(point, changed: &changed, frameCheck: frameCheck)
+    }) else {
         return fail("native_stopping", "Input admission is closed")
     }
     guard positioned else {
+        if frameCheck { return fail("stale_scene", "The checked point would require moving the pointer") }
         return withPointerEffect(fail("input_unavailable", "Cannot position the pointer; no click posted"))
     }
     Thread.sleep(forTimeInterval:0.04)

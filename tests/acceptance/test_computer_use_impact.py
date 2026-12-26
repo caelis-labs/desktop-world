@@ -1,6 +1,7 @@
 """Deterministic P02 counterexamples, independent of a running GUI."""
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -497,7 +498,76 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(inconclusive['counts']['inconclusive'], 1)
 
 
+class TransportTests(unittest.TestCase):
+    def test_plain_mcp_never_inherits_an_unrequested_trace(self):
+        from standard_agent_probe import Mcp
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+                'DTW_EXECUTION_RUN_ID': 'leaked', 'DTW_EXECUTION_TRACE_FILE': 'leaked'}, clear=True):
+            with patch('standard_agent_probe.subprocess.Popen', side_effect=OSError('blocked')) as launch:
+                with self.assertRaisesRegex(OSError, 'blocked'):
+                    Mcp('dtw', Path(temp))
+            self.assertEqual(launch.call_args.args[0], ['dtw', 'mcp'])
+            self.assertEqual(launch.call_args.kwargs['env'], {})
+            self.assertFalse((Path(temp) / 'execution-trace').exists())
+
+    def test_private_counters_are_opt_in_unique_and_posix_only(self):
+        from standard_agent_probe import transport_environment
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {}, clear=True):
+            output = Path(temp)
+            inherited = dict(DTW_EXECUTION_RUN_ID='other', DTW_EXECUTION_TRACE_FILE='untrusted',
+                             DTW_ACCEPTANCE_RUN_ID='from_child', dtw_execution_run_id='alias', TEST='keep')
+            inherited[b'DTW_EXECUTION_TRACE_FILE'] = b'untrusted'
+            self.assertEqual(transport_environment(output, inherited), {'TEST': 'keep'})
+            os.environ['DTW_ACCEPTANCE_RUN_ID'] = 'abc-1'
+            with patch('os.name', 'nt'):
+                self.assertEqual(transport_environment(output, inherited), {'TEST': 'keep'})
+                self.assertFalse((output / 'execution-trace').exists())
+            if os.name == 'posix':
+                child = transport_environment(output, inherited)
+                path = output.resolve() / 'execution-trace/events.jsonl'
+                self.assertEqual(child, dict(TEST='keep', DTW_EXECUTION_RUN_ID='abc-1', DTW_EXECUTION_TRACE_FILE=str(path)))
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                self.assertFalse(path.exists())
+                with self.assertRaises(FileExistsError):
+                    transport_environment(output, None)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX trace controls')
+    def test_trace_rejects_bad_identity_and_redirected_directory(self):
+        from standard_agent_probe import transport_environment
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, DTW_ACCEPTANCE_RUN_ID='../untrusted'):
+            output = Path(temp)
+            with self.assertRaises(AssertionError):
+                transport_environment(output, None)
+            self.assertFalse((output / 'execution-trace').exists())
+            os.environ['DTW_ACCEPTANCE_RUN_ID'] = 'abc'
+            (output / 'execution-trace').symlink_to(output)
+            with self.assertRaises(FileExistsError):
+                transport_environment(output, None)
+
+
 class ObserverCollectionTests(unittest.TestCase):
+    def test_candidate_replacement_during_audit_is_an_evidence_gap(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidate = root / 'candidate'
+            candidate.write_bytes(b'initial')
+
+            def replace(*_, **kwargs):
+                self.assertTrue(kwargs['env']['DTW_ACCEPTANCE_RUN_ID'])
+                candidate.write_bytes(b'changed')
+                return Mock(returncode=0)
+
+            with patch('input_impact_audit.start_observer') as observer, \
+                    patch('input_impact_audit.subprocess.run', side_effect=replace), \
+                    patch('input_impact_audit.time.sleep'), patch('input_impact_audit.live_sensors'):
+                observer.return_value.poll.return_value = None
+                report = run_audit(root / 'out', ['dummy'], observer='unused', focus_observer='unused',
+                                   fixture_class=None, candidate=candidate)
+            self.assertEqual(report['binary_sha256'], hashlib.sha256(b'initial').hexdigest())
+            self.assertIn('candidate changed during the input audit', report['evidence_gaps'])
+            self.assertFalse(report['assessment']['passed'])
+
     def test_preflight_only_observes_and_requires_a_clear_stable_desktop(self):
         for outcome in ('preflight', 'destination_covered', 'keyDown', 'cursor_drift', 'cleanup_error'):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temp:

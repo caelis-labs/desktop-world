@@ -312,6 +312,8 @@ def capture_requests(root, sensors, report):
             row = {'request_id': request_id, 'transcript': transcript,
                    'execution_id': data.get('execution_id'), 'start_us': start, 'end_us': end,
                    'request_sha256': hashlib.sha256(json.dumps(args, sort_keys=True).encode()).hexdigest(),
+                   'source_sha256': hashlib.sha256(args['source'].encode()).hexdigest(),
+                   'status': data.get('status'), 'is_error': result.get('isError'),
                    'source_bytes': len(args['source'].encode()),
                    'mcp_json_bytes': len(json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode())
                        if 'structuredContent' in result else None,
@@ -347,13 +349,13 @@ def capture_requests(root, sensors, report):
 
 
 def run_audit(output, command, *, observer, focus_observer, fixture_class, self_check=False,
-              foreground_allowed=True, preflight=False):
+              preflight=False, candidate=None):
     """Run the original command at most once, with no remediation or replay."""
     check(not preflight or (command is None and not self_check), 'preflight must run alone')
     output.mkdir(parents=True, mode=0o700, exist_ok=False)
     paths = {'cursor': output / 'cursor.jsonl', 'focus': output / 'focus.jsonl'}
     report = {'policy_version': POLICY_VERSION, 'clock': CLOCK, 'run_id': uuid.uuid4().hex,
-              'foreground_allowed': foreground_allowed, 'self_check': None, 'witness_events': None,
+              'foreground_allowed': True, 'self_check': None, 'witness_events': None,
               'witness_end_us': None, 'evidence_gaps': [], 'calls': [], 'trace': [],
               'probe_returncode': None, 'requested_sample_interval_ms': 2,
               'maximum_gap_exclusive_us': MAX_SAMPLE_GAP_US,
@@ -362,6 +364,8 @@ def run_audit(output, command, *, observer, focus_observer, fixture_class, self_
     witness = None
     gaps = report['evidence_gaps']
     try:
+        if candidate is not None:
+            report['binary_sha256'] = hashlib.sha256(candidate.read_bytes()).hexdigest()
         with ExitStack() as stack:
             workers = [start_observer(stack, binary, paths[name], gaps)
                        for name, binary in [('cursor', observer), ('focus', focus_observer)]]
@@ -375,8 +379,7 @@ def run_audit(output, command, *, observer, focus_observer, fixture_class, self_
                 calibrate(witness, paths, report, preflight=preflight)
             check(all(child.poll() is None for child in workers), 'observer stopped before measurement')
             if not preflight:
-                env = dict(os.environ, DTW_ACCEPTANCE_RUN_ID=report['run_id'],
-                           DTW_ACCEPTANCE_NO_FOREGROUND='0' if foreground_allowed else '1')
+                env = dict(os.environ, DTW_ACCEPTANCE_RUN_ID=report['run_id'])
                 report['probe_returncode'] = subprocess.run(command, env=env, check=False).returncode
                 time.sleep(.05)
                 report['measurement_end_us'] = now()
@@ -388,6 +391,13 @@ def run_audit(output, command, *, observer, focus_observer, fixture_class, self_
             check(all(child.poll() is None for child in workers), 'observer stopped during measurement')
     except Exception as error:
         gaps.append('observer setup or measurement: ' + str(error))
+    # Hash outside the measurement interval so disk I/O cannot stall the observers.
+    if 'binary_sha256' in report:
+        try:
+            if hashlib.sha256(candidate.read_bytes()).hexdigest() != report['binary_sha256']:
+                gaps.append('candidate changed during the input audit')
+        except OSError:
+            gaps.append('candidate unavailable after the input audit')
     try:
         sensors = {name: Samples(read_rows(path), name) for name, path in paths.items()}
         if not preflight:

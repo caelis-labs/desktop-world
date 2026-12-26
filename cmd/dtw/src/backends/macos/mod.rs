@@ -96,7 +96,6 @@ pub struct AppInfo {
 }
 pub struct NativeBackend {
     worker: Arc<Worker>,
-    passive_reads: bool,
     scene: SceneOwner,
     stamp: ProviderStamp,
     cleanup_failure: Mutex<Option<Error>>,
@@ -107,14 +106,8 @@ pub struct NativeBackend {
     cursor_operation: AtomicU64,
 }
 
-// Set this only on the verified child process. Association proof helpers
-// inherit the same ceiling from that worker. No request field can relax it.
-const PASSIVE_READS_ENV: &str = "DTW_NATIVE_PASSIVE_READS";
-
-// The coordinator performs every synchronous host call on its own thread.
-// A predicate or a fenced script can tighten one call on a standard connection.
-// Copy the restriction into each private RPC before it crosses a process or
-// thread boundary. Dropping the guard never overrides the connection ceiling.
+// Verification and reads after an unresolved action must stay passive.
+// Copy the guard into every private RPC, including helper processes.
 thread_local! { static PASSIVE_CALL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
 #[must_use]
 pub(crate) struct PassiveCall(bool, std::marker::PhantomData<*const ()>);
@@ -143,12 +136,10 @@ fn passive_read_limit_is_nested_and_does_not_escape_the_call() {
     }
     assert!(!PASSIVE_CALL.get());
 }
-const PASSIVE_DENIAL: &str = "This macOS worker permits only non-activating reads";
+const PASSIVE_DENIAL: &str = "This operation permits only non-activating reads";
 
-fn spawn_native_worker(role: &str, passive_reads: bool) -> Result<Worker, Error> {
-    let mode = if passive_reads { "1" } else { "0" };
-    super::worker_image::spawn(&[role], &[(PASSIVE_READS_ENV, mode.to_owned())])
-        .map_err(transport_error)
+fn spawn_native_worker(role: &str) -> Result<Worker, Error> {
+    super::spawn_current_worker(&[role]).map_err(transport_error)
 }
 
 fn passive_denial() -> Error {
@@ -352,8 +343,40 @@ pub struct NativeBinding {
     locator: Option<LocatorAdmission>,
     worker: Arc<Worker>,
     semantic: Option<String>,
-    pixels: Option<(Value, u32, u32)>,
+    pixels: Option<PixelBinding>,
 }
+
+struct PixelBinding {
+    bounds: Value,
+    width: u32,
+    height: u32,
+    policy: CapturePolicy,
+}
+
+impl PixelBinding {
+    fn screen_point(&self, point: PixelPoint) -> Result<(f64, f64), Error> {
+        bound_pixel_point(&self.bounds, self.width, self.height, point)
+    }
+
+    fn click_request(
+        &self,
+        target: Value,
+        point: PixelPoint,
+        options: ClickOptions,
+    ) -> Result<Value, Error> {
+        let (screen_x, screen_y) = self.screen_point(point)?;
+        let mut request = json!({"operation":"click","target":target,"bounds":self.bounds,
+            "screen_x":screen_x,"screen_y":screen_y,"button":options.button.as_str(),
+            "count":options.count});
+        // Only the private recapture can issue this binding. The point was
+        // compared before input and cannot be reused after an activation.
+        if self.policy == CapturePolicy::FrameCheck {
+            request["_frame_check"] = json!(true);
+        }
+        Ok(request)
+    }
+}
+
 /// Rust Instant and Swift share an uptime clock on Darwin. Sample uptime
 /// first so scheduling delays in the conversion cannot extend the deadline.
 struct LocatorAdmission {
@@ -468,7 +491,12 @@ impl NativeBackend {
                 locator: None,
                 worker: self.worker.clone(),
                 semantic: None,
-                pixels: Some((bounds.clone(), width, height)),
+                pixels: Some(PixelBinding {
+                    bounds: bounds.clone(),
+                    width,
+                    height,
+                    policy,
+                }),
             },
         })
     }
@@ -509,17 +537,9 @@ impl NativeBackend {
     }
 
     pub fn spawn_with_cursor(cursor: Arc<CursorSession>) -> Result<Self, Error> {
-        Self::spawn_for_session(cursor, false)
-    }
-
-    pub(crate) fn spawn_for_session(
-        cursor: Arc<CursorSession>,
-        passive_reads: bool,
-    ) -> Result<Self, Error> {
-        let worker = spawn_native_worker("--dtw-native-worker", passive_reads)?;
+        let worker = spawn_native_worker("--dtw-native-worker")?;
         Ok(Self {
             worker: Arc::new(worker),
-            passive_reads,
             scene: SceneOwner::default(),
             cleanup_failure: Mutex::new(None),
             script_input: Mutex::default(),
@@ -626,7 +646,7 @@ impl NativeBackend {
         call: &CallContext<'_>,
         guard: Option<(&Arc<scroll_guard::Owner>, &Value)>,
     ) -> Result<Value, (Error, bool)> {
-        if self.passive_reads || PASSIVE_CALL.get() {
+        if PASSIVE_CALL.get() {
             if !worker::passive_operation(&request) {
                 return Err((passive_denial(), false));
             }
@@ -827,7 +847,7 @@ impl NativeBackend {
     ) -> Result<Value, (Error, bool)> {
         // Reject before reserving a script lease, presenting a pointer,
         // consulting a directed route or preparing foreground ownership.
-        if self.passive_reads {
+        if PASSIVE_CALL.get() {
             return Err((passive_denial(), false));
         }
         let operation = request["operation"].as_str().unwrap_or("").to_owned();
@@ -884,6 +904,11 @@ impl NativeBackend {
             if scope.is_some() {
                 return Err((Error::InvalidObservation, true));
             }
+            // Only a proven, clean decline may become a frame refusal.
+            // Contradictory dispatch evidence above remains unknown.
+            if request["_frame_check"] == true {
+                return Ok(worker::frame_focus_refusal());
+            }
             // The first attempt proved no preparation or payload was sent. Its
             // short-lived scene has already exited before this resident foreground scope.
             let mut prepare = json!({"operation":"begin_execution_focus","target":target,
@@ -892,10 +917,8 @@ impl NativeBackend {
                 prepare["_locator_before_ns"] = before.clone();
             }
             self.foreground_active.store(true, Ordering::Release);
-            #[cfg(feature = "acceptance-trace")]
             let started = crate::acceptance_trace::now_us();
             let begun = self.rpc(prepare, call);
-            #[cfg(feature = "acceptance-trace")]
             if !preparation_is_action {
                 let confirmed = begun.as_ref().is_ok_and(|ack| {
                     ack["scope_active"] == true
@@ -1071,12 +1094,7 @@ impl NativeBackend {
             .map_err(|error| (failed(error), false))?;
         let scene = self
             .scene
-            .start(|| {
-                spawn_native_worker(
-                    "--dtw-scene-worker",
-                    self.passive_reads || PASSIVE_CALL.get(),
-                )
-            })
+            .start(|| spawn_native_worker("--dtw-scene-worker"))
             .map_err(|error| (error, false))?;
         if let Some(guard) = &guard {
             self.scene
@@ -1232,15 +1250,15 @@ fn select_scene_target(inventory: &Value, original: &Value) -> Result<Value, Err
 }
 impl Backend for NativeBackend {
     type Binding = NativeBinding;
+    fn locator_actions() -> LocatorActions {
+        LocatorActions::Scoped
+    }
     fn bind_locator(
         binding: &mut NativeBinding,
         before: Option<Instant>,
         absent: Option<AbsentReceipt>,
     ) -> Result<(), Error> {
-        if !cfg!(any(test, feature = "next-native"))
-            || binding.semantic.is_none()
-            || binding.locator.is_some()
-        {
+        if binding.semantic.is_none() || binding.locator.is_some() {
             return Err(Error::UnsupportedCapability);
         }
         binding.locator = Some(LocatorAdmission::new(before, absent)?);
@@ -1341,7 +1359,7 @@ impl Backend for NativeBackend {
         CONDITIONS
     }
     fn launch_application(&self, app_id: &str, call: &CallContext<'_>) -> ApplicationLaunch {
-        if self.passive_reads {
+        if PASSIVE_CALL.get() {
             return ApplicationLaunch {
                 outcome: ActionOutcome::rejected(passive_denial()),
                 instances: vec![],
@@ -1469,10 +1487,9 @@ impl Backend for NativeBackend {
     }
     fn supports_observe_scope(&self, scope: ObserveScopeKind) -> bool {
         match scope {
-            ObserveScopeKind::NamedWindow | ObserveScopeKind::Descendants => {
-                cfg!(any(test, feature = "next-native"))
-            }
-            ObserveScopeKind::Window
+            ObserveScopeKind::NamedWindow
+            | ObserveScopeKind::Descendants
+            | ObserveScopeKind::Window
             | ObserveScopeKind::Menu
             | ObserveScopeKind::Subtree
             | ObserveScopeKind::Region => true,
@@ -1498,22 +1515,18 @@ impl Backend for NativeBackend {
                 json!({"kind":scope.kind().as_str(),"binding":source.and_then(|b|b.semantic.as_ref()).ok_or(Error::InvalidObservation)?,"element":element.0})
             }
             ObserveScope::Region(region) => {
-                let (bounds, width, height) = source
+                let pixels = source
                     .and_then(|b| b.pixels.as_ref())
                     .ok_or(Error::InvalidObservation)?;
-                let (x, y) = bound_pixel_point(
-                    bounds,
-                    *width,
-                    *height,
-                    PixelPoint {
-                        x: region.x,
-                        y: region.y,
-                    },
-                )?;
+                let bounds = &pixels.bounds;
+                let (x, y) = pixels.screen_point(PixelPoint {
+                    x: region.x,
+                    y: region.y,
+                })?;
                 let w = bounds[2].as_f64().ok_or(Error::InvalidObservation)? * region.width
-                    / *width as f64;
+                    / pixels.width as f64;
                 let h = bounds[3].as_f64().ok_or(Error::InvalidObservation)? * region.height
-                    / *height as f64;
+                    / pixels.height as f64;
                 json!({"kind":"region","bounds":bounds,"rect":[x,y,w,h]})
             }
         };
@@ -1545,9 +1558,6 @@ impl Backend for NativeBackend {
         elements: [ElementId; 2],
         call: &CallContext<'_>,
     ) -> Result<Option<[String; 2]>, Error> {
-        if !cfg!(any(test, feature = "next-native")) {
-            return Ok(None);
-        }
         let result = self.read_rpc(
             json!({"operation":"group_hints","target":target_json(target),
             "binding":binding.semantic.as_ref().ok_or(Error::InvalidObservation)?,
@@ -1650,9 +1660,6 @@ impl Backend for NativeBackend {
         elements: &[ElementId],
         call: &CallContext<'_>,
     ) -> Result<VisualSample, Error> {
-        if !cfg!(any(test, feature = "next-native")) {
-            return Err(Error::UnsupportedCapability);
-        }
         let token = semantic
             .map(|binding| binding.semantic.as_deref().ok_or(Error::InvalidObservation))
             .transpose()?;
@@ -1682,8 +1689,8 @@ impl Backend for NativeBackend {
             }
         }
         if let Some(pixels) = pixels {
-            let (bounds, _, _) = pixels.pixels.as_ref().ok_or(Error::InvalidObservation)?;
-            if visual_rect(bounds)? != sample.surface.bounds {
+            let binding = pixels.pixels.as_ref().ok_or(Error::InvalidObservation)?;
+            if visual_rect(&binding.bounds)? != sample.surface.bounds {
                 return Err(Error::StaleObservation);
             }
         }
@@ -1726,20 +1733,14 @@ impl Backend for NativeBackend {
                 message: "Modified clicks can change macOS session modifier state".into(),
             });
         }
-        let Some((bounds, width, height)) = &binding.pixels else {
+        let Some(pixels) = &binding.pixels else {
             return ActionOutcome::rejected(Error::InvalidObservation);
         };
-        let (screen_x, screen_y) = match bound_pixel_point(bounds, *width, *height, point) {
-            Ok(point) => point,
+        let request = match pixels.click_request(target_json(target), point, options) {
+            Ok(request) => request,
             Err(error) => return ActionOutcome::rejected(error),
         };
-        let scene = self.scene_rpc(
-            json!({"operation":"click","target":target_json(target),"bounds":bounds,
-                "screen_x":screen_x,"screen_y":screen_y,"button":options.button.as_str(),
-                "count":options.count}),
-            call,
-        );
-        match scene {
+        match self.scene_rpc(request, call) {
             Ok(reply) => action_reply(&reply),
             Err((error, true)) => ActionOutcome::unknown(error),
             Err((error, false)) => ActionOutcome::rejected(error),
@@ -1752,15 +1753,13 @@ impl Backend for NativeBackend {
         gesture: &PointerGesture,
         call: &CallContext<'_>,
     ) -> ActionOutcome {
-        let Some((bounds, width, height)) = &binding.pixels else {
+        let Some(pixels) = &binding.pixels else {
             return ActionOutcome::rejected(Error::InvalidObservation);
         };
         let path = gesture
             .points()
             .iter()
-            .map(|p| {
-                bound_pixel_point(bounds, *width, *height, *p).map(|(x, y)| json!({"x":x,"y":y}))
-            })
+            .map(|p| pixels.screen_point(*p).map(|(x, y)| json!({"x":x,"y":y})))
             .collect::<Result<Vec<_>, _>>();
         let path = match path {
             Ok(path) if !path.is_empty() => path,
@@ -1772,7 +1771,7 @@ impl Backend for NativeBackend {
             PointerGesture::Drag(_) => "drag",
         };
         match self.scene_rpc(
-            json!({"operation":op,"target":target_json(target),"bounds":bounds,
+            json!({"operation":op,"target":target_json(target),"bounds":pixels.bounds,
             "screen_x":path[0]["x"],"screen_y":path[0]["y"],"path":path}),
             call,
         ) {
@@ -1796,14 +1795,14 @@ impl Backend for NativeBackend {
             "delta_x":scroll.delta_x,"delta_y":scroll.delta_y});
         let validation = match scroll.anchor {
             ScrollAnchor::Pixels(point) => {
-                let Some((bounds, width, height)) = &binding.pixels else {
+                let Some(pixels) = &binding.pixels else {
                     return ActionOutcome::rejected(Error::InvalidObservation);
                 };
-                let (x, y) = match bound_pixel_point(bounds, *width, *height, point) {
+                let (x, y) = match pixels.screen_point(point) {
                     Ok(point) => point,
                     Err(error) => return ActionOutcome::rejected(error),
                 };
-                request["bounds"] = bounds.clone();
+                request["bounds"] = pixels.bounds.clone();
                 request["screen_x"] = json!(x);
                 request["screen_y"] = json!(y);
                 None
@@ -2526,7 +2525,6 @@ for line in sys.stdin:
                 if cleanup_fails { 74 } else { 0 }
             );
             let backend = NativeBackend {
-                passive_reads: false,
                 worker: Arc::new(scene_fixture(&resident_code).unwrap()),
                 scene: SceneOwner::default(),
                 stamp: ProviderStamp {
@@ -2598,7 +2596,6 @@ for line in sys.stdin:
     #[test]
     fn stopped_execution_owner_clears_local_monitor_state() {
         let backend = NativeBackend {
-            passive_reads: false,
             worker: Arc::new(scene_fixture("import sys\nfor line in sys.stdin: pass\n").unwrap()),
             scene: SceneOwner::default(),
             stamp: ProviderStamp {
@@ -2621,7 +2618,6 @@ for line in sys.stdin:
     #[test]
     fn ending_execution_preserves_original_error_and_read_access() {
         let backend = NativeBackend {
-            passive_reads: false,
             worker: Arc::new(scene_fixture(r#"import sys,json
 for line in sys.stdin:
  r=json.loads(line)
@@ -2673,7 +2669,6 @@ for line in sys.stdin:
     #[test]
     fn dispatched_postcondition_failure_preserves_receipt_and_keeps_worker_usable() {
         let backend = NativeBackend {
-            passive_reads: false,
             worker: Arc::new(scene_fixture(r#"import json,sys
 presses=0
 for line in sys.stdin:
@@ -2790,7 +2785,6 @@ for line in sys.stdin:
     #[test]
     fn cleanup_failure_survives_an_independent_primary_action_error() {
         let backend = NativeBackend {
-            passive_reads: false,
             worker: Arc::new(scene_fixture("import sys,json\nfor line in sys.stdin:\n r=json.loads(line);print(json.dumps({'request_id':r['request_id'],'result':{'dispatch':'unknown','evidence':'unverified','error':'input_failed','message':'original action error','cleanup_error':{'error':'input_release_failed','message':'release failed'}}}),flush=True)").unwrap()),
             scene: SceneOwner::default(),
             cleanup_failure: Mutex::new(None),
@@ -2936,7 +2930,6 @@ for line in sys.stdin:
             .start(|| panic!("cleanup failure admitted a new child"))
             .is_err());
         let backend = NativeBackend {
-            passive_reads: false,
             worker: Arc::new(echo_scene().unwrap()),
             scene: owner,
             cleanup_failure: Mutex::new(None),
@@ -2958,7 +2951,6 @@ for line in sys.stdin:
     #[test]
     fn resident_worker_cleanup_error_is_visible_without_a_scene() {
         let backend = NativeBackend {
-            passive_reads: false,
             worker: Arc::new(
                 scene_fixture("import sys\nsys.stdin.readline()\nsys.exit(74)").unwrap(),
             ),

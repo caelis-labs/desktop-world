@@ -1,4 +1,4 @@
-//! Single-window AT-SPI actions and optional, read-only paired X11 discovery.
+//! Single-window AT-SPI actions and read-only paired X11 discovery.
 use super::*;
 #[path = "window_pair.rs"]
 mod window_pair;
@@ -435,11 +435,10 @@ impl Store {
         })?;
         // A lost peer must not downgrade a listed pair to an actionable
         // single-window observation, or vice versa. Require a new list first.
-        if cfg!(feature = "next-native")
-            && !self
-                .atspi_inventory
-                .get(&target.app.pid)
-                .is_some_and(|listed| listed.same_members(&owned))
+        if !self
+            .atspi_inventory
+            .get(&target.app.pid)
+            .is_some_and(|listed| listed.same_members(&owned))
         {
             self.atspi_inventory.remove(&target.app.pid);
             return Err(unproven());
@@ -454,7 +453,7 @@ impl Store {
         until: Instant,
     ) -> Result<Binding<Node>, Error> {
         let (window, owned) = self.atspi_owned_windows(target, until)?;
-        let pair = cfg!(feature = "next-native") && owned.len() == 2 && owned.contains(&window);
+        let pair = owned.len() == 2 && owned.contains(&window);
         if (!pair && owned != [window])
             || self
                 .conn
@@ -876,11 +875,10 @@ impl Store {
         // Never resurrect its text continuation from a later matching list.
         self.semantics.retain(|_, query| {
             query.expires > Instant::now()
-                && (!cfg!(feature = "next-native")
-                    || query.root.still_listed(
-                        self.atspi_inventory.get(&query.target.app.pid),
-                        query.target.native_id,
-                    ))
+                && query.root.still_listed(
+                    self.atspi_inventory.get(&query.target.app.pid),
+                    query.target.native_id,
+                )
         });
     }
 }

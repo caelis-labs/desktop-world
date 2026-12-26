@@ -16,7 +16,7 @@ enum ChromiumClickEventKind {
     Up,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct ChromiumClickRouteStep {
     kind: ChromiumClickEventKind,
     event_location: (f64, f64),
@@ -38,6 +38,7 @@ fn chromium_click_route_plan(
     win_local_x: f64,
     win_local_y: f64,
     count: usize,
+    frame_check: bool,
 ) -> Vec<ChromiumClickRouteStep> {
     let screen_target = (screen_x, screen_y);
     // The CGEvent keeps its desktop point; CGEventSetWindowLocation is the
@@ -78,6 +79,11 @@ fn chromium_click_route_plan(
         },
     ];
 
+    if frame_check {
+        // Never move over a freshly compared control or click a primer
+        // elsewhere. Keep the Chromium target coordinates and stamps intact.
+        steps.clear();
+    }
     let click_pairs = count.clamp(1, 2);
     for pair_index in 1..=click_pairs {
         let click_state = pair_index as i64;
@@ -118,16 +124,24 @@ pub fn click_at_xy_chromium(
     wid: u32,
     count: usize,
     modifiers: &[&str],
+    frame_check: bool,
 ) -> anyhow::Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
-    let route_plan = chromium_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count);
+    let route_plan = chromium_click_route_plan(
+        screen_x,
+        screen_y,
+        win_local_x,
+        win_local_y,
+        count,
+        frame_check,
+    );
     let flags = parse_modifier_flags(modifiers);
     let window_id = wid as i64;
 
-    // All 5 events share the same click-group ID so WindowServer / Chromium
+    // All events share the same click-group ID so WindowServer / Chromium
     // treat the sequence as one gesture (Swift: field 58).
     let click_group_id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -401,7 +415,7 @@ mod tests {
 
     #[test]
     fn presentation_excludes_primers_by_purpose_even_at_a_valid_negative_point() {
-        let plan = chromium_click_route_plan(-1.0, -1.0, 10.0, 20.0, 2);
+        let plan = chromium_click_route_plan(-1.0, -1.0, 10.0, 20.0, 2, false);
         assert!(plan[..3].iter().all(|step| !presents_target_pointer(step)));
         assert!(plan[3..].iter().all(presents_target_pointer));
         assert!(plan.iter().all(|step| step.event_location == (-1.0, -1.0)));
@@ -413,8 +427,22 @@ mod tests {
         );
     }
     #[test]
+    fn frame_checked_chromium_plan_only_posts_the_original_target_pair() {
+        for (x, y) in [(700.5, 400.25), (-1240.25, -90.5), (-1.0, -1.0)] {
+            let ordinary = chromium_click_route_plan(x, y, 10.5, 20.25, 1, false);
+            let checked = chromium_click_route_plan(x, y, 10.5, 20.25, 1, true);
+            assert_eq!(checked, ordinary[3..]);
+            assert_eq!(checked.len(), 2);
+            assert_eq!(checked[0].kind, ChromiumClickEventKind::Down);
+            assert_eq!(checked[1].kind, ChromiumClickEventKind::Up);
+            assert!(checked.iter().all(|step| step.event_location == (x, y)
+                && step.skylight_window_location == (10.5, 20.25)
+                && step.phase == 3));
+        }
+    }
+    #[test]
     fn chromium_recipe_keeps_distinct_screen_and_window_coordinates_and_pairs() {
-        let plan = chromium_click_route_plan(700.0, 400.0, 10.0, 20.0, 2);
+        let plan = chromium_click_route_plan(700.0, 400.0, 10.0, 20.0, 2, false);
         assert_eq!(plan.len(), 7);
         assert_eq!(plan[0].event_location, (700.0, 400.0));
         assert_eq!(plan[0].skylight_window_location, (10.0, 20.0));
@@ -442,7 +470,7 @@ mod tests {
         let expected_client = (329.375, 472.375);
         for origin in [(230.0, 120.0), (-1450.0, -180.0)] {
             let screen = (origin.0 + local.0, origin.1 + local.1);
-            let plan = chromium_click_route_plan(screen.0, screen.1, local.0, local.1, 1);
+            let plan = chromium_click_route_plan(screen.0, screen.1, local.0, local.1, 1, false);
             for step in [&plan[0], &plan[3], &plan[4]] {
                 assert_eq!(step.event_location, screen);
                 assert_eq!(step.skylight_window_location, local);
@@ -465,6 +493,7 @@ pub fn click_at_xy_generic(
     wid: u32,
     count: usize,
     modifiers: &[&str],
+    frame_check: bool,
 ) -> anyhow::Result<()> {
     click_at_xy_button(
         pid,
@@ -476,6 +505,7 @@ pub fn click_at_xy_generic(
         count,
         CGMouseButton::Left,
         modifiers,
+        frame_check,
     )
 }
 pub fn click_at_xy_button(
@@ -488,6 +518,7 @@ pub fn click_at_xy_button(
     count: usize,
     button: CGMouseButton,
     modifiers: &[&str],
+    frame_check: bool,
 ) -> anyhow::Result<()> {
     click_at_xy_inner(
         pid,
@@ -498,6 +529,7 @@ pub fn click_at_xy_button(
         button,
         modifiers,
         pointer_post_mode(),
+        frame_check,
     )
 }
 fn click_button_events(button: CGMouseButton) -> (CGEventType, CGEventType, i64) {
@@ -517,6 +549,7 @@ fn click_at_xy_inner(
     button: CGMouseButton,
     modifiers: &[&str],
     post_mode: MousePostMode,
+    frame_check: bool,
 ) -> anyhow::Result<()> {
     let (x, y) = screen;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -541,16 +574,19 @@ fn click_at_xy_inner(
         // mouseMoved so an AppKit NSButton / NSView hit-tests the down at the
         // right point. Without it the synthetic mouseDown on a backgrounded
         // AppKit control is silently ignored.
-        post_mouse_moved_primer(
-            pid,
-            &source,
-            point,
-            window_local,
-            wid,
-            click_group_id,
-            post_mode,
-        );
-        super::control::sleep(std::time::Duration::from_millis(12));
+        // The checked target is already focused. A hover here can replace it.
+        if !frame_check {
+            post_mouse_moved_primer(
+                pid,
+                &source,
+                point,
+                window_local,
+                wid,
+                click_group_id,
+                post_mode,
+            );
+            super::control::sleep(std::time::Duration::from_millis(12));
+        }
 
         for pair_index in 0..count {
             super::control::check()?;

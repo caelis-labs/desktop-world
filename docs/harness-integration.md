@@ -22,17 +22,21 @@ Each call settles its own focus/input scope. Keep explicit focus and follow-up
 input in one `exec`; on Windows, opening a native menu and choosing its item must
 also share that boundary to preserve the checked input scope.
 
-## Supervised candidate checks
+## Background delivery and verification
 
-For the experimental provider, verify the executable and Skill pair before
-launch and bind approval to the exact document, fields, business key and
-operation. [The local supervisor](next-validation.md) exercises separate
-standard MCP and Caelis installations. Its [recovery example](next-agent-tasks.md)
-retains a pending intent through cancellation or lost responses. Keep the
-original dispatch, the observed UI transition and any later persistence check
-separate. The client must discard frame tokens and element references on
-reconnect. See the [candidate API](next-api.md) for typed verification and
-the limits of passive connections.
+Use the same `dtw mcp` entry point for discovery and actions. DTW chooses
+delivery for each operation. Native reads and proven background actions
+avoid taking focus when possible. Some operations require the foreground
+or can move the pointer. For a running check, use `apps` with
+`state:"running"` and stop. A general `exec` may launch its target.
+
+Ship the executable with its bundled Skill. Bind approval to the document,
+fields, business key and operation. On refusal keep all [locator and frame
+constraints](../skills/dtw/API.md#locators). On reconnect discard frame
+tokens and element IDs. [Retain pending intent](next-agent-tasks.md)
+through cancellation or a lost reply. Check dispatch, the observed UI
+transition and durable state independently. The [integration probe](next-validation.md)
+checks the same staged files through standard MCP and a temporary Caelis install.
 
 ## Session and operating-system boundaries
 

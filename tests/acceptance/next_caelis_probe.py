@@ -18,7 +18,7 @@ from app_client import artifact_identity, require
 from execution_evidence import read_rows
 from macos_ledger_probe import SOURCE, Trial, check_journal
 from macos_owned_gui_probe import Fixture
-from next_package import EXECUTABLE, SKILL, admit, assemble, reject_old
+from next_package import EXECUTABLE, admit, assemble, installation, reject_old
 
 
 HERE = Path(__file__).resolve().parent
@@ -112,8 +112,7 @@ def test_case(checkout, overlay, root, env, mode, result, expected):
         result['cleanup'] = fixture.close()
     require(result['cleanup'] == {'started': True, 'forced': [], 'returncode': 0}, 'Unclean fixture exit')
     result['installed'] = json.loads((case / 'installed.json').read_text())
-    require(result['installed'] == dict(executable_sha256=expected[EXECUTABLE],
-                                        skill_sha256=expected[SKILL]), 'resolved installation differs')
+    require(result['installed'] == installation(expected), 'resolved installation differs')
     final = fixture.state()
     result['business'] = check_journal(mode, initial, final, read_rows(fixture.journal_file))
     run_go(checkout, overlay, 'projection', ['TestDesktopWorldNextProjection'],
@@ -138,9 +137,11 @@ def main():
     for name in ['dtw', 'output', 'caelis']:
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--case', action='append', choices=CASES)
-    parser.add_argument('--old-skill', type=Path, default=REPO / SKILL, help='Earlier SKILL.md for isolated mismatch')
+    parser.add_argument('--old-skill', type=Path, help='Earlier SKILL.md for isolated mismatch')
     parser.add_argument('--compile-only', action='store_true', help='Compile the overlays without starting any app')
     args = parser.parse_args()
+    if not args.compile_only and args.old_skill is None:
+        parser.error("provide --old-skill from a previous release for the mismatch check")
     require(sys.platform == 'darwin', 'This fixture requires AppKit')
     cases = args.case or CASES
     require(len(cases) == len(set(cases)), 'Duplicate case')

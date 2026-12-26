@@ -60,7 +60,7 @@ def main():
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--installed-package', type=Path)
     parser.add_argument('--scoped-refusal-only', action='store_true',
-                        help='Check unsupported guarded writes against one owned WinForms target')
+                        help='Check missing group and unsupported writes against one owned WinForms target')
     args = parser.parse_args()
     require(os.name == 'nt', 'Windows desktop required; cross compilation is not GUI acceptance')
     output = args.output.resolve()
@@ -103,9 +103,9 @@ def main():
             names = {row.get('name') for row in returned['view']['elements']}
             require({'Increment', 'Message'} <= names, 'Missing unscoped controls')
             proof = scoped_refusals(lambda source: client.execute(app, source, allow_error=True),
-                                    lambda: refusal_state(root, child), button='Increment', editor='Message',
+                                    lambda: refusal_state(root, child), platform='windows', button='Increment', editor='Message',
                                     title='DTW Windows Smoke A')
-            record('unsupported_scoped_writes', **proof)
+            record('guarded_write_refusals', **proof)
             report['passed'] = True
             return
         unchanged, _ = client.execute(app, 'return await app.look();')

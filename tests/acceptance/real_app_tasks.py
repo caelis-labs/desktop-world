@@ -240,11 +240,15 @@ def recorded_mcp_command(root, binary, *, trace_run_id=None):
             "import uuid\n"
             f"os.environ['DTW_EXECUTION_RUN_ID']={trace_run_id!r}\n"
             f"os.environ['DTW_EXECUTION_TRACE_FILE']=os.path.join({str(trace_dir)!r},uuid.uuid4().hex+'.jsonl')\n")
+    # The Agent can merge its local settings after we hand it the command.
+    # Only an explicit trace request may select a run and output directory.
     launcher.write_text(
         "import os,sys\n"
         "fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)\n"
         "os.dup2(fd,2)\n"
         "os.close(fd)\n"
+        "for key in ('DTW_EXECUTION_RUN_ID','DTW_EXECUTION_TRACE_FILE','DTW_ACCEPTANCE_RUN_ID'):\n"
+        "    os.environ.pop(key,None)\n"
         "os.environ['DTW_AX_READINESS_TRACE']='1'\n" + trace_options +
         "os.execv(sys.argv[2],sys.argv[2:])\n")
     return [sys.executable, str(launcher), str(root/'native-stderr.log'), str(binary), 'mcp']
@@ -374,7 +378,7 @@ def main(*, current=None):
     parser.add_argument('--acp-adapter', type=Path)
     if current:
         parser.add_argument('--execution-trace', action='store_true',
-                            help='Require private runtime counters from an acceptance-trace build')
+                            help='Require private runtime counters for this supervised run')
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[2]
     root = args.output.absolute()

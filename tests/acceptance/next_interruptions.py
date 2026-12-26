@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Owned macOS interruption subprobes. No GUI or input on import or audit.
 
-Only "contention" opens apps. Use a dedicated desktop and a next-native,
-acceptance-trace build. Two independent Ledger bundles receive semantic AX
+Only "contention" opens apps. Use a dedicated desktop. Two independent Ledger bundles receive semantic AX
 presses. An interrupted script has a final canary press that must never run.
 
 "review" regrades a contention directory, computer_use_target.py --scenario
@@ -228,7 +227,6 @@ def close_client(client, name, report):
 def run_contention(root, binary, report):
     require(sys.platform == 'darwin' and time.get_clock_info('monotonic').implementation == CLOCK,
             'requires macOS and mach_absolute_time')
-    require(os.environ.get('DTW_ACCEPTANCE_NO_FOREGROUND') != '1', 'this case requires semantic presses')
     run = os.environ.setdefault('DTW_ACCEPTANCE_RUN_ID', 'g09-' + uuid.uuid4().hex)
     report.update(artifact_identity(binary), run_id=run, clock=CLOCK, initial={}, clients={}, fixtures={},
                   fixture_source_sha256=hashlib.sha256(SOURCE.read_bytes()).hexdigest())
@@ -243,8 +241,8 @@ def run_contention(root, binary, report):
                 (fixture.root / 'quit').touch()
                 report['fixtures'][fixture.root.name] = fixture.child.wait(timeout=8)
 
-        def connect(name, args=()):
-            client = AppClient(binary, root / name, mcp_args=args)
+        def connect(name):
+            client = AppClient(binary, root / name)
             stack.callback(close_client, client, name, report)
             return client
 
@@ -279,7 +277,7 @@ def run_contention(root, binary, report):
         require(data['result'] == CONFIRMED and peer.state()['writes'] == [137], 'unconfirmed peer')
         semantic_action(pending())
         close_client(owner, 'owner', report)
-        recovery = connect('recovery', ('--observe-only',))
+        recovery = connect('recovery')
         for fixture in (target, peer):
             data, envelope = recovery.execute(fixture.bundle, READ)
             check_response(data, envelope)
